@@ -1,4 +1,4 @@
-# Tectum (`tectum`) — Agent Installation & Operating Guide
+# Tectum (`@078sky/tectum`) — Agent Installation & Operating Guide
 
 > Lightweight, deterministic architecture map, dataflow IR, SSOT contract gate, and anti-weakening git ratchet for TypeScript, JavaScript, and Python repositories (`Node >= 20`, 0 LLM calls).
 
@@ -9,9 +9,9 @@ Run these commands inside the target repository:
 ```bash
 # 1. Install tectum
 #    JS/TS or mixed repos:
-npm install -D tectum
+npm install -D @078sky/tectum
 #    Pure-Python repos (avoids creating an untracked package.json):
-#    npm install -g tectum
+#    npm install -g @078sky/tectum
 
 # 2. Auto-detect language & source roots (TS/JS, Python, or mixed; including PEP 420 / root packages)
 #    and scaffold .tectum/contract.json, .githooks/*, .agents/hooks.json, and AGENTS.md

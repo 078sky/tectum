@@ -10,7 +10,7 @@ Use `tectum` to orient in substantial codebases without blind `grep`/`find` swee
 ## Setup (If `.tectum/contract.json` Does Not Exist)
 
 ```bash
-npm install -D tectum          # or `npm install -g tectum` for pure-Python repos
+npm install -D @078sky/tectum  # or `npm install -g @078sky/tectum` for pure-Python repos
 npx tectum init                # safe: scaffolds .tectum/contract.json + templates without changing git config
 npx tectum compact             # inspect detected layers, entry doors, and fan-in hubs
 npx tectum check --no-cache    # requires >= 1 source file under scan_roots

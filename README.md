@@ -68,8 +68,8 @@ Install and configure tectum in this repo by reading https://raw.githubuserconte
 Start by scaffolding `.tectum/contract.json`, inspecting your live map, and running the deterministic check — without changing your git configuration:
 
 ```bash
-# 1. Install (Node >= 20; pure-Python repos can use `npm install -g tectum` to avoid adding package.json)
-npm install -D tectum
+# 1. Install (Node >= 20; pure-Python repos can use `npm install -g @078sky/tectum` to avoid adding package.json)
+npm install -D @078sky/tectum
 
 # 2. Auto-detect TS/JS, Python, or mixed roots and scaffold .tectum/contract.json, AGENTS.md, and hook templates
 #    Optional overrides: --lang <typescript|python|both> --src-root <path> --strict

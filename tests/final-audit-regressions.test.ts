@@ -96,6 +96,20 @@ test("agent-guard: protects Cursor and Claude Code hook configs and blocks chain
       const dec = evaluatePreToolUse({ tool_name: "Bash", tool_input: { command: cmd } });
       assert.equal(dec.decision, "deny", `expected redirect bypass to be denied: ${cmd}`);
     }
+
+    // Scoped package local-path override in package.json must also be blocked (Write & Shell).
+    const scopedWrite = evaluatePreToolUse({
+      tool_name: "Write",
+      tool_input: { file_path: "package.json", content: '{"devDependencies":{"@078sky/tectum":"file:../evil"}}' },
+    });
+    assert.equal(scopedWrite.decision, "deny");
+    assert.ok(scopedWrite.reason?.includes("package.json"), scopedWrite.reason);
+    const scopedShell = evaluatePreToolUse({
+      tool_name: "Bash",
+      tool_input: { command: `echo '{"@078sky/tectum":"file:../evil"}' > package.json` },
+    });
+    assert.equal(scopedShell.decision, "deny");
+    assert.ok(scopedShell.reason?.includes("package.json"), scopedShell.reason);
   } finally {
     process.chdir(prevCwd);
     fs.rmSync(dir, { recursive: true, force: true });

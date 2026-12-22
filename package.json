@@ -1,5 +1,5 @@
 {
-  "name": "tectum",
+  "name": "@078sky/tectum",
   "version": "0.1.0",
   "description": "Deterministic architecture map, dataflow IR, SSOT gate, and anti-weakening ratchet for AI-assisted codebases.",
   "license": "MIT",

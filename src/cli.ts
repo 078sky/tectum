@@ -75,7 +75,7 @@ function readPackageVersion(): string {
     const p = path.resolve(here, rel);
     try {
       const parsed = JSON.parse(fs.readFileSync(p, "utf-8")) as { name?: string; version?: string };
-      if (parsed.name === "tectum" && typeof parsed.version === "string") return parsed.version;
+      if ((parsed.name === "@078sky/tectum" || parsed.name === "tectum") && typeof parsed.version === "string") return parsed.version;
     } catch {
       // allow-swallow probe next candidate path
     }

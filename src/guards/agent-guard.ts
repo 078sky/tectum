@@ -78,7 +78,7 @@ function isProtectedPath(rawPath: string): boolean {
 }
 
 function pkgJsonHasLocalTectumOverride(rawText: string): boolean {
-  return /["']tectum["']\s*:\s*["'](?:file:|link:|portal:|patch:|workspace:|git\+file:|\.\.?\/|\/|~\/)/i.test(rawText);
+  return /["'](?:@078sky\/)?tectum["']\s*:\s*["'](?:file:|link:|portal:|patch:|workspace:|git\+file:|\.\.?\/|\/|~\/)/i.test(rawText);
 }
 
 function collectBodyParts(args: Record<string, unknown>): string[] {

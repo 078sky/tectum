@@ -50,7 +50,7 @@ function readTectumVersion(): string {
   for (const rel of ["../../../package.json", "../../package.json"]) {
     try {
       const parsed = JSON.parse(fs.readFileSync(path.resolve(here, rel), "utf-8")) as { name?: string; version?: string };
-      if (parsed.name === "tectum" && typeof parsed.version === "string") return parsed.version;
+      if ((parsed.name === "@078sky/tectum" || parsed.name === "tectum") && typeof parsed.version === "string") return parsed.version;
     } catch {
       // allow-swallow probe next candidate path
     }
