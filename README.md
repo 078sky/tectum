@@ -32,11 +32,19 @@ Evaluated across **1,176 isolated runs** (`888` replicated `k = 3` + `100` `v0.1
 
 ## Why Tectum
 
-On large codebases, AI agents fail in three predictable ways — and unit tests alone don't catch them:
+AI coding agents feel effortless while a repository is small — everything fits in context, so the model sees every helper, schema, and convention at once.
 
-1. **Blind exploration burns context** → `tectum compact` / `area` / `flow` return compact (~3 KB budgeted) live architectural cards (layers, entry doors, callers, importers, dataflow, state R/W) directly from AST + cache, cutting blind `grep/find` by **47.9%** and total tokens by **29.8%**.
-2. **Architecture drifts silently across PRs** → `tectum check` deterministically enforces one-way layers, cycles, public API boundaries, Single-Writer state, and structural dedup (duplicate models, function clones, magic constants) with exact `FIX:` hints.
-3. **Agents game their own checks** → `ratchet` + `git-guard` + `agent-guard` block contract weakening, protected-branch pushes, and `--no-verify` bypasses (with an optional standalone [Lean 4 prototype](https://github.com/078sky/tectum/tree/main/experiments/lean4-ratchet) modeling 5 core ratchet monotonicity properties and a local 1,000-diff differential oracle; not run in default CI).
+Once a codebase grows past a few dozen files, every new session starts **blind**. The agent explores through narrow `grep`/`find` keyholes, never holds the full architecture in view from one turn to the next, and ships locally plausible diffs that pass unit tests while quietly rotting the system:
+
+- **Competing sources of truth** — a fresh session re-declares a domain model, constant, or config schema it didn't know already existed 7 PRs ago, or mutates shared state from multiple layers.
+- **Duplicate functions & divergent logic** — copy-pasted helpers doing the same job slightly differently across modules, multiplying bugs every time business rules change.
+- **Architectural collapse & wasted context** — imports creep upward across layers, circular dependencies sneak in, and a third of the token budget is burned just hunting for where things live.
+
+**Tectum solves this directly** — without replacing your agent or adding LLM calls:
+
+1. **Full architectural visibility in ~3 KB (instead of blind `grep`)** → `tectum compact`, `area`, and `flow` serve live, budgeted architectural cards (layers, entry doors, callers, `file:line` importers, dataflow, state R/W) from AST + cache, cutting blind `grep/find` by **47.9%** and total tokens by **29.8%**.
+2. **Deterministic SSOT & boundary enforcement** → `tectum check` catches duplicate models, function clones, magic constants, multi-writer state, layer violations, and cycles with exact `FIX:` hints before code merges.
+3. **Anti-weakening guardrails** → `ratchet` + `git-guard` + `agent-guard` block agents from loosening `.tectum/contract.json`, pushing to protected branches, or bypassing hooks with `--no-verify` (with an optional standalone [Lean 4 prototype](https://github.com/078sky/tectum/tree/main/experiments/lean4-ratchet) modeling 5 core ratchet monotonicity properties and a local 1,000-diff differential oracle; not run in default CI).
 
 Across two sequential 10-PR TypeScript feature chains (`300 → 324` files, tested independently on **`Gemini Pro-tier`** and **`Gemini Flash-tier`**), agents without Tectum accumulated **6 and 3 verified architectural violations**, while Tectum held **`0` violations** on both models:
 
@@ -187,6 +195,30 @@ Tectum's starter contract (`tectum init`) organizes codebases into strict one-wa
 | Anti-weakening `ratchet` on `.tectum/contract.json` + `git-guard` | **Full** (optional local Lean 4 5-property DRT oracle) | **Full** |
 
 </details>
+
+### Adding New Languages
+
+Tectum's engine, map views, dedup detectors, contract gate, and ratchet all operate on a **language-agnostic `GraphIR`** — language parsing is isolated behind a single `LanguageExtractor` interface ([`src/extractors/protocol.ts`](https://github.com/078sky/tectum/blob/main/src/extractors/protocol.ts)). That makes adding Go, Rust, Java, C#, or any other language straightforward without touching the core engine:
+
+- **Programmatic plugin (no fork needed):** Implement `LanguageExtractor` (`extractBatch`, `parseSource`, `stripCommentsAndStrings` — assigning `classifyLayer(rel, contract)` on emitted `FileInfo` and edges) and pass it straight into `buildRepoGraph()` or `evaluateContract()`:
+
+```ts
+import { evaluateContract, loadContract, type LanguageExtractor } from "@078sky/tectum";
+
+const goExtractor: LanguageExtractor = {
+  name: "go",
+  extensions: [".go"],
+  parserLabel: "go/parser",
+  extractBatch(repoRoot, relFiles, contract) { /* emit FileInfo + edges */ },
+  parseSource(src, relPath) { /* parse single snippet */ },
+  stripCommentsAndStrings(src) { /* mask comments/strings for effect rules */ },
+};
+
+const contract = loadContract(".");
+const result = evaluateContract(".", contract, { extractors: [goExtractor] });
+```
+
+- **Built-in language adapter (PRs welcome):** Add an isolated adapter under `src/extractors/languages/<lang>/index.ts`, register it in `src/extractors/registry.ts`, add aliases/extensions/test patterns, and include RED-proof tests — see the full 8-step guide in [`docs/ARCHITECTURE.md#adding-a-new-language`](https://github.com/078sky/tectum/blob/main/docs/ARCHITECTURE.md#adding-a-new-language).
 
 ### How `tectum` Fits Your Stack
 
