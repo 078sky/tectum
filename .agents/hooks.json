@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|bash|run_command|execute_command|Write|Edit|MultiEdit|NotebookEdit|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|apply_patch|ApplyPatch",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node dist/src/cli.js agent-guard",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

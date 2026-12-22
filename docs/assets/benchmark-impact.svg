@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="544" viewBox="0 0 900 544" role="img" aria-label="Tectum Benchmark Impact across RefactorBench (100/100) and SWE-EVO (48/48)">
+  <rect x="0.5" y="0.5" width="899" height="543" rx="16" fill="#0D1117" stroke="#21262D"/>
+  <text x="44" y="52" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="27" font-weight="700" letter-spacing="-0.5">Tectum Benchmark Impact</text>
+  <text x="44" y="76" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13">100% official splits · RefactorBench (100/100) &amp; SWE-EVO (48/48) · Same model (Gemini Flash-tier) · 0 leaks</text>
+
+  <text x="44" y="112" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" letter-spacing="0.6">TOKENS SAVED</text>
+  <text x="44" y="146" fill="#10B981" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="33" font-weight="800" letter-spacing="-1">-29.8%</text>
+  <text x="44" y="166" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12">RefactorBench · <tspan fill="#3B82F6" font-weight="700">-14.3%</tspan> SWE-EVO (48/48)</text>
+
+  <line x1="312" y1="102" x2="312" y2="170" stroke="#21262D" stroke-width="1"/>
+  <text x="338" y="112" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" letter-spacing="0.6">BLIND GREP / FIND</text>
+  <text x="338" y="146" fill="#10B981" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="33" font-weight="800" letter-spacing="-1">-47.9%</text>
+  <text x="338" y="166" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12">0/100 reg · <tspan fill="#3B82F6" font-weight="700">-17.2%</tspan> SWE-EVO turns</text>
+
+  <line x1="600" y1="102" x2="600" y2="170" stroke="#21262D" stroke-width="1"/>
+  <text x="626" y="112" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" letter-spacing="0.6">PASS / RESOLVE RATE</text>
+  <text x="626" y="146" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="33" font-weight="800" letter-spacing="-1">76.0%</text>
+  <text x="734" y="144" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5">vs 74.3% base</text>
+  <text x="626" y="166" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12">SWE-EVO <tspan fill="#3B82F6" font-weight="700">29.2%</tspan> vs 23.6% (+5.6 pp · 0 reg)</text>
+
+  <line x1="44" y1="186" x2="856" y2="186" stroke="#21262D" stroke-width="1"/>
+
+  <rect x="44" y="204" width="10" height="10" rx="2.5" fill="#10B981"/>
+  <text x="62" y="213" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">RefactorBench (100/100 official tasks · v0.1.0)</text>
+  <text x="856" y="213" text-anchor="end" fill="#6E7681" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11.5">Reduction vs Baseline (k=3) · all p = 0.0001</text>
+
+  <line x1="220" y1="230" x2="220" y2="344" stroke="#30363D" stroke-width="1"/>
+  <text x="204" y="248" text-anchor="end" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">Blind grep / find</text>
+  <rect x="220" y="235" width="515.8" height="17" rx="3.5" fill="#10B981"/>
+  <text x="745.8" y="248" fill="#10B981" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="700">-47.9%</text>
+  <text x="803.8" y="248" fill="#6E7681" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11">0/100 reg</text>
+
+  <text x="204" y="276" text-anchor="end" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">Total tokens (large)</text>
+  <rect x="220" y="263" width="338.2" height="17" rx="3.5" fill="#10B981"/>
+  <text x="568.2" y="276" fill="#10B981" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="700">-31.4%</text>
+  <text x="626.2" y="276" fill="#6E7681" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11">N = 75</text>
+
+  <text x="204" y="304" text-anchor="end" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">Total tokens (all)</text>
+  <rect x="220" y="291" width="320.9" height="17" rx="3.5" fill="#10B981"/>
+  <text x="550.9" y="304" fill="#10B981" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="700">-29.8%</text>
+  <text x="608.9" y="304" fill="#6E7681" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11">9/9 repos</text>
+
+  <text x="204" y="332" text-anchor="end" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">LLM turns</text>
+  <rect x="220" y="319" width="305.8" height="17" rx="3.5" fill="#10B981"/>
+  <text x="535.8" y="332" fill="#10B981" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="700">-28.4%</text>
+  <text x="593.8" y="332" fill="#6E7681" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11">95/100 wins</text>
+
+  <rect x="44" y="362" width="10" height="10" rx="2.5" fill="#3B82F6"/>
+  <text x="62" y="371" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">SWE-EVO (ALL 48/48 official Docker releases · v0.1.0)</text>
+  <text x="856" y="371" text-anchor="end" fill="#6E7681" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11.5">Fix rate 38.8% vs 32.9% · 0 reg</text>
+
+  <line x1="220" y1="386" x2="220" y2="500" stroke="#30363D" stroke-width="1"/>
+  <text x="204" y="404" text-anchor="end" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">Wall time</text>
+  <rect x="220" y="391" width="203.5" height="17" rx="3.5" fill="#3B82F6"/>
+  <text x="433.5" y="404" fill="#3B82F6" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="700">-18.9%</text>
+  <text x="491.5" y="404" fill="#6E7681" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11">p = 0.0013 · 37/48 faster</text>
+
+  <text x="204" y="432" text-anchor="end" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">LLM turns</text>
+  <rect x="220" y="419" width="185.2" height="17" rx="3.5" fill="#3B82F6"/>
+  <text x="415.2" y="432" fill="#3B82F6" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="700">-17.2%</text>
+  <text x="473.2" y="432" fill="#6E7681" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11">p = 0.0001 · 43/48 wins</text>
+
+  <text x="204" y="460" text-anchor="end" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">Total tokens (all 48)</text>
+  <rect x="220" y="447" width="154.0" height="17" rx="3.5" fill="#3B82F6"/>
+  <text x="384.0" y="460" fill="#3B82F6" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="700">-14.3%</text>
+  <text x="442.0" y="460" fill="#6E7681" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11">p = 0.0001 · 38/48 wins (-15.4% large)</text>
+
+  <text x="204" y="488" text-anchor="end" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500">Blind grep / find</text>
+  <rect x="220" y="475" width="105.5" height="17" rx="3.5" fill="#3B82F6"/>
+  <text x="335.5" y="488" fill="#3B82F6" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="700">-9.8%</text>
+  <text x="385.5" y="488" fill="#6E7681" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11">p = 0.0083 · -14.7% large</text>
+
+  <text x="44" y="526" fill="#6E7681" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11">All 148 official tasks (zero slices) · Tectum v0.1.0 (k=1) vs Baseline (k=3) · Full k=3 tables &amp; honest limits below</text>
+  <text x="856" y="526" text-anchor="end" fill="#6E7681" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11">@078sky</text>
+</svg>

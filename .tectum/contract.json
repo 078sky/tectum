@@ -1,0 +1,125 @@
+{
+  "schema_version": 2,
+  "description": "Dogfood architecture contract for Tectum (TypeScript + Python): L0_Core (0 external deps) -> L1_Extractors (isolated siblings) -> L2_Engine -> L3_Guards / L3_Templates -> L4_CLI.",
+  "languages": ["typescript", "python"],
+  "scan_roots": ["src"],
+  "scan_extensions": [".ts", ".py"],
+  "scan_excludes": ["**/node_modules/**", "**/dist/**", "**/.tectum/**"],
+  "layers": [
+    {
+      "id": "L0_Core",
+      "rank": 0,
+      "globs": ["src/core/**"],
+      "allow": [],
+      "description": "Pure language-agnostic GraphIR schema, glob matching, graph/dedup algorithms, contract loader, and anti-weakening ratchet (0 external deps)."
+    },
+    {
+      "id": "L1_Extractors",
+      "rank": 1,
+      "globs": ["src/extractors/**"],
+      "allow": ["L0_Core"],
+      "description": "Pluggable language extractors (isolated siblings under src/extractors/languages/*) emitting unified GraphIR."
+    },
+    {
+      "id": "L2_Engine",
+      "rank": 2,
+      "globs": ["src/engine/**"],
+      "allow": ["L0_Core", "L1_Extractors"],
+      "description": "GraphIR map builder, compact/area/flow views, and deterministic architecture/dataflow/SSOT gate."
+    },
+    {
+      "id": "L3_Guards",
+      "rank": 3,
+      "globs": ["src/guards/**"],
+      "allow": ["L0_Core", "L1_Extractors", "L2_Engine"],
+      "description": "Pragmatic PreToolUse agent seatbelt, git-hook/CI diff guard, and verification stamps."
+    },
+    {
+      "id": "L3_Templates",
+      "rank": 3,
+      "globs": ["src/templates/**"],
+      "allow": ["L0_Core"],
+      "description": "Project scaffolding templates for tectum init."
+    },
+    {
+      "id": "L4_CLI",
+      "rank": 4,
+      "globs": ["src/cli.ts", "src/index.ts"],
+      "allow": ["L0_Core", "L1_Extractors", "L2_Engine", "L3_Guards", "L3_Templates"],
+      "description": "Unified tectum CLI entrypoint."
+    }
+  ],
+  "isolated_siblings": ["src/extractors/languages/*"],
+  "frozen": ["src/core/**"],
+  "strict_type_cycle_layers": ["L0_Core", "L1_Extractors", "L2_Engine", "L3_Guards", "L3_Templates", "L4_CLI"],
+  "allowed_cycles": [],
+  "effects": [
+    {
+      "name": "no-compiler-or-child-process-in-core",
+      "forbidden_imports": "^(?:typescript|node:child_process|child_process)$",
+      "forbidden_layers": ["L0_Core"]
+    }
+  ],
+  "capabilities": {
+    "core.ir": { "owner_layer": "L0_Core", "single_owner": true, "scope": "Unified GraphIR schema" },
+    "core.glob-match": { "owner_layer": "L0_Core", "single_owner": true, "scope": "POSIX glob matching and canonical type/signature helpers" },
+    "core.graph-algo": { "owner_layer": "L0_Core", "single_owner": true, "scope": "Iterative Tarjan SCC and Johnson cycle enumeration" },
+    "core.dedup": { "owner_layer": "L0_Core", "single_owner": true, "scope": "Structural type, shingle clone, and constant deduplication" },
+    "core.contract": { "owner_layer": "L0_Core", "single_owner": true, "scope": "Contract loading, fail-closed schema validation, and safe file collection" },
+    "core.ratchet": { "owner_layer": "L0_Core", "single_owner": true, "scope": "Anti-weakening contract ratchet and append-only ledger verification" },
+    "extractors.protocol": { "owner_layer": "L1_Extractors", "single_owner": true, "scope": "LanguageExtractor protocol and batch GraphIR extraction contract" },
+    "extractors.registry": { "owner_layer": "L1_Extractors", "single_owner": true, "scope": "Builtin language extractor registry and contract selector" },
+    "extractors.typescript": { "owner_layer": "L1_Extractors", "single_owner": true, "scope": "TypeScript/JavaScript extractor powered by TypeScript Compiler API" },
+    "extractors.python": { "owner_layer": "L1_Extractors", "single_owner": true, "scope": "Python stdlib AST batch extractor" },
+    "engine.map": { "owner_layer": "L2_Engine", "single_owner": true, "scope": "Unified GraphIR builder and incremental cache" },
+    "engine.views": { "owner_layer": "L2_Engine", "single_owner": true, "scope": "Compact, area, and dataflow projections over GraphIR" },
+    "engine.naming": { "owner_layer": "L2_Engine", "single_owner": true, "scope": "Naming conventions, entry doors, capability ownership, and static broken-call checks" },
+    "engine.quality": { "owner_layer": "L2_Engine", "single_owner": true, "scope": "Data boundaries, single-writer state, structural hygiene, and dedup gates" },
+    "engine.gate": { "owner_layer": "L2_Engine", "single_owner": true, "scope": "Deterministic contract evaluator over GraphIR" },
+    "guards.agent": { "owner_layer": "L3_Guards", "single_owner": true, "scope": "Pragmatic PreToolUse AI-agent seatbelt" },
+    "guards.git": { "owner_layer": "L3_Guards", "single_owner": true, "scope": "Git hooks, commit-range verifier, and verification stamps" },
+    "templates.scaffold": { "owner_layer": "L3_Templates", "single_owner": true, "scope": "Project scaffolder for tectum init" },
+    "cli.main": { "owner_layer": "L4_CLI", "single_owner": true, "scope": "Unified tectum CLI entrypoint" }
+  },
+  "data_boundaries": {
+    "forbid_multi_writer_state": true
+  },
+  "dedup": {
+    "forbid_type_duplicates": true,
+    "min_type_fields": 3,
+    "min_type_similarity": 0.70,
+    "forbid_function_clones": true,
+    "min_clone_loc": 15,
+    "min_clone_shingles": 25,
+    "min_clone_jaccard": 0.55,
+    "forbid_duplicate_constants": true
+  },
+  "hygiene": {
+    "max_function_loc": 150,
+    "max_file_loc": 700,
+    "max_dir_files": 15,
+    "forbid_silent_except": true,
+    "forbid_missing_context_manager": true,
+    "forbid_broken_calls": true,
+    "forbid_private_imports": true,
+    "forbid_hardcoded_user_paths": true,
+    "forbid_inline_imports_layers": ["L0_Core", "L1_Extractors", "L2_Engine"]
+  },
+  "hooks": {
+    "protected_branches": ["main", "master"],
+    "append_only_files": [],
+    "isolated_files": [],
+    "stamp_filename": "tectum_check_stamps.json",
+    "forbid_tainted_stamps": true,
+    "check_command": "node dist/src/cli.js check --no-cache"
+  },
+  "exceptions": {
+    "layer_edges": [],
+    "cycles": [],
+    "effects": [],
+    "naming": [],
+    "type_duplicates": [],
+    "function_clones": [],
+    "duplicate_constants": []
+  }
+}

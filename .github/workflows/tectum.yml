@@ -1,0 +1,115 @@
+name: Tectum Self-Check & Test Suite
+
+on:
+  pull_request:
+  push:
+    branches: ['**']
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Typecheck, Build, Dogfood Gate & Tests (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+      - name: Install dependencies
+        run: npm ci
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Lint TypeScript (Biome)
+        run: npm run lint
+      - name: Dead code & unused exports (Knip)
+        run: npm run lint:dead
+      - name: Lint Python extractor (Ruff)
+        uses: astral-sh/ruff-action@v3
+        with:
+          args: check --target-version py38 --select F,B,S src/extractors/languages/python/
+      - name: Python extractor syntax compile (py_compile)
+        run: npm run lint:py
+      - name: Build
+        run: npm run build
+      - name: Dogfood architecture contract gate (tectum check)
+        run: node dist/src/cli.js check --no-cache
+      - name: Test suite
+        run: npm test
+      - name: Commit-range anti-weakening ratchet (git-guard ci-diff)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          ZERO_SHA="0000000000000000000000000000000000000000"
+          DEFAULT_BRANCH="${DEFAULT_BRANCH:-main}"
+          is_protected_ref() {
+            node -e '
+              const fs = require("node:fs");
+              const ref = (process.env.REF_NAME || "").trim().toLowerCase();
+              const def = (process.env.DEFAULT_BRANCH || "main").trim().toLowerCase();
+              const set = new Set(["main", "master", def]);
+              if (fs.existsSync(".tectum/contract.json")) {
+                const c = JSON.parse(fs.readFileSync(".tectum/contract.json", "utf8"));
+                const pbs = c && c.hooks && Array.isArray(c.hooks.protected_branches) ? c.hooks.protected_branches : [];
+                for (const b of pbs) if (typeof b === "string" && b.trim()) set.add(b.trim().toLowerCase().replace(/^refs\/heads\//, ""));
+              }
+              process.exit(set.has(ref) ? 0 : 1);
+            '
+          }
+          run_new_branch_or_orphan_diff() {
+            if [ "$REF_NAME" != "$DEFAULT_BRANCH" ] && git rev-parse --verify "origin/${DEFAULT_BRANCH}^{commit}" >/dev/null 2>&1; then
+              MB="$(git merge-base "origin/${DEFAULT_BRANCH}" "$PUSH_AFTER" 2>/dev/null || true)"
+              if [ -n "$MB" ] && [ "$MB" != "$PUSH_AFTER" ]; then
+                node dist/src/cli.js git-guard ci-diff --base "$MB" --head "$PUSH_AFTER"
+              elif [ -z "$MB" ]; then
+                node dist/src/cli.js git-guard ci-diff --base "origin/${DEFAULT_BRANCH}" --head "$PUSH_AFTER"
+              else
+                node dist/src/cli.js git-guard ci-diff --head "$PUSH_AFTER"
+              fi
+            else
+              node dist/src/cli.js git-guard ci-diff --head "$PUSH_AFTER"
+            fi
+          }
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if [ -z "$PR_BASE" ] || ! git cat-file -e "${PR_BASE}^{commit}" 2>/dev/null; then
+              echo "[tectum-guard] pull_request base SHA '${PR_BASE}' is missing or unreachable (fail-closed)" >&2
+              exit 1
+            fi
+            node dist/src/cli.js git-guard ci-diff --base "$PR_BASE" --head "$PUSH_AFTER"
+          elif [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "$ZERO_SHA" ]; then
+            if git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+              node dist/src/cli.js git-guard ci-diff --base "$PUSH_BEFORE" --head "$PUSH_AFTER"
+            elif is_protected_ref; then
+              echo "[tectum-guard] force-push or unreachable base '${PUSH_BEFORE}' on protected branch '${REF_NAME}' (fail-closed)" >&2
+              exit 1
+            else
+              run_new_branch_or_orphan_diff
+            fi
+          else
+            run_new_branch_or_orphan_diff
+          fi
+
+  smoke-node20:
+    name: Node 20 Dist Smoke Test (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+      - name: Install dependencies
+        run: npm ci
+      - name: Build
+        run: npm run build
+      - name: Node 20 CLI smoke test
+        run: node dist/src/cli.js --version && node dist/src/cli.js check --no-cache

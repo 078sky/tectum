@@ -1,0 +1,7 @@
+# Protected Tectum contract, mechanical hooks, and CI workflows.
+/.tectum/ @078sky
+/.githooks/ @078sky
+/.agents/ @078sky
+/.claude/ @078sky
+/.cursor/ @078sky
+/.github/ @078sky

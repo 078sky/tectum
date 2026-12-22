@@ -1,0 +1,30 @@
+#!/bin/sh
+set -eu
+HOOK_REPO="$(cd "$(dirname "$0")/.." && pwd)"
+REPO="$(env -u GIT_WORK_TREE -u GIT_DIR -u GIT_COMMON_DIR git rev-parse --show-toplevel 2>/dev/null || printf '%s' "${HOOK_REPO}")"
+MAIN_REPO=""
+COMMON_DIR="$(env -u GIT_WORK_TREE -u GIT_DIR -u GIT_COMMON_DIR git -C "${REPO}" rev-parse --git-common-dir 2>/dev/null || true)"
+if [ -n "${COMMON_DIR}" ]; then
+  case "${COMMON_DIR}" in
+    /*) MAIN_REPO="$(cd "${COMMON_DIR}/.." 2>/dev/null && pwd || true)" ;;
+    *) MAIN_REPO="$(cd "${REPO}/${COMMON_DIR}/.." 2>/dev/null && pwd || true)" ;;
+  esac
+fi
+if [ -x "${HOOK_REPO}/node_modules/.bin/tectum" ]; then
+  exec "${HOOK_REPO}/node_modules/.bin/tectum" git-guard pre-push --root "${REPO}" "$@"
+elif [ -f "${HOOK_REPO}/dist/src/cli.js" ]; then
+  exec node "${HOOK_REPO}/dist/src/cli.js" git-guard pre-push --root "${REPO}" "$@"
+elif [ -n "${MAIN_REPO}" ] && [ -x "${MAIN_REPO}/node_modules/.bin/tectum" ]; then
+  exec "${MAIN_REPO}/node_modules/.bin/tectum" git-guard pre-push --root "${REPO}" "$@"
+elif [ -n "${MAIN_REPO}" ] && [ -f "${MAIN_REPO}/dist/src/cli.js" ]; then
+  exec node "${MAIN_REPO}/dist/src/cli.js" git-guard pre-push --root "${REPO}" "$@"
+elif [ -x "${REPO}/node_modules/.bin/tectum" ]; then
+  exec "${REPO}/node_modules/.bin/tectum" git-guard pre-push --root "${REPO}" "$@"
+elif [ -f "${REPO}/dist/src/cli.js" ]; then
+  exec node "${REPO}/dist/src/cli.js" git-guard pre-push --root "${REPO}" "$@"
+elif command -v tectum >/dev/null 2>&1; then
+  exec tectum git-guard pre-push --root "${REPO}" "$@"
+else
+  echo "[tectum-guard] tectum CLI not found (run npm run build or install tectum)" >&2
+  exit 1
+fi

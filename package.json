@@ -1,0 +1,66 @@
+{
+  "name": "tectum",
+  "version": "0.1.0",
+  "description": "Deterministic architecture map, dataflow IR, SSOT gate, and anti-weakening ratchet for AI-assisted codebases.",
+  "license": "MIT",
+  "author": "078sky",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/078sky/tectum.git"
+  },
+  "homepage": "https://github.com/078sky/tectum#readme",
+  "bugs": {
+    "url": "https://github.com/078sky/tectum/issues"
+  },
+  "keywords": [
+    "architecture",
+    "static-analysis",
+    "dataflow",
+    "ai-agents",
+    "typescript",
+    "python",
+    "ratchet",
+    "git-hooks"
+  ],
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "files": [
+    "dist/src/",
+    "!dist/**/__pycache__/**",
+    "!**/*.pyc",
+    "README.md",
+    "LICENSE"
+  ],
+  "main": "./dist/src/index.js",
+  "types": "./dist/src/index.d.ts",
+  "bin": {
+    "tectum": "dist/src/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "default": "./dist/src/index.js"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "lint": "biome lint --error-on-warnings",
+    "lint:dead": "knip",
+    "lint:py": "node scripts/build.mjs --py-compile",
+    "build": "node scripts/build.mjs",
+    "pretest": "node scripts/build.mjs --if-missing",
+    "test": "node --test \"tests/*.test.ts\"",
+    "check": "npm run typecheck && npm run lint && npm run lint:dead && npm run lint:py && npm run build && node dist/src/cli.js check --no-cache && npm test",
+    "prepublishOnly": "npm run check"
+  },
+  "dependencies": {
+    "typescript": "^5.8.2"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.11",
+    "@types/node": "^22.13.10",
+    "knip": "^6.56.2"
+  }
+}
