@@ -116,6 +116,7 @@ export function checkHygieneAndFunctionCaps(
   graph: GraphIR,
   contract: JsonObject,
   addV: (rule: string, detail: string) => void,
+  isTestOnlyFile?: (rel: string) => boolean,
 ): void {
   const knownLayers = knownLayerIds(contract);
   const hh = contract.hygiene;
@@ -186,6 +187,7 @@ export function checkHygieneAndFunctionCaps(
       else addV("hygiene", `hygiene.legacy_function_loc_caps['${ck}'] must be a positive int (fail-closed)`);
     }
     for (const rel of allFiles) {
+      if (isTestOnlyFile?.(rel)) continue;
       const info = graph.files[rel]!;
       const lcap = info.layer ? validLayerCaps.get(info.layer) : undefined;
       const effMax = lcap !== undefined ? Math.min(maxLoc, lcap) : maxLoc;
@@ -223,6 +225,7 @@ export function checkStructuralHygiene(
   graph: GraphIR,
   contract: JsonObject,
   addV: (rule: string, detail: string) => void,
+  isTestOnlyFile?: (rel: string) => boolean,
 ): void {
   const hh = contract.hygiene;
   if (!isPlainObject(hh)) return;
@@ -279,21 +282,24 @@ export function checkStructuralHygiene(
   for (const rel of Object.keys(graph.files).sort(cmpStr)) {
     const info = graph.files[rel]!;
     const fl = info.layer ?? "UNASSIGNED";
-    if (path.posix.basename(rel) !== "__init__.py" && !isTestFilePath(rel)) {
+    const testOnly = Boolean(isTestOnlyFile?.(rel));
+    if (path.posix.basename(rel) !== "__init__.py" && !isTestFilePath(rel) && !testOnly) {
       const dir = path.posix.dirname(rel);
       dirCounts.set(dir, (dirCounts.get(dir) ?? 0) + 1);
     }
     const lcap = layerFileCaps.get(fl);
     const effFloc = lcap !== undefined && maxFileLoc !== null ? Math.min(maxFileLoc, lcap) : (lcap ?? maxFileLoc);
-    if (effFloc !== null && info.loc > effFloc) {
+    if (!testOnly && effFloc !== null && info.loc > effFloc) {
       addV("file_too_large", `${rel} (${fl}) is ${info.loc} LOC (limit ${effFloc}) | FIX: Split responsibilities into focused cohesive modules under ${fl}.`);
     }
-    for (const fn of info.functions) {
-      if (maxParams !== null && !fn.gpuJit && fn.paramCount > maxParams) {
-        addV("too_many_params", `${rel}:${fn.line} function '${fn.name}' takes ${fn.paramCount} parameters (limit ${maxParams}) | FIX: Group related parameters into a config/request model.`);
-      }
-      if (maxNest !== null && fn.maxNesting > maxNest) {
-        addV("deep_nesting", `${rel}:${fn.line} function '${fn.name}' has nesting depth ${fn.maxNesting} (limit ${maxNest}) | FIX: Flatten with early returns or extract helpers.`);
+    if (!testOnly) {
+      for (const fn of info.functions) {
+        if (maxParams !== null && !fn.gpuJit && fn.paramCount > maxParams) {
+          addV("too_many_params", `${rel}:${fn.line} function '${fn.name}' takes ${fn.paramCount} parameters (limit ${maxParams}) | FIX: Group related parameters into a config/request model.`);
+        }
+        if (maxNest !== null && fn.maxNesting > maxNest) {
+          addV("deep_nesting", `${rel}:${fn.line} function '${fn.name}' has nesting depth ${fn.maxNesting} (limit ${maxNest}) | FIX: Flatten with early returns or extract helpers.`);
+        }
       }
     }
     if (hh.forbid_silent_except === true && !isTestFilePath(rel)) {

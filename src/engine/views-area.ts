@@ -1,145 +1,146 @@
-/** Shared query/formatting helpers and focused `area` card projection over GraphIR. */
+/** Focused `area` card projection and symbol-importer rendering over GraphIR. */
 
 import path from "node:path";
 
-import { isTestFilePath } from "../core/glob.ts";
 import { cmpStr } from "../core/graph.ts";
-import type { CallEdge, EffectTag, FileInfo, GraphIR } from "../core/ir.ts";
+import type { FileInfo, GraphIR } from "../core/ir.ts";
+import {
+  collectSubtypesMap,
+  fileMatchesPart,
+  filterSubtypesForType,
+  formatListPreview,
+  identHasToken,
+  isEmptyPackageMarker,
+  isReexportOrLazyBarrel,
+  isTestFile,
+  matchesQueryOrTokens,
+  normQuery,
+  ownGet,
+  parseTargetQuery,
+  queryBigrams,
+  renderAreaFallbackImporters,
+  renderSymbolImportersLines,
+  shortQueryTokens,
+  sortProdFirst,
+  splitQueryTokens,
+  type SubtypeRef,
+} from "./views-query.ts";
 
-const IO_EFFECTS: ReadonlySet<EffectTag> = new Set(["db_read", "db_write", "http", "fs_read", "fs_write", "exec"]);
-const IDENT_SYM_RE = /^[\p{ID_Start}_$][\p{ID_Continue}$.]*$/u;
-const TEST_LAYER_RE = /(?:^|_)tests?$/i;
 const AREA_CARDS_BUDGET = 2500;
 
-export function ownGet<T>(rec: Readonly<Record<string, T>>, key: string): T | undefined {
-  return Object.hasOwn(rec, key) ? rec[key] : undefined;
-}
-
-export function isTestFile(graph: GraphIR, filePath: string): boolean {
-  return isTestFilePath(filePath) || TEST_LAYER_RE.test(ownGet(graph.files, filePath)?.layer ?? "");
-}
-
-export function normQuery(s: string): string {
-  return s.trim().toLowerCase().replaceAll("-", "_");
-}
-
-export function parseTargetQuery(raw?: string): { readonly q: string; readonly filePart: string; readonly symPart: string } {
-  const trimmed = (raw ?? "").trim();
-  const sep = trimmed.indexOf("::");
-  if (sep >= 0) {
-    return {
-      q: normQuery(trimmed),
-      filePart: normQuery(trimmed.slice(0, sep)),
-      symPart: normQuery(trimmed.slice(sep + 2)),
-    };
-  }
-  const colon = trimmed.lastIndexOf(":");
-  if (colon > 0 && colon < trimmed.length - 1) {
-    const left = trimmed.slice(0, colon);
-    const right = trimmed.slice(colon + 1);
-    const normLeft = left.replaceAll("\\", "/");
-    const looksLikeFile =
-      (normLeft.includes("/") || normLeft.includes(".")) &&
-      !normLeft.endsWith("/") &&
-      !/\s$/.test(normLeft) &&
-      !/[\r\n\t]/.test(normLeft) &&
-      !/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(normLeft);
-    if (looksLikeFile && IDENT_SYM_RE.test(right)) {
-      return {
-        q: normQuery(trimmed),
-        filePart: normQuery(normLeft),
-        symPart: normQuery(right),
-      };
-    }
-  }
-  const nq = normQuery(trimmed);
-  return { q: nq, filePart: "", symPart: "" };
-}
-
-export function appendBudgetedSection(
-  out: string[],
-  header: string,
-  items: readonly string[],
-  maxItems: number,
-  charBudget: number,
-  moreSuffix: string,
-): void {
-  if (items.length === 0) return;
-  out.push("", header);
-  let used = header.length + 2;
-  let shown = 0;
-  for (const line of items) {
-    if (shown >= maxItems || (shown > 0 && used + line.length + 1 > charBudget)) break;
-    out.push(line);
-    used += line.length + 1;
-    shown += 1;
-  }
-  if (shown < items.length) out.push(`  ... +${items.length - shown} more ${moreSuffix}`);
-}
-
-export function isProdLoopIoEdge(graph: GraphIR, edge: CallEdge): boolean {
-  return !isTestFile(graph, edge.fromFile) && edge.inLoop && edge.effects.some((e) => IO_EFFECTS.has(e));
-}
-
-function formatListPreview(items: readonly string[], limit: number): string {
-  if (items.length === 0) return "none";
-  if (items.length <= limit) return items.join(", ");
-  return `${items.slice(0, limit).join(", ")} (+${items.length - limit} more)`;
-}
-
-function formatImporterWithLine(graph: GraphIR, importerPath: string, symName: string): string {
-  const info = ownGet(graph.files, importerPath);
-  if (info) {
-    for (const imp of info.imports) {
-      if (imp.names.includes(symName) || imp.aliases.includes(symName) || imp.asname === symName) {
-        return `${importerPath}:${imp.line}`;
-      }
-    }
-  }
-  return importerPath;
-}
-
-function sortProdFirst(graph: GraphIR, paths: readonly string[]): string[] {
-  return [...new Set(paths)].sort((a, b) => Number(isTestFile(graph, a)) - Number(isTestFile(graph, b)) || cmpStr(a, b));
-}
-
-function fileMatchesQuery(f: FileInfo, nq: string): { readonly hit: boolean; readonly exact: boolean } {
+function fileMatchesQuery(f: FileInfo, nq: string): { readonly hit: boolean; readonly rank: 0 | 1 | 2 | 3 } {
   const base = normQuery(path.posix.basename(f.path));
   const stem = normQuery(path.posix.basename(f.path, path.posix.extname(f.path)));
   const mod = normQuery(f.module ?? "");
-  const exactSym =
+  const dotIdx = nq.indexOf(".");
+  const dotLhs = dotIdx > 0 ? nq.slice(0, nq.lastIndexOf(".")) : "";
+  const dotRhs = dotIdx > 0 ? nq.slice(nq.lastIndexOf(".") + 1) : "";
+  const dotModMatch = Boolean(dotLhs && dotRhs) && (stem === dotLhs || (mod.length > 0 && (mod === dotLhs || mod.endsWith(`.${dotLhs}`))));
+  const exactDef =
     stem === nq ||
     base === nq ||
     normQuery(f.path) === nq ||
     (mod.length > 0 && (mod === nq || mod.endsWith(`.${nq}`))) ||
     f.types.some((t) => normQuery(t.name) === nq) ||
-    f.functions.some((fn) => normQuery(fn.name) === nq) ||
+    f.functions.some((fn) => normQuery(fn.name) === nq || (fn.owner !== null && normQuery(`${fn.owner}.${fn.name}`) === nq)) ||
     f.publicConstants.some((c) => normQuery(c.name) === nq) ||
     f.highEntropyConstants.some((c) => normQuery(c.name) === nq) ||
     f.localStates.some((s) => normQuery(s.name) === nq) ||
-    f.publicDecls.some((d) => normQuery(d.name) === nq) ||
-    f.typeStoredProps.some((p) => !p.inLocalType && normQuery(p.name) === nq);
-  if (exactSym) return { hit: true, exact: true };
+    f.publicDecls.some(
+      (d) =>
+        d.kind !== "property" &&
+        d.kind !== "reexport" &&
+        (normQuery(d.name) === nq || (d.kind === "method" && normQuery(d.name).endsWith(`.${nq}`))),
+    ) ||
+    (dotModMatch &&
+      (f.functions.some((fn) => normQuery(fn.name) === dotRhs) ||
+        f.types.some((t) => normQuery(t.name) === dotRhs) ||
+        f.publicConstants.some((c) => normQuery(c.name) === dotRhs) ||
+        f.publicDecls.some((d) => d.kind !== "property" && normQuery(d.name) === dotRhs)));
+  if (exactDef) return { hit: true, rank: isEmptyPackageMarker(f) ? 3 : isReexportOrLazyBarrel(f) ? 1 : 0 };
+  const defSub =
+    stem.includes(nq) ||
+    f.types.some((t) => normQuery(t.name).includes(nq)) ||
+    f.functions.some((fn) => normQuery(fn.name).includes(nq) || (fn.owner !== null && normQuery(`${fn.owner}.${fn.name}`).includes(nq))) ||
+    f.publicConstants.some((c) => normQuery(c.name).includes(nq)) ||
+    f.localStates.some((s) => normQuery(s.name).includes(nq)) ||
+    f.publicDecls.some((d) => d.kind === "method" && normQuery(d.name).includes(nq));
+  if (defSub) return { hit: true, rank: 1 };
+  const exactField =
+    f.publicDecls.some((d) => d.kind === "property" && (normQuery(d.name) === nq || normQuery(d.name).endsWith(`.${nq}`))) ||
+    f.typeStoredProps.some((p) => !p.inLocalType && (normQuery(p.name) === nq || (p.ownerType !== null && normQuery(`${p.ownerType}.${p.name}`) === nq)));
+  if (exactField) return { hit: true, rank: 2 };
   const sub =
     normQuery(f.path).includes(nq) ||
     (mod.length > 0 && mod.includes(nq)) ||
     normQuery(f.layer ?? "").includes(nq) ||
     f.capabilities.some((c) => normQuery(c.id).includes(nq)) ||
-    f.types.some((t) => normQuery(t.name).includes(nq)) ||
-    f.functions.some((fn) => normQuery(fn.name).includes(nq)) ||
-    f.publicConstants.some((c) => normQuery(c.name).includes(nq)) ||
     f.highEntropyConstants.some((c) => normQuery(c.name).includes(nq)) ||
-    f.localStates.some((s) => normQuery(s.name).includes(nq)) ||
     f.publicDecls.some((d) => normQuery(d.name).includes(nq)) ||
-    f.typeStoredProps.some((p) => !p.inLocalType && normQuery(p.name).includes(nq));
-  return { hit: sub, exact: false };
+    f.typeStoredProps.some((p) => !p.inLocalType && (normQuery(p.name).includes(nq) || (p.ownerType !== null && normQuery(`${p.ownerType}.${p.name}`).includes(nq))));
+  return { hit: sub, rank: 3 };
 }
 
-export function fileMatchesPart(graph: GraphIR, filePath: string, filePart: string): boolean {
-  if (!filePart) return true;
-  if (normQuery(filePath).includes(filePart)) return true;
-  const mod = ownGet(graph.files, filePath)?.module;
-  return Boolean(mod && normQuery(mod).includes(filePart));
+function fileDefNames(info: FileInfo): string[] {
+  const stem = path.posix.basename(info.path, path.posix.extname(info.path));
+  const out: string[] = [stem];
+  for (const t of info.types) out.push(t.name);
+  for (const fn of info.functions) out.push(fn.owner ? `${fn.owner}.${fn.name}` : fn.name);
+  for (const c of info.publicConstants) out.push(c.name);
+  for (const s of info.localStates) out.push(s.name);
+  for (const d of info.publicDecls) if (d.kind !== "property") out.push(d.name);
+  return out;
+}
+
+function fileHasTokenWord(info: FileInfo, tok: string): boolean {
+  if (identHasToken(info.path, tok) || (info.module ? identHasToken(info.module, tok) : false)) return true;
+  if (fileDefNames(info).some((nm) => identHasToken(nm, tok))) return true;
+  if (info.highEntropyConstants.some((c) => identHasToken(c.name, tok))) return true;
+  if (info.publicDecls.some((d) => identHasToken(d.name, tok))) return true;
+  return info.typeStoredProps.some((p) => !p.inLocalType && identHasToken(p.name, tok));
+}
+
+interface MultiTokenScore {
+  readonly joinedDef: boolean;
+  readonly bigramDefHits: number;
+  readonly maxSymTokenHits: number;
+  readonly exactDefHits: number;
+  readonly pathHits: number;
+  readonly defHits: number;
+  readonly hits: number;
+  readonly bestRank: number;
+}
+
+function scoreMultiTokenFile(info: FileInfo, tokens: readonly string[], joined: string, bigrams: readonly string[], shortToks: readonly string[] = []): MultiTokenScore {
+  const stemRaw = path.posix.basename(info.path, path.posix.extname(info.path));
+  const stem = normQuery(stemRaw);
+  const dirSegs = path.posix.dirname(info.path).toLowerCase().split("/");
+  const defNames = fileDefNames(info);
+  const joinedDef = defNames.some((nm) => normQuery(nm).includes(joined));
+  let bigramDefHits = 0;
+  for (const bg of bigrams) if (defNames.some((nm) => normQuery(nm).includes(bg))) bigramDefHits += 1;
+  let maxSymTokenHits = 0;
+  for (const nm of defNames) {
+    let cnt = 0;
+    for (const tok of tokens) if (identHasToken(nm, tok)) cnt += 1;
+    if (cnt > maxSymTokenHits) maxSymTokenHits = cnt;
+  }
+  let pathHits = 0, defHits = 0, exactDefHits = 0, hits = 0, bestRank = 4;
+  for (const st of shortToks) {
+    if (stem === st || dirSegs.includes(st)) { pathHits += 1; defHits += 1; hits += 1; }
+  }
+  for (const tok of tokens) {
+    if (identHasToken(stemRaw, tok) || dirSegs.includes(tok)) pathHits += 1;
+    if (defNames.some((nm) => identHasToken(nm, tok))) defHits += 1;
+    if (!fileHasTokenWord(info, tok)) continue;
+    hits += 1;
+    const m = fileMatchesQuery(info, tok);
+    if (m.hit) {
+      if (m.rank === 0) exactDefHits += 1;
+      if (m.rank < bestRank) bestRank = m.rank;
+    }
+  }
+  return { joinedDef, bigramDefHits, maxSymTokenHits, exactDefHits, pathHits, defHits, hits, bestRank };
 }
 
 export function matchAreaFiles(graph: GraphIR, topic: string): FileInfo[] {
@@ -160,56 +161,72 @@ export function matchAreaFiles(graph: GraphIR, topic: string): FileInfo[] {
   }
   const scored: { readonly info: FileInfo; readonly tier: number; readonly fanIn: number }[] = [];
   for (const info of Object.values(graph.files)) {
-    const m = nq ? fileMatchesQuery(info, nq) : { hit: true, exact: false };
+    const m = nq ? fileMatchesQuery(info, nq) : { hit: true, rank: 3 as const };
     const symExact = symMatchByFile.get(info.path);
     const hit = m.hit || symExact !== undefined;
     if (!hit) continue;
-    const exact = m.exact || symExact === true;
+    const barrel = isReexportOrLazyBarrel(info);
+    const symRank = symExact === true ? (barrel ? 1 : 0) : 3;
+    const matchRank = m.hit ? (symExact === true ? Math.min(m.rank, symRank) : m.rank) : symRank;
     const isTest = isTestFile(graph, info.path);
-    const tier = (isTest ? 2 : 0) + (exact ? 0 : 1);
+    const tier = (isTest ? 8 : 0) + matchRank;
     scored.push({ info, tier, fanIn: (ownGet(graph.usedBy, info.path) ?? []).length });
   }
   scored.sort((a, b) => a.tier - b.tier || b.fanIn - a.fanIn || cmpStr(a.info.path, b.info.path));
-  return scored.map((s) => s.info);
+  const hasProdHit = scored.some((s) => s.tier < 8);
+  if (hasProdHit || filePart || topic.includes("/") || topic.includes("\\") || topic.includes(":")) {
+    return scored.map((s) => s.info);
+  }
+  // Multi-token fallback runs on 0 hits OR test-only hits (`#88`, e.g. `topicEvents` matching test helper only).
+  const tokens = splitQueryTokens(topic);
+  const shortToks = shortQueryTokens(topic);
+  if (tokens.length + shortToks.length < 2) return scored.map((s) => s.info);
+  const joined = tokens.join("");
+  const bigrams = queryBigrams(topic);
+  const hasSpaces = /\s/.test(topic.trim());
+  const spacedChunks = hasSpaces
+    ? [...new Set(topic.trim().split(/\s+/).map(normQuery).filter((w) => w.length >= 5))]
+    : [];
+  const totalToks = tokens.length + shortToks.length;
+  const minHits = hasSpaces ? 2 : Math.max(2, Math.ceil(totalToks * 0.5));
+  const multi: (MultiTokenScore & { readonly info: FileInfo; readonly isTest: boolean; readonly fanIn: number })[] = [];
+  for (const info of Object.values(graph.files)) {
+    const sc = scoreMultiTokenFile(info, tokens, joined, bigrams, shortToks);
+    const hasSpacedExactDef = spacedChunks.some((ch) => fileMatchesQuery(info, ch).rank === 0);
+    if (sc.hits >= minHits || hasSpacedExactDef) {
+      multi.push({ info, isTest: isTestFile(graph, info.path), ...sc, fanIn: (ownGet(graph.usedBy, info.path) ?? []).length });
+    }
+  }
+  multi.sort(
+    (a, b) =>
+      Number(a.isTest) - Number(b.isTest) ||
+      Number(!a.joinedDef) - Number(!a.joinedDef) ||
+      b.bigramDefHits - a.bigramDefHits ||
+      b.maxSymTokenHits - a.maxSymTokenHits ||
+      b.exactDefHits - a.exactDefHits ||
+      b.defHits - a.defHits ||
+      b.hits - a.hits ||
+      b.pathHits - a.pathHits ||
+      a.bestRank - b.bestRank ||
+      b.fanIn - a.fanIn ||
+      cmpStr(a.info.path, b.info.path),
+  );
+  if (scored.length === 0) return multi.map((s) => s.info);
+  const merged: FileInfo[] = [];
+  const seen = new Set<string>();
+  for (const m of multi) {
+    if (!m.isTest && !seen.has(m.info.path)) { seen.add(m.info.path); merged.push(m.info); }
+  }
+  for (const s of scored) {
+    if (!seen.has(s.info.path)) { seen.add(s.info.path); merged.push(s.info); }
+  }
+  for (const m of multi) {
+    if (!seen.has(m.info.path)) { seen.add(m.info.path); merged.push(m.info); }
+  }
+  return merged;
 }
 
-export function renderSymbolImportersLines(
-  graph: GraphIR,
-  q: string,
-  filePart: string,
-  symPart: string,
-  opts: { readonly maxSymbols?: number; readonly maxImporters?: number; readonly charBudget?: number } = {},
-): string[] {
-  if (!q) return [];
-  const maxSymbols = opts.maxSymbols ?? 20;
-  const maxImporters = opts.maxImporters ?? 30;
-  const charBudget = opts.charBudget ?? Number.POSITIVE_INFINITY;
-  const symHits = Object.entries(graph.symbolUsedBy)
-    .filter(([k]) => {
-      const sep = k.indexOf("::");
-      const file = sep >= 0 ? k.slice(0, sep) : k;
-      const sym = sep >= 0 ? k.slice(sep + 2) : k;
-      if (filePart && symPart) return fileMatchesPart(graph, file, filePart) && normQuery(sym).includes(symPart);
-      return normQuery(sym).includes(q) || normQuery(k).includes(q);
-    })
-    .sort((a, b) => {
-      const aSym = normQuery(a[0].split("::")[1] ?? a[0]);
-      const bSym = normQuery(b[0].split("::")[1] ?? b[0]);
-      const target = symPart || q;
-      return Number(aSym !== target) - Number(bSym !== target) || cmpStr(a[0], b[0]);
-    });
-  if (symHits.length === 0) return [];
-  const items = symHits.map(([k, importers]) => {
-    const symName = k.split("::")[1] ?? "";
-    const formatted = sortProdFirst(graph, importers).map((imp) => formatImporterWithLine(graph, imp, symName));
-    return `  - ${k} <- ${formatListPreview(formatted, maxImporters)}`;
-  });
-  const out: string[] = [];
-  appendBudgetedSection(out, `## Symbol Importers (${symHits.length} symbol(s))`, items, maxSymbols, charBudget, "symbols");
-  return out;
-}
-
-function renderCompactAreaCard(graph: GraphIR, info: FileInfo, nq: string): string[] {
+function renderCompactAreaCard(graph: GraphIR, info: FileInfo, nq: string, tokens: readonly string[]): string[] {
   const usesLen = (ownGet(graph.uses, info.path) ?? []).length;
   const usedByLen = (ownGet(graph.usedBy, info.path) ?? []).length;
   const out: string[] = [`## ${info.path} [${info.layer ?? "UNASSIGNED"}, ${info.loc}L] (uses=${usesLen}, used_by=${usedByLen})`];
@@ -220,26 +237,32 @@ function renderCompactAreaCard(graph: GraphIR, info: FileInfo, nq: string): stri
     seen.add(key);
     symLines.push(line);
   };
-  if (nq) {
+  if (nq || tokens.length >= 2) {
     for (const t of info.types) {
-      if (normQuery(t.name).includes(nq)) addSym(`t:${t.name}`, `  L${t.line} ${t.kind} ${t.name}`);
+      if (matchesQueryOrTokens(t.name, nq, tokens)) addSym(`t:${t.name}`, `  L${t.line} ${t.kind} ${t.name}`);
     }
-    for (const fn of info.functions) {
-      if (!fn.topLevel && fn.access !== "public") continue;
+    // Include matched public/top-level functions first, then matched private methods & localStates (#69).
+    const orderedFns = [...info.functions].sort((a, b) => Number(!(a.topLevel || a.access === "public")) - Number(!(b.topLevel || b.access === "public")) || a.line - b.line);
+    for (const fn of orderedFns) {
       const full = fn.owner ? `${fn.owner}.${fn.name}` : fn.name;
-      if (normQuery(fn.name).includes(nq) || normQuery(full).includes(nq)) addSym(`f:${full}`, `  L${fn.line} fn ${full}`);
+      if (matchesQueryOrTokens(fn.name, nq, tokens) || matchesQueryOrTokens(full, nq, tokens)) addSym(`f:${full}`, `  L${fn.line} fn ${full}`);
+    }
+    for (const s of info.localStates) {
+      if (matchesQueryOrTokens(s.name, nq, tokens)) addSym(`s:${s.name}`, `  L${s.line} state ${s.name}`);
     }
     for (const c of [...info.publicConstants, ...info.highEntropyConstants]) {
-      if (normQuery(c.name).includes(nq)) addSym(`v:${c.name}`, `  L${c.line} const ${c.name}`);
+      if (matchesQueryOrTokens(c.name, nq, tokens)) addSym(`v:${c.name}`, `  L${c.line} const ${c.name}`);
     }
     for (const d of info.publicDecls) {
-      if ((d.kind === "var" || d.kind === "const" || d.kind === "reexport") && normQuery(d.name).includes(nq)) {
-        addSym(`v:${d.name}`, `  L${d.line} ${d.kind} ${d.name}`);
+      if ((d.kind === "var" || d.kind === "const" || d.kind === "reexport" || d.kind === "export" || d.kind === "method") && matchesQueryOrTokens(d.name, nq, tokens)) {
+        if (d.kind === "method" && seen.has(`f:${d.name}`)) continue;
+        addSym(d.kind === "method" ? `f:${d.name}` : `v:${d.name}`, `  L${d.line} ${d.kind} ${d.name}`);
       }
     }
     for (const p of info.typeStoredProps) {
-      if (p.inLocalType || !normQuery(p.name).includes(nq)) continue;
+      if (p.inLocalType) continue;
       const full = p.ownerType ? `${p.ownerType}.${p.name}` : p.name;
+      if (!matchesQueryOrTokens(p.name, nq, tokens) && !matchesQueryOrTokens(full, nq, tokens)) continue;
       addSym(p.ownerType ? `p:${full}` : `v:${p.name}`, `  L${p.line} field ${full}`);
     }
   }
@@ -255,19 +278,33 @@ function renderCompactAreaCard(graph: GraphIR, info: FileInfo, nq: string): stri
   return out;
 }
 
-function renderAreaFileCard(graph: GraphIR, info: FileInfo, nq: string, compact: boolean): string[] {
-  if (compact) return renderCompactAreaCard(graph, info, nq);
+function renderAreaFileCard(
+  graph: GraphIR,
+  info: FileInfo,
+  nq: string,
+  tokens: readonly string[],
+  compact: boolean,
+  subtypesMap: ReadonlyMap<string, readonly SubtypeRef[]>,
+  condensed = false,
+  singleMatch = false,
+): { readonly lines: string[]; readonly fullUnfiltered: boolean } {
+  if (compact || isReexportOrLazyBarrel(info)) return { lines: renderCompactAreaCard(graph, info, nq, tokens), fullUnfiltered: false };
   const out: string[] = ["", `## ${info.path} [${info.layer ?? "UNASSIGNED"}, ${info.loc}L]`];
   if (info.capabilities.length > 0) out.push(`  capabilities: ${info.capabilities.map((c) => c.id).join(", ")}`);
   const usesList = ownGet(graph.uses, info.path) ?? [];
   const usedByList = sortProdFirst(graph, ownGet(graph.usedBy, info.path) ?? []);
-  out.push(`  uses: ${formatListPreview(usesList, 12)}`);
-  out.push(`  used_by: ${formatListPreview(usedByList, 15)}`);
+  out.push(`  uses: ${formatListPreview(usesList, condensed ? 4 : 12)}`);
+  out.push(`  used_by: ${formatListPreview(usedByList, condensed ? 5 : 15)}`);
 
+  const stem = normQuery(path.posix.basename(info.path, path.posix.extname(info.path)));
+  const mod = normQuery(info.module ?? "");
+  const keepSiblings = isKeepSiblingsQuery(info, nq, singleMatch, stem, mod);
+
+  const joined = tokens.length >= 2 ? tokens.join("") : "";
   const symRank = (nm: string, pub: boolean): number => {
     const nn = normQuery(nm);
-    if (nq && nn === nq) return 0;
-    if (nq && nn.includes(nq)) return 1;
+    if ((nq && nn === nq) || (joined && nn === joined)) return 0;
+    if (matchesQueryOrTokens(nm, nq, tokens)) return 1;
     return pub ? 2 : 3;
   };
   const sortedTypes = [...info.types].sort((a, b) => symRank(a.name, a.access === "public") - symRank(b.name, b.access === "public") || a.line - b.line);
@@ -282,25 +319,66 @@ function renderAreaFileCard(graph: GraphIR, info: FileInfo, nq: string, compact:
     ...info.publicConstants.map((c) => ({ name: c.name, line: c.line })),
     ...info.highEntropyConstants.map((c) => ({ name: c.name, line: c.line })),
   ];
-  const matchConsts = nq ? allConsts.filter((c) => normQuery(c.name).includes(nq)) : [];
+  const hasFilter = Boolean(nq || tokens.length >= 2);
+  const matchConsts = hasFilter ? allConsts.filter((c) => matchesQueryOrTokens(c.name, nq, tokens)) : [];
+  const seenFnKeys = new Set(info.functions.map((f) => (f.owner ? `${f.owner}.${f.name}` : f.name)));
+  const matchDecls = hasFilter
+    ? info.publicDecls.filter(
+        (d) =>
+          (d.kind === "var" || d.kind === "const" || d.kind === "reexport" || d.kind === "export" || (d.kind === "method" && !seenFnKeys.has(d.name))) &&
+          matchesQueryOrTokens(d.name, nq, tokens),
+      )
+    : [];
+  const matchProps = hasFilter
+    ? info.typeStoredProps.filter(
+        (p) => !p.inLocalType && (matchesQueryOrTokens(p.name, nq, tokens) || (p.ownerType !== null && matchesQueryOrTokens(`${p.ownerType}.${p.name}`, nq, tokens))),
+      )
+    : [];
 
-  for (const t of sortedTypes.slice(0, 10)) {
-    const fields = info.typeStoredProps
-      .filter((p) => p.ownerType === t.name && p.ownerLine === t.line)
-      .map((p) => (p.type === "<inferred>" ? p.name : `${p.name}: ${p.type}`))
-      .slice(0, 8);
-    const tag = t.isDataModel ? (t.isFrozenModel ? " [frozen model]" : " [model]") : "";
-    out.push(`    L${t.line} ${t.access} ${t.kind} ${t.name}${tag}${fields.length ? ` (${fields.join(", ")})` : ""}`);
-  }
-  if (sortedTypes.length > 10) out.push(`    ... +${sortedTypes.length - 10} more types`);
-  for (const fn of pubFns.slice(0, 12)) {
-    const eff = fn.effects.length > 0 ? ` [${fn.effects.join(",")}]` : "";
-    const ownerPfx = fn.owner ? `${fn.owner}.` : "";
-    const cleanSig = fn.sig.replace(/ -> unknown$/, "");
-    const sigPart = cleanSig.startsWith("(") || cleanSig.startsWith("<") ? `${fn.name}${cleanSig}` : cleanSig;
-    out.push(`    L${fn.line} ${fn.access} ${ownerPfx}${sigPart}${eff}`);
-  }
-  if (pubFns.length > 12) out.push(`    ... +${pubFns.length - 12} more functions`);
+  const fnRank = (f: (typeof info.functions)[number]): number =>
+    Math.min(symRank(f.name, f.access === "public"), symRank(f.owner ? `${f.owner}.${f.name}` : f.name, f.access === "public"));
+  const hasTypeHit = hasFilter && sortedTypes.some((t) => symRank(t.name, t.access === "public") <= 1);
+  const hasFnHit = hasFilter && pubFns.some((f) => fnRank(f) <= 1);
+  const hasValHit = hasFilter && !keepSiblings && (matchConsts.length > 0 || matchDecls.length > 0 || matchProps.length > 0);
+  const valOnly = hasValHit && !hasTypeHit && !hasFnHit;
+  const fnFirst = hasFnHit && !hasTypeHit;
+  const maxTypes = fnFirst ? (condensed ? 0 : 2) : (condensed ? 4 : 10);
+  const maxFns = condensed ? 6 : 12;
+  const typesToShow = valOnly
+    ? []
+    : keepSiblings || !hasTypeHit
+      ? sortedTypes.slice(0, maxTypes)
+      : sortedTypes.filter((t) => symRank(t.name, t.access === "public") <= 1).slice(0, maxTypes);
+  const fnsToShow = valOnly
+    ? []
+    : keepSiblings || !hasFnHit
+      ? pubFns.slice(0, !keepSiblings && hasTypeHit && condensed ? 3 : maxFns)
+      : pubFns.filter((f) => fnRank(f) <= 1).slice(0, maxFns);
+
+  const renderedInlineProps = new Set<string>();
+  const appendTypes = (): void => {
+    for (const t of typesToShow) {
+      const rawFields = info.typeStoredProps.filter((p) => p.ownerType === t.name && p.ownerLine === t.line).slice(0, condensed ? 4 : 8);
+      for (const p of rawFields) renderedInlineProps.add(`${t.name}@${t.line}:${p.name}`);
+      const fields = rawFields.map((p) => (p.type === "<inferred>" ? p.name : `${p.name}: ${p.type}`));
+      const tag = t.isDataModel ? (t.isFrozenModel ? " [frozen model]" : " [model]") : "";
+      out.push(`    L${t.line} ${t.access} ${t.kind} ${t.name}${tag}${fields.length ? ` (${fields.join(", ")})` : ""}`);
+      const subs = filterSubtypesForType(graph, info, t, subtypesMap);
+      if (subs.length > 0) out.push(`      subtypes: ${formatListPreview(subs.map((s) => `${s.name} (${s.file}:${s.line})`), 8)}`);
+    }
+    if (sortedTypes.length > typesToShow.length) out.push(`    ... +${sortedTypes.length - typesToShow.length} more types`);
+  };
+  const appendFns = (): void => {
+    for (const fn of fnsToShow) {
+      const eff = fn.effects.length > 0 ? ` [${fn.effects.join(",")}]` : "";
+      const ownerPfx = fn.owner ? `${fn.owner}.` : "";
+      const cleanSig = fn.sig.replace(/ -> unknown$/, "");
+      const sigPart = cleanSig.startsWith("(") || cleanSig.startsWith("<") ? `${fn.name}${cleanSig}` : cleanSig;
+      out.push(`    L${fn.line} ${fn.access} ${ownerPfx}${sigPart}${eff}`);
+    }
+    if (pubFns.length > fnsToShow.length) out.push(`    ... +${pubFns.length - fnsToShow.length} more functions`);
+  };
+  if (fnFirst) { appendFns(); appendTypes(); } else { appendTypes(); appendFns(); }
   const seenVal = new Set<string>();
   for (const c of matchConsts) {
     if (seenVal.has(c.name)) continue;
@@ -308,57 +386,130 @@ function renderAreaFileCard(graph: GraphIR, info: FileInfo, nq: string, compact:
     out.push(`    L${c.line} const ${c.name}`);
     if (seenVal.size >= 6) break;
   }
-  if (nq) {
-    for (const d of info.publicDecls) {
-      if ((d.kind !== "var" && d.kind !== "const" && d.kind !== "reexport") || !normQuery(d.name).includes(nq)) continue;
+  if (hasFilter) {
+    for (const d of matchDecls) {
       if (seenVal.has(d.name)) continue;
       seenVal.add(d.name);
-      out.push(`    L${d.line} ${d.kind} ${d.name}`);
+      const showSig = d.sig && d.sig !== d.name && d.sig !== `exports.${d.name}` && d.sig.length <= 160;
+      const lbl = showSig ? (d.sig.includes(d.name) ? d.sig : `${d.name}: ${d.sig}`) : d.name;
+      const hasDeclKw = /^(?:const|let|var|export|namespace|enum|class|interface|type|function)\s/.test(lbl);
+      out.push(hasDeclKw ? `    L${d.line} ${lbl}` : `    L${d.line} ${d.kind} ${lbl}`);
       if (seenVal.size >= 8) break;
     }
     let propShown = 0;
-    for (const p of info.typeStoredProps) {
-      if (p.inLocalType || !normQuery(p.name).includes(nq)) continue;
+    for (const p of matchProps) {
       if (!p.ownerType && seenVal.has(p.name)) continue;
+      if (p.ownerType && p.ownerLine !== null && renderedInlineProps.has(`${p.ownerType}@${p.ownerLine}:${p.name}`)) continue;
       const full = p.ownerType ? `${p.ownerType}.${p.name}` : p.name;
       out.push(p.type === "<inferred>" ? `    L${p.line} field ${full}` : `    L${p.line} field ${full}: ${p.type}`);
       propShown += 1;
       if (propShown >= 6) break;
     }
   }
-  return out;
+  const symbolFiltered = !keepSiblings && (valOnly || hasTypeHit || hasFnHit);
+  return { lines: out, fullUnfiltered: !symbolFiltered };
 }
 
-export function renderArea(graph: GraphIR, topic: string): string {
+function isKeepSiblingsQuery(info: FileInfo, nq: string, singleMatch: boolean, stem?: string, mod?: string): boolean {
+  if (!nq) return false;
+  const st = stem ?? normQuery(path.posix.basename(info.path, path.posix.extname(info.path)));
+  const md = mod ?? normQuery(info.module ?? "");
+  return (
+    st === nq ||
+    normQuery(path.posix.basename(info.path)) === nq ||
+    normQuery(info.path) === nq ||
+    (md.length > 0 && (md === nq || md.endsWith(`.${nq}`))) ||
+    (singleMatch && st.includes(nq))
+  );
+}
+
+export function renderArea(
+  graph: GraphIR,
+  topic: string,
+  opts: { readonly cardsBudget?: number; readonly importersBudget?: number; readonly seenFullFiles?: Set<string> } = {},
+): string {
+  const cardsBudget = opts.cardsBudget ?? AREA_CARDS_BUDGET;
+  const importersBudget = opts.importersBudget ?? 950;
   const { q, filePart, symPart } = parseTargetQuery(topic);
   const nq = symPart || q;
+  const tokens = filePart ? [] : splitQueryTokens(topic);
+  const hasSpaces = /\s/.test(topic.trim());
+  const joined = tokens.length >= 2 ? tokens.join("") : "";
   const matched = matchAreaFiles(graph, topic);
   const compact = matched.length > 5;
   const limit = compact ? 16 : 25;
+  const subtypesMap = collectSubtypesMap(graph);
+  const hasProdExact = Boolean(nq) && matched.some((m) => !isTestFile(graph, m.path) && fileMatchesQuery(m, nq).rank === 0);
 
   const lines: string[] = [`# Area Card: '${topic}' (${matched.length} file(s))`];
   let shown = 0;
   let cardChars = lines[0]!.length + 1;
+  const condensed = compact || cardsBudget < AREA_CARDS_BUDGET;
+  const prodCount = matched.filter((m) => !isTestFile(graph, m.path)).length;
+  const topCap = Math.min(950, Math.floor(cardsBudget * 0.6));
+  const effTopCap = prodCount <= 1 ? Math.min(cardsBudget, Math.floor(cardsBudget * 0.85)) : topCap;
   for (const info of matched.slice(0, limit)) {
-    const useCompact = compact || (matched.length > 1 && isTestFile(graph, info.path));
-    let card = renderAreaFileCard(graph, info, nq, useCompact);
+    const fm = nq ? fileMatchesQuery(info, nq) : { hit: true, rank: 0 as const };
+    const rank = fm.rank;
+    const cardTokens = hasSpaces || !fm.hit ? tokens : [];
+    const multiExact =
+      tokens.length >= 2 &&
+      (() => {
+        const sc = scoreMultiTokenFile(info, tokens, joined, queryBigrams(topic));
+        return sc.hits >= 2 && (sc.joinedDef || sc.bigramDefHits >= 1 || sc.maxSymTokenHits >= 2 || sc.pathHits >= 2);
+      })();
+    const isTopExact = shown === 0 && !isTestFile(graph, info.path) && Boolean((nq && rank === 0) || multiExact);
+    const keepSibs = isKeepSiblingsQuery(info, nq, matched.length === 1);
+    // Exact file-stem queries still render FULL if prior topic only showed a symbol-filtered view (#70),
+    // while repeat symbol queries on the same file stay compact (#54).
+    const alreadyFull = Boolean(
+      opts.seenFullFiles?.has(info.path) || (!keepSibs && opts.seenFullFiles?.has(`\0sym:${info.path}`)),
+    );
+    // Compact non-top rank>=2 hits unconditionally when >1 file matched (#101); keep rank=1 companions FULL on 2-5 file queries (#80).
+    const useCompact =
+      alreadyFull ||
+      (isTopExact
+        ? false
+        : compact || (matched.length > 1 && rank >= 2) || (hasProdExact && matched.length > 5) || (matched.length > 1 && isTestFile(graph, info.path)));
+    const rendered = renderAreaFileCard(graph, info, nq, cardTokens, useCompact, subtypesMap, condensed, matched.length === 1);
+    let card = rendered.lines;
     let cardLen = card.reduce((acc, l) => acc + l.length + 1, 0);
-    if (!useCompact && shown > 0 && cardChars + cardLen > AREA_CARDS_BUDGET) {
-      card = renderCompactAreaCard(graph, info, nq);
+    let fullUnfiltered = rendered.fullUnfiltered;
+    let renderedFull = !useCompact;
+    if (!useCompact && matched.length > 1 && cardLen > effTopCap && !condensed) {
+      const retry = renderAreaFileCard(graph, info, nq, cardTokens, false, subtypesMap, true, matched.length === 1);
+      card = retry.lines;
       cardLen = card.reduce((acc, l) => acc + l.length + 1, 0);
+      fullUnfiltered = retry.fullUnfiltered;
     }
-    if (shown > 0 && cardChars + cardLen > AREA_CARDS_BUDGET) break;
+    if (!useCompact && matched.length > 1 && cardLen > effTopCap) {
+      card = renderCompactAreaCard(graph, info, nq, cardTokens);
+      cardLen = card.reduce((acc, l) => acc + l.length + 1, 0);
+      fullUnfiltered = false;
+      renderedFull = false;
+    }
+    if (!useCompact && shown > 0 && cardChars + cardLen > cardsBudget) {
+      card = renderCompactAreaCard(graph, info, nq, cardTokens);
+      cardLen = card.reduce((acc, l) => acc + l.length + 1, 0);
+      fullUnfiltered = false;
+      renderedFull = false;
+    }
+    if (shown > 0 && cardChars + cardLen > cardsBudget) break;
+    if (renderedFull && opts.seenFullFiles) {
+      if (fullUnfiltered) {
+        opts.seenFullFiles.add(info.path);
+        opts.seenFullFiles.delete(`\0sym:${info.path}`);
+      } else {
+        opts.seenFullFiles.add(`\0sym:${info.path}`);
+      }
+    }
     lines.push(...card);
     cardChars += cardLen;
     shown += 1;
   }
   if (matched.length > shown) lines.push("", `... +${matched.length - shown} more files`);
-  lines.push(
-    ...renderSymbolImportersLines(graph, q, filePart, symPart, {
-      maxSymbols: compact ? 10 : 12,
-      maxImporters: compact ? 8 : 10,
-      charBudget: 950,
-    }),
-  );
+  const impOpts = { maxSymbols: compact ? 10 : 12, maxImporters: importersBudget <= 500 ? 4 : (compact ? 8 : 10), charBudget: importersBudget };
+  const symImps = renderSymbolImportersLines(graph, q, filePart, symPart, impOpts);
+  lines.push(...(symImps.length > 0 || filePart ? symImps : renderAreaFallbackImporters(graph, matched, nq, hasSpaces ? tokens : [], impOpts)));
   return `${lines.join("\n")}\n`;
 }

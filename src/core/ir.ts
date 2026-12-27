@@ -283,6 +283,13 @@ export interface Violation {
   readonly detail: string;
 }
 
+export interface TruncatedScc {
+  readonly kind: "value" | "type" | "strict";
+  readonly members: readonly string[];
+  readonly maxCycles: number;
+  readonly witness?: readonly string[];
+}
+
 export interface GateResult {
   readonly ok: boolean;
   readonly filesChecked: number;
@@ -290,6 +297,8 @@ export interface GateResult {
   readonly capabilitiesChecked: number;
   readonly coupledWires: number;
   readonly allowedCycles: number;
+  readonly baselinedViolations?: number;
+  readonly truncatedSccs?: readonly TruncatedScc[];
   readonly debtCounts: Readonly<Record<string, number>>;
   readonly violations: readonly Violation[];
 }

@@ -10,6 +10,7 @@ import { parseArgs } from "node:util";
 import { DEFAULT_CONTRACT_REL, findRepoRoot, getHooksConfig, loadContract } from "./core/contract.ts";
 import { globHasTraversal } from "./core/glob.ts";
 import type { JsonObject } from "./core/ir.ts";
+import { buildBaselinePayload, DEFAULT_BASELINE_REL } from "./core/ratchet.ts";
 import { buildRepoGraph } from "./engine/build-map.ts";
 import { evaluateContract } from "./engine/gate.ts";
 import { matchAreaFiles, matchFlowData, renderArea, renderCatalogSummary, renderCompact, renderFlow } from "./engine/views.ts";
@@ -80,7 +81,7 @@ function readPackageVersion(): string {
       // allow-swallow probe next candidate path
     }
   }
-  return "0.1.0";
+  return "0.1.1";
 }
 
 function resolveGitRepoRoot(rootOpt?: string): { readonly root: string | null; readonly err: string | null } {
@@ -226,15 +227,20 @@ function runAgentGuardCli(rest: readonly string[]): number {
     console.error(`Invalid agent-guard arguments: ${String(exc)}`);
     return 2;
   }
+  const claudeHookOut = (decision: "allow" | "deny", reason?: string): Record<string, unknown> => ({
+    hookSpecificOutput: {
+      hookEventName: "PreToolUse",
+      permissionDecision: decision,
+      ...(reason ? { permissionDecisionReason: reason } : {}),
+    },
+  });
   const failClosed = (reason: string): void => {
-    const includeCursor = format !== "claude";
     console.log(
-      JSON.stringify({
-        decision: "deny",
-        reason,
-        ...(includeCursor ? { permission: "deny", user_message: reason, agent_message: reason } : {}),
-        hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason },
-      }),
+      JSON.stringify(
+        format === "cursor"
+          ? { decision: "deny", reason, permission: "deny", user_message: reason, agent_message: reason, ...claudeHookOut("deny", reason) }
+          : claudeHookOut("deny", reason),
+      ),
     );
   };
   let raw: string;
@@ -253,7 +259,9 @@ function runAgentGuardCli(rest: readonly string[]): number {
     return 0;
   }
   try {
-    console.log(JSON.stringify(evaluatePreToolUse(payload, { format })));
+    const res = evaluatePreToolUse(payload, { format });
+    const useCursor = format === "cursor" || (format === "auto" && typeof res.permission === "string");
+    console.log(JSON.stringify(useCursor ? res : claudeHookOut(res.decision, res.reason)));
   } catch (exc) {
     failClosed(`internal guard error (fail-closed): ${exc instanceof Error ? exc.message : String(exc)}`);
   }
@@ -262,7 +270,7 @@ function runAgentGuardCli(rest: readonly string[]): number {
 
 function runInitCli(rest: readonly string[]): number {
   if (hasHelpFlag(rest)) {
-    console.log("Usage: tectum init [--lang <typescript|python|both>] [--src-root <path>] [--strict] [--install-hooks] [--force] [--root <dir>]");
+    console.log("Usage: tectum init [--lang <typescript|python|both>] [--src-root <path>] [--no-tests] [--no-baseline] [--strict] [--install-hooks] [--force] [--root <dir>]");
     return 0;
   }
   let parsed: ReturnType<typeof parseArgs>;
@@ -275,6 +283,8 @@ function runInitCli(rest: readonly string[]): number {
         root: { type: "string" },
         lang: { type: "string" },
         "src-root": { type: "string" },
+        "no-tests": { type: "boolean", default: false },
+        "no-baseline": { type: "boolean", default: false },
         strict: { type: "boolean", default: false },
         "install-hooks": { type: "boolean", default: false },
         force: { type: "boolean", default: false },
@@ -311,6 +321,7 @@ function runInitCli(rest: readonly string[]): number {
     res = initProject(repoRoot, {
       ...(lang ? { lang } : {}),
       ...(srcRoot ? { srcRoot } : {}),
+      includeTests: v["no-tests"] !== true,
       strict: v.strict === true,
       force: v.force === true,
     });
@@ -318,7 +329,35 @@ function runInitCli(rest: readonly string[]): number {
     console.error(`tectum init failed: ${exc instanceof Error ? exc.message : String(exc)}`);
     return 1;
   }
-  console.log(`Initialized Tectum (${res.lang}) in ${repoRoot} (scan_roots=${JSON.stringify(res.scanRoots)}): created=${JSON.stringify(res.created)} skipped=${JSON.stringify(res.skipped)}`);
+  const trInfo = res.testRoots.length > 0 ? `, test_roots=${JSON.stringify(res.testRoots)}` : "";
+  console.log(`Initialized Tectum (${res.lang}) in ${repoRoot} (scan_roots=${JSON.stringify(res.scanRoots)}${trInfo}): created=${JSON.stringify(res.created)} skipped=${JSON.stringify(res.skipped)}`);
+  if (v["no-baseline"] !== true && (res.created.includes(DEFAULT_CONTRACT_REL) || v.force === true)) {
+    const cPath = path.join(repoRoot, DEFAULT_CONTRACT_REL);
+    const stagePath = `${cPath}.init`;
+    const isFreshContract = res.created.includes(DEFAULT_CONTRACT_REL);
+    try {
+      const contract = loadContract(repoRoot);
+      // Stage contract aside during baseline scan so an OOM/SIGKILL crash never leaves an unbaselined fail-closed contract.
+      if (isFreshContract) fs.renameSync(cPath, stagePath);
+      const gate = evaluateContract(repoRoot, contract, { useCache: true, useBaseline: false });
+      const nonSccViolations = gate.truncatedSccs?.length
+        ? gate.violations.filter((vv) => !(vv.rule === "cycle" && vv.detail.includes("exceeded max_cycles_per_scc=")))
+        : gate.violations;
+      const payload = buildBaselinePayload(nonSccViolations, gate.truncatedSccs);
+      const total = Object.values(payload.violations).reduce((a, b) => a + b, 0) + Object.keys(payload.sccs ?? {}).length;
+      const bPath = path.join(repoRoot, DEFAULT_BASELINE_REL);
+      if (total > 0) {
+        fs.writeFileSync(bPath, `${JSON.stringify(payload, null, 2)}\n`, "utf-8");
+        console.log(`Recorded brownfield baseline: ${total} pre-existing violation(s) in ${DEFAULT_BASELINE_REL} (ratchet-only; new regressions fail closed).`);
+      } else if (v.force === true && fs.existsSync(bPath)) {
+        fs.rmSync(bPath, { force: true });
+      }
+      if (isFreshContract && fs.existsSync(stagePath)) fs.renameSync(stagePath, cPath);
+    } catch (exc) {
+      if (isFreshContract && fs.existsSync(stagePath) && !fs.existsSync(cPath)) fs.renameSync(stagePath, cPath);
+      console.error(`Warning: brownfield baseline skipped (${exc instanceof Error ? exc.message : String(exc)})`);
+    }
+  }
   if (v["install-hooks"] === true) {
     const cp = runGit(repoRoot, ["config", "core.hooksPath", ".githooks"]);
     if (cp.status !== 0) {
@@ -334,8 +373,9 @@ function runInitCli(rest: readonly string[]): number {
 
 function runGraphCli(cmd: string, rest: readonly string[]): number {
   if (hasHelpFlag(rest)) {
-    const argHint = cmd === "area" ? " <topic>" : cmd === "flow" ? " [target]" : "";
-    console.log(`Usage: tectum ${cmd}${argHint} [--root <dir>] [--contract <file>] [--no-cache] [--json]`);
+    const argHint = cmd === "area" ? " <topic...>" : cmd === "flow" ? " [target...]" : "";
+    const extraHint = cmd === "check" ? " [--no-baseline]" : "";
+    console.log(`Usage: tectum ${cmd}${argHint} [--root <dir>] [--contract <file>] [--no-cache]${extraHint} [--json]`);
     return 0;
   }
   let parsed: ReturnType<typeof parseArgs>;
@@ -348,6 +388,7 @@ function runGraphCli(cmd: string, rest: readonly string[]): number {
         root: { type: "string" },
         contract: { type: "string" },
         "no-cache": { type: "boolean", default: false },
+        ...(cmd === "check" ? { "no-baseline": { type: "boolean", default: false } } : {}),
         json: { type: "boolean", default: false },
       },
     });
@@ -380,43 +421,57 @@ function runGraphCli(cmd: string, rest: readonly string[]): number {
 
   try {
     if (cmd === "check") {
-      const res = evaluateContract(repoRoot, contract, { useCache });
+      const res = evaluateContract(repoRoot, contract, { useCache, useBaseline: v["no-baseline"] !== true });
+      const bCount = res.baselinedViolations ?? 0;
+      const bTag = bCount > 0 ? ` (${bCount} baselined legacy)` : "";
       if (asJson) {
         console.log(JSON.stringify(res, null, 2));
       } else if (res.ok) {
+        const vioLbl = bCount > 0 ? `0 new violations${bTag}` : "0 violations";
         console.log(
-          `tectum check PASS — ${res.filesChecked} files, ${res.edgesChecked} edges, ${res.capabilitiesChecked} capabilities, ${res.coupledWires} coupled wires, 0 violations (debt=${JSON.stringify(res.debtCounts)}; ${res.allowedCycles} allowed cycle(s)).`,
+          `tectum check PASS — ${res.filesChecked} files, ${res.edgesChecked} edges, ${res.capabilitiesChecked} capabilities, ${res.coupledWires} coupled wires, ${vioLbl} (debt=${JSON.stringify(res.debtCounts)}; ${res.allowedCycles} allowed cycle(s)).`,
         );
       } else {
-        console.error(`tectum check FAIL — ${res.violations.length} violation(s):`);
+        console.error(`tectum check FAIL — ${res.violations.length} ${bCount > 0 ? "new " : ""}violation(s)${bTag}:`);
         for (const vio of res.violations) console.error(`  [${vio.rule}] ${vio.detail}`);
       }
       return res.ok ? 0 : 1;
     }
 
     if (cmd === "area") {
-      if (parsed.positionals.length > 1) { console.error("Usage: tectum area <topic>"); return 2; }
-      const topic = (parsed.positionals[0] ?? "").trim();
-      if (!topic) { console.error("Usage: tectum area <topic>"); return 2; }
+      const topics = parsed.positionals.map((p) => p.trim()).filter(Boolean);
+      if (topics.length === 0) { console.error("Usage: tectum area <topic...>"); return 2; }
       const graph = buildRepoGraph(repoRoot, contract, { useCache });
       if (asJson) {
-        const matched = matchAreaFiles(graph, topic);
-        console.log(JSON.stringify({ topic, files: matched }, null, 2));
+        if (topics.length === 1) {
+          const topic = topics[0]!;
+          console.log(JSON.stringify({ topic, files: matchAreaFiles(graph, topic) }, null, 2));
+        } else {
+          console.log(JSON.stringify({ topics: topics.map((topic) => ({ topic, files: matchAreaFiles(graph, topic) })) }, null, 2));
+        }
         return 0;
       }
-      process.stdout.write(renderArea(graph, topic));
+      const nonEmptyCount = topics.length >= 3 ? Math.max(1, topics.filter((t) => matchAreaFiles(graph, t).length > 0).length) : topics.length;
+      const seenFullFiles = topics.length > 1 ? new Set<string>() : undefined;
+      const areaOpts = nonEmptyCount >= 3
+        ? { cardsBudget: Math.max(1000, Math.floor(3800 / nonEmptyCount)), importersBudget: Math.max(550, Math.floor(2000 / nonEmptyCount)), ...(seenFullFiles ? { seenFullFiles } : {}) }
+        : (seenFullFiles ? { seenFullFiles } : {});
+      process.stdout.write(topics.map((t) => renderArea(graph, t, areaOpts)).join("\n"));
       return 0;
     }
 
     const graph = buildRepoGraph(repoRoot, contract, { useCache });
     if (cmd === "flow") {
-      if (parsed.positionals.length > 1) { console.error("Usage: tectum flow [target]"); return 2; }
-      const target = parsed.positionals[0]?.trim() || undefined;
+      const targets = parsed.positionals.map((p) => p.trim()).filter(Boolean);
       if (asJson) {
-        console.log(JSON.stringify(matchFlowData(graph, target), null, 2));
+        if (targets.length <= 1) {
+          console.log(JSON.stringify(matchFlowData(graph, targets[0]), null, 2));
+        } else {
+          console.log(JSON.stringify({ targets: targets.map((target) => matchFlowData(graph, target)) }, null, 2));
+        }
         return 0;
       }
-      process.stdout.write(renderFlow(graph, target));
+      process.stdout.write(targets.length === 0 ? renderFlow(graph) : targets.map((t) => renderFlow(graph, t)).join("\n"));
       return 0;
     }
     if (asJson) {

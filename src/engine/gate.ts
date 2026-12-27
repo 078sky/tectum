@@ -14,12 +14,13 @@ import {
   symlinkTargetRel,
   validateContractTop,
 } from "../core/contract.ts";
-import { escapeRegex, matchGlob, normalizeBoundaryRoot, stripTsSignatureLiterals } from "../core/glob.ts";
+import { escapeRegex, isTestFilePath, matchGlob, normalizeBoundaryRoot, stripTsSignatureLiterals } from "../core/glob.ts";
 import { cmpStr } from "../core/graph.ts";
-import type { DependencyEdge, GateResult, GraphIR, JsonObject, Violation } from "../core/ir.ts";
+import type { DependencyEdge, GateResult, GraphIR, JsonObject, TruncatedScc, Violation } from "../core/ir.ts";
 import type { LanguageExtractor } from "../extractors/protocol.ts";
+import { applyBaselineReconciliation } from "./baseline-reconcile.ts";
 import { buildRepoGraph } from "./build-map.ts";
-import { checkEffectRules, checkLayerCycles, checkLayerEdges } from "./gate-checks.ts";
+import { checkEffectRules, checkLayerCycles, checkLayerEdges, reconcileTruncatedSccs } from "./gate-checks.ts";
 import { checkNamingAndCapabilities } from "./naming-checks.ts";
 import { collectPythonStarReexportedDecls, isPythonNonTypeConstAlias } from "./py-reexports.ts";
 import { checkDataBoundaries, checkDedupRules, checkHygieneAndFunctionCaps, checkStructuralHygiene } from "./quality-checks.ts";
@@ -32,6 +33,16 @@ function getScanRoots(contract: JsonObject): string[] {
   return Array.isArray(contract.scan_roots)
     ? contract.scan_roots.filter((r): r is string => typeof r === "string" && r.trim().length > 0)
     : [...DEFAULT_SCAN_ROOTS];
+}
+
+function getIndexedRoots(contract: JsonObject): string[] {
+  const roots = getScanRoots(contract);
+  if (Array.isArray(contract.test_roots)) {
+    for (const tr of contract.test_roots) {
+      if (typeof tr === "string" && tr.trim().length > 0 && !roots.includes(tr)) roots.push(tr);
+    }
+  }
+  return roots;
 }
 
 function isPathInsideScanRoots(relPath: string, scanRoots: readonly string[]): boolean {
@@ -356,7 +367,7 @@ function indexExceptions(
 export function evaluateContract(
   repoRoot: string,
   contract: JsonObject,
-  opts: { readonly useCache?: boolean; readonly extractors?: readonly LanguageExtractor[] } = {},
+  opts: { readonly useCache?: boolean; readonly useBaseline?: boolean; readonly extractors?: readonly LanguageExtractor[] } = {},
 ): GateResult {
   const needsStripped = Array.isArray(contract.effects) && contract.effects.some((e) => isPlainObject(e) && typeof e.pattern === "string" && e.pattern.length > 0);
   const graph = buildRepoGraph(repoRoot, contract, {
@@ -372,32 +383,41 @@ export function evaluateContract(
 
   const rawScanRoots = contract.scan_roots;
   const scanRoots = getScanRoots(contract);
+  const indexedRoots = getIndexedRoots(contract);
+  const isTestOnlyFile = (rel: string): boolean => !isPathInsideScanRoots(rel, scanRoots) || isTestFilePath(rel);
   const fileCount = Object.keys(graph.files).length;
+  const prodFileCount = Object.keys(graph.files).filter((f) => isPathInsideScanRoots(f, scanRoots)).length;
   if (!Array.isArray(rawScanRoots) || !rawScanRoots.some((r) => typeof r === "string" && r.trim().length > 0)) {
     addV("scan_zero_files", "contract.scan_roots is missing or empty (fail-closed)");
-  } else if (fileCount === 0) {
+  } else if (prodFileCount === 0) {
     addV("scan_zero_files", `contract.scan_roots ${JSON.stringify(rawScanRoots)} matched 0 source files (fail-closed)`);
   }
   const layerIdsStr = [...layerAllow.keys()].join(", ");
   for (const rel of Object.keys(graph.files).sort(cmpStr)) {
     const info = ownGet(graph.files, rel)!;
-    if (info.parseError) addV("parse_error", `${rel}: ${info.parseError} (fail-closed)`);
+    if (info.parseError && !isTestOnlyFile(rel) && !isTestFilePath(rel)) {
+      const suffix = info.parseError.includes("(fail-closed)") ? "" : " (fail-closed)";
+      addV("parse_error", `${rel}: ${info.parseError}${suffix}`);
+    }
     if (info.layer === null) addV("unassigned_file", `${rel} matches no layer in contract.layers | FIX: Place under (${layerIdsStr}).`);
   }
-  const symlinkEdges = collectSymlinkViolationsAndEdges(repoRoot, graph, contract, scanRoots, addV);
+  const symlinkEdges = collectSymlinkViolationsAndEdges(repoRoot, graph, contract, indexedRoots, addV);
 
   const { adjAll, adjVal } = checkLayerEdges([...graph.edges, ...symlinkEdges], layerAllow, isolatedGlobs, ex.exLayerMap, ex.exLayerUsed, addV);
   checkEffectRules(graph, "effects" in contract ? contract.effects : [], new Set(layerAllow.keys()), ex.exEffectList, ex.exEffectMap, ex.exEffectUsed, addV);
+  const truncatedSccs: TruncatedScc[] = [];
   checkLayerCycles(
     graph, adjAll, adjVal, contract,
     { exList: ex.exCycleList, exByKey: ex.exCycleByKey, exUsed: ex.exCycleUsed, allowed: allowedCycles, allowedByKey: ex.allowedCycleByKey, allowedUsed: ex.allowedCycleUsed },
     addV,
+    isTestOnlyFile,
+    truncatedSccs,
   );
   checkNamingAndCapabilities(graph, contract, ex.exNamingMap, ex.exNamingUsed, addV);
   checkPublicApiBoundaries(graph, contract, scanRoots, addV);
   checkManifestRules(repoRoot, contract, addV);
-  checkHygieneAndFunctionCaps(graph, contract, addV);
-  checkStructuralHygiene(graph, contract, addV);
+  checkHygieneAndFunctionCaps(graph, contract, addV, isTestOnlyFile);
+  checkStructuralHygiene(graph, contract, addV, isTestOnlyFile);
   checkDataBoundaries(graph, contract, ex.exSwMap, ex.exSwUsed, addV);
   checkDedupRules(
     graph, contract, layerRank,
@@ -421,18 +441,33 @@ export function evaluateContract(
     });
   }
 
+  let finalViolations = violations;
+  let baselinedCount = 0;
+  let baselineApplied = false;
+  if (opts.useBaseline !== false) {
+    const res = applyBaselineReconciliation(repoRoot, graph, violations, truncatedSccs, addV);
+    finalViolations = res.finalViolations;
+    baselinedCount = res.baselinedCount;
+    baselineApplied = res.applied;
+  }
+  if (!baselineApplied && truncatedSccs.length > 0) {
+    reconcileTruncatedSccs(graph, truncatedSccs, undefined, (rule, detail) => violations.push({ rule, detail }));
+  }
+
   return {
-    ok: violations.length === 0,
+    ok: finalViolations.length === 0,
     filesChecked: fileCount,
     edgesChecked: graph.edges.length,
     capabilitiesChecked: isPlainObject(contract.capabilities) ? Object.keys(contract.capabilities).length : 0,
     coupledWires: Object.keys(graph.coupled).length,
     allowedCycles: ex.allowedCycleUsed.size,
+    ...(baselinedCount > 0 ? { baselinedViolations: baselinedCount } : {}),
+    ...(truncatedSccs.length > 0 ? { truncatedSccs } : {}),
     debtCounts: {
       layer_edges: ex.exLayerUsed.size, cycles: ex.exCycleUsed.size, effects: ex.exEffectUsed.size,
       naming: ex.exNamingUsed.size, type_duplicates: ex.exTdupUsed.size, function_clones: ex.exFcloneUsed.size,
       duplicate_constants: ex.exDconstUsed.size, single_writer: ex.exSwUsed.size,
     },
-    violations,
+    violations: finalViolations,
   };
 }

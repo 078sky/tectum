@@ -11,9 +11,11 @@ import { cmpStr } from "../core/graph.ts";
 import type { JsonObject } from "../core/ir.ts";
 import {
   checkAppendOnlyLedger,
+  checkBaselineRatchet,
   checkContractRatchet,
   checkIsolatedFileCommit,
   checkMergeLedgerPreservation,
+  DEFAULT_BASELINE_REL,
 } from "../core/ratchet.ts";
 import { evaluateContract } from "../engine/gate.ts";
 import {
@@ -292,14 +294,21 @@ export function cmdPreMergeCommit(repo: string, runGates = true): string[] {
   const errors = checkPartialIndexDrift(repo, stagedL.contract ?? headC);
   if (headC && errors.length === 0) errors.push(...checkPartialIndexDrift(repo, headC));
   const { subPrefix, contractRel } = resolveSubPrefix(repo);
+  const baselineRel = subPrefix ? `${subPrefix}/${DEFAULT_BASELINE_REL}` : DEFAULT_BASELINE_REL;
   const stagedRes = runGitPaths(repo, ["diff", "--cached", "--name-only", "-z"]);
   if (stagedRes.err) return [...errors, stagedRes.err];
   const staged = stagedRes.paths;
   const newC = gitShowText(repo, `:${contractRel}`);
+  const newB = gitShowText(repo, `:${baselineRel}`);
   const seenE = new Set<string>();
   for (const pref of [...(repoHasHead ? ["HEAD"] : []), ...mergeHeads]) {
     if (hasBlob(repo, pref, contractRel) || staged.includes(contractRel)) {
       for (const e of checkContractRatchet(gitShowText(repo, `${pref}:${contractRel}`), newC, contractRel)) {
+        if (!seenE.has(e)) { seenE.add(e); errors.push(e); }
+      }
+    }
+    if (hasBlob(repo, pref, baselineRel) || staged.includes(baselineRel) || newB !== null) {
+      for (const e of checkBaselineRatchet(gitShowText(repo, `${pref}:${baselineRel}`), newB, hasBlob(repo, pref, contractRel), baselineRel)) {
         if (!seenE.has(e)) { seenE.add(e); errors.push(e); }
       }
     }
@@ -367,6 +376,7 @@ export function cmdPreCommit(repo: string, runGates = true): string[] {
   const addErr = (list: readonly string[]): void => {
     for (const e of list) if (!seenE.has(e)) { seenE.add(e); errors.push(e); }
   };
+  const baselineRel = subPrefix ? `${subPrefix}/${DEFAULT_BASELINE_REL}` : DEFAULT_BASELINE_REL;
   const mustCheckContract = staged.includes(contractRel) || baselines.orphanBaseCommits.length > 0;
   if (mustCheckContract) {
     const newC = gitShowText(repo, `:${contractRel}`);
@@ -376,6 +386,15 @@ export function cmdPreCommit(repo: string, runGates = true): string[] {
         ? [gitShowText(repo, `HEAD:${contractRel}`)]
         : [null];
     for (const oldC of oldTexts) addErr(checkContractRatchet(oldC, newC, contractRel));
+  }
+  const newB = gitShowText(repo, `:${baselineRel}`);
+  if (staged.includes(baselineRel) || (baselines.orphanBaseCommits.length > 0 && newB !== null)) {
+    const oldBases: readonly [string | null, boolean][] = baselines.contractBaseCommits.length > 0
+      ? baselines.contractBaseCommits.map((c) => [gitShowText(repo, `${c}:${baselineRel}`), hasBlob(repo, c, contractRel)])
+      : repoHasHead
+        ? [[gitShowText(repo, `HEAD:${baselineRel}`), hasBlob(repo, "HEAD", contractRel)]]
+        : [[null, false]];
+    for (const [oldB, hadC] of oldBases) addErr(checkBaselineRatchet(oldB, newB, hadC, baselineRel));
   }
   for (const ledger of cfg.appendOnlyFiles) {
     const lRel = subPrefix ? `${subPrefix}/${ledger}` : ledger;

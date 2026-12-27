@@ -7,11 +7,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { classifyLayer, realpathClosest, safeRepoBase } from "../../../core/contract.ts";
+import { classifyLayer, isPlainObject, realpathClosest, safeRepoBase } from "../../../core/contract.ts";
 import { isTestFilePath } from "../../../core/glob.ts";
 import { cmpStr } from "../../../core/graph.ts";
 import { emptyFileInfo, type DependencyEdge, type DoorNode, type FileInfo, type JsonObject, type StateNode } from "../../../core/ir.ts";
-import { emptyBatchResult, type BatchExtractionResult, type LanguageExtractor } from "../../protocol.ts";
+import { emptyBatchResult, hashFileBytesSha256, loadShardedFileCache, saveShardedFileCache, shardForRel, type BatchExtractionResult, type LanguageExtractor } from "../../protocol.ts";
 import { buildPythonDataflow, resolveImportBase, type PyRawCall, type PyRawStateRef } from "./dataflow.ts";
 
 type PyBridgeFileInfo = FileInfo & {
@@ -90,11 +90,38 @@ function moduleCandidatesForPath(relPath: string, scanRoots: readonly string[]):
   return cands;
 }
 
+const PY_AST_CACHE_DIR = ".tectum/.cache/py_ast_v2";
+const PY_BATCH_CHUNK = 2000;
+
+interface CachedPyEntry {
+  readonly hash: string;
+  readonly data: PyBridgeFileInfo;
+}
+
+function loadPyAstCache(repoRoot: string): Map<string, CachedPyEntry> {
+  return loadShardedFileCache<CachedPyEntry>(
+    repoRoot,
+    PY_AST_CACHE_DIR,
+    (p) => p.bridgeHash === BRIDGE_HASH,
+    (v) => typeof v.hash === "string" && isPlainObject(v.data),
+  );
+}
+
+function savePyAstCacheShards(
+  repoRoot: string,
+  entries: ReadonlyMap<string, CachedPyEntry>,
+  dirtyShards: ReadonlySet<number>,
+): void {
+  saveShardedFileCache(repoRoot, PY_AST_CACHE_DIR, { bridgeHash: BRIDGE_HASH }, entries, dirtyShards);
+}
+
 function resolvePyMod(
   repoRoot: string,
   scanRoots: readonly string[],
   modToFiles: ReadonlyMap<string, readonly string[]>,
+  relSet: ReadonlySet<string>,
   realToRel: ReadonlyMap<string, string>,
+  hasSymlinks: boolean,
   srcF: string,
   modKey: string,
 ): string | null {
@@ -122,6 +149,11 @@ function resolvePyMod(
   }
   rootBases.push(path.posix.dirname(srcF));
   for (const base of new Set(rootBases)) {
+    const pfx = base && base !== "." ? `${base}/` : "";
+    for (const relCand of [`${pfx}${relMod}.py`, `${pfx}${relMod}/__init__.py`]) {
+      if (relSet.has(relCand)) return relCand;
+    }
+    if (!hasSymlinks) continue;
     const pref = base && base !== "." ? path.join(repoRoot, base) : repoRoot;
     for (const cand of [path.join(pref, `${relMod}.py`), path.join(pref, relMod, "__init__.py")]) {
       if (!fs.existsSync(cand)) continue;
@@ -182,7 +214,7 @@ function buildPythonEdges(
         const modDst = resolveMod(src, baseMod);
         if (modDst && modDst !== src) targets.push({ dst: modDst, sym: baseMod.split(".").at(-1) ?? baseMod });
       }
-      const isVal = !imp.typeOnly;
+      const isVal = !imp.typeOnly && !imp.local;
       for (const { dst, sym } of targets) {
         const cur = tmap.get(dst) ?? { syms: new Set<string>(), value: false };
         cur.syms.add(sym);
@@ -219,6 +251,59 @@ function buildPythonEdges(
   return { edges, uses, usedBy, symbolUsedBy };
 }
 
+function loadOrParsePyFiles(
+  resolvedRoot: string,
+  safeRelFiles: readonly string[],
+  keepStripped: boolean,
+  useCache: boolean,
+): Record<string, PyBridgeFileInfo> {
+  const rawFiles: Record<string, PyBridgeFileInfo> = {};
+  const useFileCache = Boolean(useCache && !keepStripped);
+  const prevCache = useFileCache ? loadPyAstCache(resolvedRoot) : new Map<string, CachedPyEntry>();
+  const nextCache = new Map<string, CachedPyEntry>();
+  const fileHashes = new Map<string, string>();
+  const toParse: string[] = [];
+  for (const rel of safeRelFiles) {
+    if (useFileCache) {
+      const h = hashFileBytesSha256(path.join(resolvedRoot, rel));
+      if (h) {
+        fileHashes.set(rel, h);
+        const hit = prevCache.get(rel);
+        if (hit && hit.hash === h) {
+          rawFiles[rel] = hit.data;
+          nextCache.set(rel, hit);
+          continue;
+        }
+      }
+    }
+    toParse.push(rel);
+  }
+  const dirtyShards = new Set<number>();
+  for (let i = 0; i < toParse.length; i += PY_BATCH_CHUNK) {
+    const res = runPythonBridge({
+      mode: "batch",
+      repo_root: resolvedRoot,
+      files: toParse.slice(i, i + PY_BATCH_CHUNK),
+      keep_stripped: keepStripped,
+    }) as { files: Record<string, PyBridgeFileInfo> };
+    for (const [rel, data] of Object.entries(res.files ?? {})) {
+      rawFiles[rel] = data;
+      const h = fileHashes.get(rel);
+      if (useFileCache && h) {
+        nextCache.set(rel, { hash: h, data });
+        dirtyShards.add(shardForRel(rel));
+      }
+    }
+  }
+  if (useFileCache) {
+    for (const rel of prevCache.keys()) {
+      if (!nextCache.has(rel)) dirtyShards.add(shardForRel(rel));
+    }
+    if (dirtyShards.size > 0) savePyAstCacheShards(resolvedRoot, nextCache, dirtyShards);
+  }
+  return rawFiles;
+}
+
 export function createPythonExtractor(): LanguageExtractor {
   return {
     name: "python",
@@ -235,8 +320,8 @@ export function createPythonExtractor(): LanguageExtractor {
       if (safeRelFiles.length === 0) return {};
       const out: Record<string, string> = {};
       const resolvedRoot = path.resolve(repoRoot);
-      for (let i = 0; i < safeRelFiles.length; i += 60) {
-        const res = runPythonBridge({ mode: "strip_batch", repo_root: resolvedRoot, files: safeRelFiles.slice(i, i + 60) }) as {
+      for (let i = 0; i < safeRelFiles.length; i += PY_BATCH_CHUNK) {
+        const res = runPythonBridge({ mode: "strip_batch", repo_root: resolvedRoot, files: safeRelFiles.slice(i, i + PY_BATCH_CHUNK) }) as {
           stripped: Record<string, string>;
         };
         Object.assign(out, res.stripped ?? {});
@@ -259,21 +344,12 @@ export function createPythonExtractor(): LanguageExtractor {
       repoRoot: string,
       relFiles: readonly string[],
       contract: JsonObject,
-      opts: { readonly keepStripped?: boolean } = {},
+      opts: { readonly keepStripped?: boolean; readonly useCache?: boolean } = {},
     ): BatchExtractionResult {
       const safeRelFiles = relFiles.filter((rel) => safeRepoBase(repoRoot, rel) !== null);
       if (safeRelFiles.length === 0) return emptyBatchResult();
       const resolvedRoot = path.resolve(repoRoot);
-      const rawFiles: Record<string, PyBridgeFileInfo> = {};
-      for (let i = 0; i < safeRelFiles.length; i += 60) {
-        const res = runPythonBridge({
-          mode: "batch",
-          repo_root: resolvedRoot,
-          files: safeRelFiles.slice(i, i + 60),
-          keep_stripped: Boolean(opts.keepStripped),
-        }) as { files: Record<string, PyBridgeFileInfo> };
-        Object.assign(rawFiles, res.files ?? {});
-      }
+      const rawFiles = loadOrParsePyFiles(resolvedRoot, safeRelFiles, Boolean(opts.keepStripped), Boolean(opts.useCache));
 
       const rawSr = contract.scan_roots;
       const scanRoots = Array.isArray(rawSr) ? rawSr.filter((r): r is string => typeof r === "string") : [];
@@ -297,13 +373,11 @@ export function createPythonExtractor(): LanguageExtractor {
           try { realToRel.set(realpathClosest(abs), rel); } catch { /* allow-swallow unreadable */ }
         }
         const rawInfo = rawFiles[rel] ?? (emptyFileInfo(rel, 0, "", "python") as PyBridgeFileInfo);
-        if (Array.isArray(rawInfo.pyCalls)) rawCallsByFile.set(rel, rawInfo.pyCalls);
-        if (Array.isArray(rawInfo.pyStateRefs)) rawStateRefsByFile.set(rel, rawInfo.pyStateRefs);
-        if (Array.isArray(rawInfo.pyStateCandidates)) rawStateCandidatesByFile.set(rel, rawInfo.pyStateCandidates);
-        delete rawInfo.pyCalls;
-        delete rawInfo.pyStateRefs;
-        delete rawInfo.pyStateCandidates;
-        const info: FileInfo = rawInfo;
+        const { pyCalls, pyStateRefs, pyStateCandidates, ...restInfo } = rawInfo;
+        if (Array.isArray(pyCalls)) rawCallsByFile.set(rel, pyCalls);
+        if (Array.isArray(pyStateRefs)) rawStateRefsByFile.set(rel, pyStateRefs);
+        if (Array.isArray(pyStateCandidates)) rawStateCandidatesByFile.set(rel, pyStateCandidates);
+        const info: FileInfo = { ...restInfo, localStates: [...restInfo.localStates] };
         info.layer = classifyLayer(rel, contract);
         const cands = moduleCandidatesForPath(rel, scanRoots);
         if (cands.length > 0) {
@@ -318,7 +392,9 @@ export function createPythonExtractor(): LanguageExtractor {
           }
         }
         files[rel] = info;
-        if (!isTestFilePath(rel)) doors.push(...info.doors);
+        if (!isTestFilePath(rel)) {
+          for (const d of info.doors) doors.push(d);
+        }
       }
       for (const [abs, rel] of symPyRels) {
         try {
@@ -327,8 +403,16 @@ export function createPythonExtractor(): LanguageExtractor {
         } catch { /* allow-swallow unreadable symlink */ }
       }
 
-      const resolveMod = (srcF: string, modKey: string): string | null =>
-        resolvePyMod(repoRoot, scanRoots, modToFiles, realToRel, srcF, modKey);
+      const relSet = new Set(safeRelFiles);
+      const hasSymlinks = symPyRels.length > 0;
+      const resolveMemo = new Map<string, string | null>();
+      const resolveMod = (srcF: string, modKey: string): string | null => {
+        const mk = `${path.posix.dirname(srcF)}\0${modKey}`;
+        if (resolveMemo.has(mk)) return resolveMemo.get(mk) ?? null;
+        const hit = resolvePyMod(repoRoot, scanRoots, modToFiles, relSet, realToRel, hasSymlinks, srcF, modKey);
+        resolveMemo.set(mk, hit);
+        return hit;
+      };
       const { edges, uses, usedBy, symbolUsedBy } = buildPythonEdges(files, fileToMod, resolveMod);
       const { callEdges, states } = buildPythonDataflow(files, rawCallsByFile, rawStateRefsByFile, rawStateCandidatesByFile, fileToMod, resolveMod);
       return { files, edges, uses, usedBy, symbolUsedBy, doors, callEdges, states };

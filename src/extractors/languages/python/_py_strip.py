@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import io
 import tokenize
@@ -45,32 +46,32 @@ def count_loc(src: str) -> int:
     return len(io.StringIO(clean, newline=None).readlines())
 
 
-def strip_py(src: str) -> tuple[str, list[tuple[int, str]], list[tuple[int, str]]]:
+def strip_py(src: str, build_stripped: bool = True) -> tuple[str, list[tuple[int, str]], list[tuple[int, str]]]:
     """Mask Python comments and string/f-string/t-string literals while preserving line geometry."""
     clean = strip_bom(src)
-    lines = io.StringIO(clean, newline=None).readlines()
     comments: list[tuple[int, str]] = []
     norm_toks: list[tuple[int, str]] = []
-    out_chars = [list(ln) for ln in lines]
+    out_chars = [list(ln) for ln in io.StringIO(clean, newline=None).readlines()] if build_stripped else []
     try:
         for tok in tokenize.generate_tokens(io.StringIO(clean, newline=None).readline):
             t, s, (sl, sc), (el, ec) = tok.type, tok.string, tok.start, tok.end
             if t == tokenize.COMMENT:
                 comments.append((sl, s))
-                if 1 <= sl <= len(out_chars):
+                if build_stripped and 1 <= sl <= len(out_chars):
                     row = out_chars[sl - 1]
                     for c in range(sc, min(ec, len(row))):
                         row[c] = " "
             elif t in STRING_TOK_TYPES:
                 if t == tokenize.STRING or t in _TEMPLATE_START_TOKS:
                     norm_toks.append((sl, "STR"))
-                for ln_i in range(max(1, sl), min(el, len(out_chars)) + 1):
-                    row = out_chars[ln_i - 1]
-                    c0 = sc if ln_i == sl else 0
-                    c1 = ec if ln_i == el else len(row)
-                    for c in range(c0, min(c1, len(row))):
-                        if row[c] not in "\r\n":
-                            row[c] = " "
+                if build_stripped:
+                    for ln_i in range(max(1, sl), min(el, len(out_chars)) + 1):
+                        row = out_chars[ln_i - 1]
+                        c0 = sc if ln_i == sl else 0
+                        c1 = ec if ln_i == el else len(row)
+                        for c in range(c0, min(c1, len(row))):
+                            if row[c] not in "\r\n":
+                                row[c] = " "
             elif t == tokenize.NAME:
                 norm_toks.append((sl, s if s in PY_KEYWORDS else "ID"))
             elif t == tokenize.NUMBER:
@@ -79,12 +80,24 @@ def strip_py(src: str) -> tuple[str, list[tuple[int, str]], list[tuple[int, str]
                 norm_toks.append((sl, s))
     except (tokenize.TokenError, IndentationError):
         pass  # allow-swallow partial token stream preserved on syntax-broken source
-    return "".join("".join(r) for r in out_chars), comments, norm_toks
+    stripped = "".join("".join(r) for r in out_chars) if build_stripped else ""
+    return stripped, comments, norm_toks
 
 
-def compute_shingles(norm_toks: list[tuple[int, str]], start_l: int, end_l: int, k: int = 10) -> list[str]:
-    """Compute k-gram blake2b token shingles for functions in [start_l, end_l]."""
-    toks = [t for ln, t in norm_toks if start_l <= ln <= end_l]
+def compute_shingles(
+    norm_toks: list[tuple[int, str]],
+    start_l: int,
+    end_l: int,
+    k: int = 10,
+    tok_lines: list[int] | None = None,
+) -> list[str]:
+    """Compute k-gram blake2b token shingles for functions in [start_l, end_l] using O(log T) line slicing."""
+    if tok_lines is not None:
+        lo = bisect.bisect_left(tok_lines, start_l)
+        hi = bisect.bisect_right(tok_lines, end_l)
+        toks = [norm_toks[i][1] for i in range(lo, hi)]
+    else:
+        toks = [t for ln, t in norm_toks if start_l <= ln <= end_l]
     if len(toks) < k:
         return []
     return [

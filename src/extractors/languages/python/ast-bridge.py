@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
 import os
 import sys
 from pathlib import Path
@@ -38,7 +39,9 @@ def _handle_strip_batch(root_real: Path, files: list[str]) -> dict[str, str]:
     return s_out
 
 
-def _handle_batch(root_real: Path, files: list[str], keep_stripped: bool) -> dict[str, Any]:
+def _parse_chunk(args: tuple[str, list[str], bool]) -> dict[str, Any]:
+    root_str, files, keep_stripped = args
+    root_real = Path(root_str)
     out: dict[str, Any] = {}
     for rel in files:
         try:
@@ -51,6 +54,19 @@ def _handle_batch(root_real: Path, files: list[str], keep_stripped: bool) -> dic
             continue
         out[rel] = parse_py_file(src, rel, keep_stripped)
     return out
+
+
+def _handle_batch(root_real: Path, files: list[str], keep_stripped: bool) -> dict[str, Any]:
+    workers = min(os.cpu_count() or 1, 4)
+    if len(files) >= 120 and workers > 1 and "fork" in multiprocessing.get_all_start_methods():
+        root_str = str(root_real)
+        chunks = [(root_str, files[i::workers], keep_stripped) for i in range(workers)]
+        out: dict[str, Any] = {}
+        with multiprocessing.get_context("fork").Pool(workers) as pool:
+            for part in pool.map(_parse_chunk, chunks):
+                out.update(part)
+        return out
+    return _parse_chunk((str(root_real), files, keep_stripped))
 
 
 def main() -> None:

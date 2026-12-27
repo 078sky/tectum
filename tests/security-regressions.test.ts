@@ -387,7 +387,9 @@ test("TS extractor overloads, views prioritization, emitted .d.ts typecheck, and
     assert.ok(flowCliCp.stdout.includes("src/cli.ts:runCli"), `expected <cli> door to trace runCli after line 26:\n${flowCliCp.stdout}`);
 
     assert.equal(spawnSync(process.execPath, [CLI_DIST, "area", "   "], { cwd: REPO_ROOT, encoding: "utf-8" }).status, 2);
-    assert.equal(spawnSync(process.execPath, [CLI_DIST, "area", "foo", "bar"], { cwd: REPO_ROOT, encoding: "utf-8" }).status, 2);
+    const multiAreaCp = spawnSync(process.execPath, [CLI_DIST, "area", "views", "gate", "--no-cache"], { cwd: REPO_ROOT, encoding: "utf-8" });
+    assert.equal(multiAreaCp.status, 0, multiAreaCp.stderr);
+    assert.ok(multiAreaCp.stdout.includes("# Area Card: 'views'") && multiAreaCp.stdout.includes("# Area Card: 'gate'"), multiAreaCp.stdout);
     const indexDts = fs.readFileSync(path.join(REPO_ROOT, "dist/src/index.d.ts"), "utf-8");
     assert.ok(!/\.ts["']/.test(indexDts), `expected .d.ts specifiers rewritten to .js:\n${indexDts}`);
     assert.ok(indexDts.includes('from "./engine/views.js"'), `expected valid from "./engine/views.js" specifier in index.d.ts:\n${indexDts}`);

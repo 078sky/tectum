@@ -645,10 +645,20 @@ test("CLI & API: friendly missing-contract error, unknown command hint, agent-gu
     assert.deepEqual(JSON.parse(cursorAllow.stdout), { decision: "allow", permission: "allow" });
 
     const claudeAllow = runCliProc(["agent-guard", "--format", "claude"], {
-      input: JSON.stringify({ hook_event_name: "preToolUse", tool_name: "Shell", tool_input: { command: "git status" } }),
+      input: JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "git status" } }),
     });
     assert.equal(claudeAllow.status, 0);
-    assert.deepEqual(JSON.parse(claudeAllow.stdout), { decision: "allow" });
+    assert.deepEqual(JSON.parse(claudeAllow.stdout), {
+      hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" },
+    });
+
+    const claudeDeny = runCliProc(["agent-guard", "--format", "claude"], {
+      input: JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "rm .githooks/pre-commit" } }),
+    });
+    assert.equal(claudeDeny.status, 0);
+    const cdClaude = JSON.parse(claudeDeny.stdout) as Record<string, unknown>;
+    assert.equal(Object.hasOwn(cdClaude, "decision"), false, "Claude wire format must NOT emit invalid top-level decision");
+    assert.equal((cdClaude.hookSpecificOutput as Record<string, unknown>)?.permissionDecision, "deny");
 
     const cursorBadJson = runCliProc(["agent-guard", "--format", "cursor"], { input: "{not json" });
     assert.equal(cursorBadJson.status, 0);

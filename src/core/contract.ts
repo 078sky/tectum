@@ -166,7 +166,7 @@ export function getHooksConfig(contract: unknown): HooksConfig {
     requireStampOnProtectedMerge: boolOpt("require_stamp_on_protected_merge", false),
     requireStampOnProtectedPush: boolOpt("require_stamp_on_protected_push", false),
     forbidTaintedStamps: boolOpt("forbid_tainted_stamps", true),
-    checkCommand: strOpt("check_command", "tectum check --no-cache"),
+    checkCommand: strOpt("check_command", "tectum check"),
   };
 }
 
@@ -251,6 +251,18 @@ export function validateContractTop(
       for (const item of sr) {
         if (globHasTraversal(item) || item.startsWith("/") || item.startsWith("\\") || path.isAbsolute(item)) {
           addV("contract_schema", `contract.scan_roots entry '${item}' must be a repo-relative path without '..' (fail-closed)`);
+        }
+      }
+    }
+  }
+  if ("test_roots" in contract) {
+    const tr = contract.test_roots;
+    if (!Array.isArray(tr) || tr.some((x) => typeof x !== "string" || !x.trim())) {
+      addV("contract_schema", "contract.test_roots must be a list of non-empty strings (fail-closed)");
+    } else {
+      for (const item of tr) {
+        if (globHasTraversal(item) || item.startsWith("/") || item.startsWith("\\") || path.isAbsolute(item)) {
+          addV("contract_schema", `contract.test_roots entry '${item}' must be a repo-relative path without '..' (fail-closed)`);
         }
       }
     }

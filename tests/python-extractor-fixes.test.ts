@@ -5,14 +5,20 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { getHooksConfig, loadContract } from "../src/core/contract.ts";
 import type { GraphIR, JsonObject, Violation } from "../src/core/ir.ts";
+import { violationFingerprint } from "../src/core/ratchet.ts";
+import { buildRepoGraph } from "../src/engine/build-map.ts";
+import { evaluateContract } from "../src/engine/gate.ts";
 import {
   checkDataBoundaries,
   checkDedupRules,
   checkHygieneAndFunctionCaps,
   checkStructuralHygiene,
 } from "../src/engine/quality-checks.ts";
+import { renderArea, renderFlow } from "../src/engine/views.ts";
 import { createPythonExtractor } from "../src/extractors/languages/python/index.ts";
+import { initProject } from "../src/templates/scaffold.ts";
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(THIS_DIR, "..");
@@ -737,5 +743,414 @@ test("Python imports: PEP 562 lazy __init__.py, scan_roots=['src/mypkg'] relativ
     fs.rmSync(tmpLazy, { recursive: true, force: true });
     fs.rmSync(tmpRoot, { recursive: true, force: true });
     fs.rmSync(tmpDots, { recursive: true, force: true });
+  }
+});
+
+test("Python Round 4 fixes (#29-#34): scaffold root JS config/vendor, OOP call graph, flow <file> defs, importer fan-in, __init__, and per-file cache", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tectum-py-r4-"));
+  try {
+    fs.mkdirSync(path.join(tmp, "openlib/executor"), { recursive: true });
+    fs.mkdirSync(path.join(tmp, "openlib/strategy"), { recursive: true });
+    fs.mkdirSync(path.join(tmp, "vendor/infogami"), { recursive: true });
+    fs.mkdirSync(path.join(tmp, "tests"), { recursive: true });
+    // Root JS tooling config + vendored Python lib must NOT collapse Python scaffold to ["."] or index vendor/
+    fs.writeFileSync(path.join(tmp, "pyproject.toml"), "[project]\nname = 'openlib'\n");
+    fs.writeFileSync(path.join(tmp, "webpack.config.js"), "module.exports = {};\n");
+    fs.writeFileSync(path.join(tmp, "vendor/infogami/__init__.py"), "def vendored_hub() -> int:\n    return 1\n");
+    fs.writeFileSync(path.join(tmp, "openlib/__init__.py"), "");
+    fs.writeFileSync(
+      path.join(tmp, "openlib/executor/play_iterator.py"),
+      [
+        "class FailedStates:",
+        "    pass",
+        "class BaseIter:",
+        "    def reset_state(self) -> None:",
+        "        pass",
+        "class PlayIterator(BaseIter):",
+        "    def __init__(self, play: str) -> None:",
+        "        self.play = play",
+        "    def get_host_state(self, host: str) -> str:",
+        "        super().reset_state()",
+        "        return host",
+        "class LinearIterator(PlayIterator):",
+        "    pass",
+      ].join("\n"),
+    );
+    fs.writeFileSync(
+      path.join(tmp, "openlib/strategy/__init__.py"),
+      [
+        "from openlib.executor.play_iterator import PlayIterator",
+        "class StrategyBase:",
+        "    def run(self, iterator, host: str) -> str:",
+        "        return iterator.get_host_state(host)",
+        "    @classmethod",
+        "    def build(cls, play: str) -> PlayIterator:",
+        "        it = PlayIterator(play)",
+        "        return it",
+      ].join("\n"),
+    );
+    fs.writeFileSync(
+      path.join(tmp, "openlib/strategy/a.py"),
+      "from openlib.executor.play_iterator import PlayIterator, FailedStates\ndef f() -> type:\n    return PlayIterator\n",
+    );
+    fs.writeFileSync(
+      path.join(tmp, "openlib/strategy/b.py"),
+      "from openlib.executor.play_iterator import PlayIterator\ndef g() -> type:\n    return PlayIterator\n",
+    );
+    fs.writeFileSync(
+      path.join(tmp, "tests/test_iter.py"),
+      "from openlib.executor.play_iterator import PlayIterator\ndef test_ok() -> None:\n    assert PlayIterator('p').get_host_state('h') == 'h'\n",
+    );
+
+    // #30: Scaffold stays pure Python, excludes vendor/, keeps scan_roots=["openlib"] and test_roots=["tests"]
+    const initRes = initProject(tmp);
+    assert.deepEqual(initRes.languages, ["python"]);
+    assert.deepEqual(initRes.scanRoots, ["openlib"]);
+    assert.deepEqual(initRes.testRoots, ["tests"]);
+    const contract = loadContract(tmp);
+    const graph = buildRepoGraph(tmp, contract, { useCache: true });
+    assert.ok(!Object.keys(graph.files).some((f) => f.startsWith("vendor/")), `vendor/ must be excluded: ${Object.keys(graph.files)}`);
+
+    // #29: Per-file Python AST cache created & survives single-file edit with exact results
+    assert.ok(fs.existsSync(path.join(tmp, ".tectum/.cache/py_ast_v2")), "expected sharded per-file Python AST cache");
+    assert.deepEqual(graph.files["tests/test_iter.py"]?.functions[0]?.tokenShingles, [], "test files must skip shingles");
+
+    // #31: Untyped OOP `iterator.get_host_state(host)` and `super().reset_state()` tracked in callEdges
+    assert.ok(
+      graph.callEdges.some((e) => e.fromFile === "openlib/strategy/__init__.py" && e.toFile === "openlib/executor/play_iterator.py" && e.toFn === "PlayIterator.get_host_state"),
+      `OOP iterator.get_host_state call must be tracked:\n${JSON.stringify(graph.callEdges)}`,
+    );
+    assert.ok(
+      graph.callEdges.some((e) => e.fromFile === "openlib/executor/play_iterator.py" && e.toFn === "BaseIter.reset_state"),
+      `super().reset_state() call must be tracked:\n${JSON.stringify(graph.callEdges)}`,
+    );
+
+    // #32 & #33: `flow <file>` lists Definitions & Subtypes, omits intra-file self-calls from Incoming Callers, and ranks Symbol Importers by fan-in
+    const flowFile = renderFlow(graph, "openlib/executor/play_iterator.py");
+    assert.ok(flowFile.includes("## Definitions") && flowFile.includes("class PlayIterator"), `flow <file> must render Definitions:\n${flowFile}`);
+    assert.ok(flowFile.includes("## Subtypes / Implementations") && flowFile.includes("LinearIterator -> PlayIterator"), `flow <file> must render Subtypes:\n${flowFile}`);
+    assert.ok(flowFile.includes("openlib/strategy/__init__.py:4 StrategyBase.run -> openlib/executor/play_iterator.py:PlayIterator.get_host_state"), flowFile);
+    const idxPlayImp = flowFile.indexOf("play_iterator.py::PlayIterator <-");
+    const idxFailImp = flowFile.indexOf("play_iterator.py::FailedStates <-");
+    assert.ok(idxPlayImp > 0 && idxFailImp > 0 && idxPlayImp < idxFailImp, `PlayIterator (4 importers) must rank ahead of FailedStates (1 importer):\n${flowFile}`);
+
+    // #34: Python `__init__` constructor signature appears in `tectum area`
+    const areaIter = renderArea(graph, "PlayIterator");
+    assert.ok(areaIter.includes("PlayIterator.__init__(play: str) -> None"), `area must surface Python __init__ signature:\n${areaIter}`);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Round 5 fixes (#35-#41): lazy Python import cycles, 2-field dataclass dedup, empty __init__ rank, prod importer sort, _vendor/docs/yarn excludes, and stacked doors", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tectum-r5-"));
+  try {
+    fs.mkdirSync(path.join(tmp, "pkg/worksearch"), { recursive: true });
+    fs.mkdirSync(path.join(tmp, "pkg/_vendor/click"), { recursive: true });
+    fs.mkdirSync(path.join(tmp, "docs/src"), { recursive: true });
+    fs.mkdirSync(path.join(tmp, "pkg/server/js/yarn/releases"), { recursive: true });
+    fs.mkdirSync(path.join(tmp, "tests"), { recursive: true });
+    fs.writeFileSync(path.join(tmp, "pyproject.toml"), "[project]\nname = 'pkg'\n");
+    // #35/#39: Root setup.py, docs/src, _vendor/, and yarn/releases/ must not pollute scaffold or fail parse_error
+    fs.writeFileSync(path.join(tmp, "setup.py"), "from setuptools import setup\nsetup()\n");
+    fs.writeFileSync(path.join(tmp, "docs/src/site.ts"), "export const docsPage = 1;\n");
+    fs.writeFileSync(path.join(tmp, "pkg/_vendor/click/__init__.py"), "def vendored() -> int:\n    return 1\n");
+    fs.writeFileSync(path.join(tmp, "pkg/server/js/yarn/releases/yarn-4.9.1.cjs"), "function {{{ broken\n");
+    fs.writeFileSync(path.join(tmp, "pkg/__init__.py"), "");
+    // #36: Empty package marker __init__.py must NOT outrank real worksearch/search.py in `area worksearch`
+    fs.writeFileSync(path.join(tmp, "pkg/worksearch/__init__.py"), "\n");
+    fs.writeFileSync(
+      path.join(tmp, "pkg/worksearch/search.py"),
+      [
+        "def run_solr_query(q: str) -> str:",
+        "    return q",
+        "def helper_only_tested(x: str) -> str:",
+        "    return x",
+      ].join("\n"),
+    );
+    fs.writeFileSync(
+      path.join(tmp, "pkg/consumer.py"),
+      "from pkg.worksearch.search import run_solr_query\ndef go() -> str:\n    return run_solr_query('hi')\n",
+    );
+    fs.writeFileSync(
+      path.join(tmp, "tests/test_search.py"),
+      "from pkg.worksearch.search import helper_only_tested\ndef test_h() -> None:\n    assert helper_only_tested('a') == 'a'\n",
+    );
+    // #38: Function-local lazy import breaks runtime module cycle (must NOT emit `cycle` violation)
+    fs.writeFileSync(
+      path.join(tmp, "pkg/json_schema.py"),
+      "from pkg.core_types import CoreItem\ndef encode_default() -> int:\n    from pkg.type_adapter import adapt\n    return adapt(CoreItem())\n",
+    );
+    fs.writeFileSync(
+      path.join(tmp, "pkg/type_adapter.py"),
+      "from pkg.json_schema import encode_default\ndef adapt(x: object) -> int:\n    return 1 if x else encode_default()\n",
+    );
+    fs.writeFileSync(path.join(tmp, "pkg/core_types.py"), "class CoreItem:\n    pass\n");
+    // #40: Two 2-field sibling protocol dataclasses with dunder/private methods must NOT trigger `type_duplicate`
+    fs.writeFileSync(
+      path.join(tmp, "pkg/validators.py"),
+      [
+        "from dataclasses import dataclass",
+        "@dataclass(frozen=True)",
+        "class WrapValidator:",
+        "    func: object",
+        "    json_schema_input_type: object",
+        "    def __get_pydantic_core_schema__(self) -> None: pass",
+        "    @classmethod",
+        "    def _from_decorator(cls) -> None: pass",
+        "@dataclass(frozen=True)",
+        "class BeforeValidator:",
+        "    func: object",
+        "    json_schema_input_type: object",
+        "    def __get_pydantic_core_schema__(self) -> None: pass",
+        "    @classmethod",
+        "    def _from_decorator(cls) -> None: pass",
+      ].join("\n"),
+    );
+    // #41: Stacked FastAPI route decorators must merge into 1 unique door instead of duplicate IDs
+    fs.writeFileSync(
+      path.join(tmp, "pkg/routes.py"),
+      [
+        "@app.get('/health')",
+        "@app.get('/v1/health')",
+        "def health() -> dict[str, str]:",
+        "    return {'ok': '1'}",
+      ].join("\n"),
+    );
+
+    const initRes = initProject(tmp);
+    assert.deepEqual(initRes.languages, ["python"]);
+    assert.deepEqual(initRes.scanRoots, ["pkg"]);
+    assert.deepEqual(initRes.testRoots, ["tests"]);
+    const contract = loadContract(tmp);
+    const graph = buildRepoGraph(tmp, contract, { useCache: false });
+    const gate = evaluateContract(tmp, contract, { useCache: false, useBaseline: false });
+    assert.ok(!gate.violations.some((v) => v.rule === "cycle"), `lazy local import must not emit cycle: ${JSON.stringify(gate.violations)}`);
+    assert.ok(!gate.violations.some((v) => v.rule === "type_duplicate"), `2-field protocol dataclasses must not emit type_duplicate: ${JSON.stringify(gate.violations)}`);
+    assert.ok(!gate.violations.some((v) => v.rule === "parse_error"), `yarn release must be excluded: ${JSON.stringify(gate.violations)}`);
+    assert.ok(!Object.keys(graph.files).some((f) => f.includes("_vendor/") || f.startsWith("docs/")), JSON.stringify(Object.keys(graph.files)));
+
+    // #36 & #37: Empty __init__.py does NOT hijack rank #1; prod-imported symbol outranks test-only symbol
+    const areaWs = renderArea(graph, "worksearch");
+    const idxSearch = areaWs.indexOf("## pkg/worksearch/search.py");
+    const idxEmptyInit = areaWs.indexOf("## pkg/worksearch/__init__.py");
+    assert.ok(idxSearch > 0 && (idxEmptyInit === -1 || idxSearch < idxEmptyInit), `search.py must outrank empty __init__.py:\n${areaWs}`);
+    const idxProdSym = areaWs.indexOf("search.py::run_solr_query <-");
+    const idxTestSym = areaWs.indexOf("search.py::helper_only_tested <-");
+    assert.ok(idxProdSym > 0 && idxTestSym > 0 && idxProdSym < idxTestSym, `prod-imported symbol must outrank test-only symbol:\n${areaWs}`);
+
+    // #41: Stacked route decorators produce 1 deduplicated door with both routes
+    const healthDoors = graph.doors.filter((d) => d.file === "pkg/routes.py" && d.symbol === "health");
+    assert.equal(healthDoors.length, 1, JSON.stringify(healthDoors));
+    assert.ok(healthDoors[0]?.routeOrCommand?.includes("GET /health") && healthDoors[0]?.routeOrCommand?.includes("GET /v1/health"), JSON.stringify(healthDoors));
+
+    // #42: violationFingerprint stays stable when %, (NL), or (shared: ...) shifts on a baselined legacy pair
+    assert.equal(
+      violationFingerprint("type_duplicate", "a.py:10 ASTDecl vs b.py:20 ASTNested (80% similar, shared: a, b, c)"),
+      violationFingerprint("type_duplicate", "a.py:14 ASTDecl vs b.py:25 ASTNested (76% similar, shared: a, b, d)"),
+    );
+    assert.equal(
+      violationFingerprint("function_clone", "a.py:10 f1 (40L) vs b.py:20 f2 (42L) (72% Jaccard)"),
+      violationFingerprint("function_clone", "a.py:15 f1 (44L) vs b.py:20 f2 (42L) (68% Jaccard)"),
+    );
+
+    // #43: Transitive shared base (ASTNested -> ASTBase -> ASTBaseBase vs ASTDecl -> ASTBaseBase) & dunder/private methods do not emit type_duplicate
+    fs.mkdirSync(path.join(tmp, "pkg/domains/c"), { recursive: true });
+    fs.mkdirSync(path.join(tmp, "pkg/domains/cpp"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmp, "pkg/domains/c/_ast.py"),
+      [
+        "class ASTBaseBase: pass",
+        "class ASTBase(ASTBaseBase): pass",
+        "class ASTDecl(ASTBaseBase):",
+        "    def __eq__(self, o): return False",
+        "    def __hash__(self): return 0",
+        "    def _stringify(self): return ''",
+        "    def get_id(self): return '1'",
+        "    def describe(self): return 'd'",
+        "class ASTNested(ASTBase):",
+        "    def __eq__(self, o): return False",
+        "    def __hash__(self): return 0",
+        "    def _stringify(self): return ''",
+        "    def get_id(self): return '2'",
+        "    def describe(self): return 'n'",
+      ].join("\n"),
+    );
+    fs.writeFileSync(path.join(tmp, "pkg/domains/cpp/_ast.py"), "class CppAst:\n    def describe(self): return 'cpp'\n");
+    const gate2 = evaluateContract(tmp, contract, { useCache: false, useBaseline: false });
+    assert.ok(!gate2.violations.some((v) => v.rule === "type_duplicate"), `transitive base + dunder methods must not emit type_duplicate: ${JSON.stringify(gate2.violations)}`);
+
+    // #44: Single-char token "C" in `area "C domain ast"` ranks `domains/c/_ast.py` ahead of `domains/cpp/_ast.py`
+    const graph2 = buildRepoGraph(tmp, contract, { useCache: false });
+    const areaC = renderArea(graph2, "C domain ast");
+    const idxC = areaC.indexOf("## pkg/domains/c/_ast.py");
+    const idxCpp = areaC.indexOf("## pkg/domains/cpp/_ast.py");
+    assert.ok(idxC > 0 && (idxCpp === -1 || idxC < idxCpp), `domains/c/_ast.py must outrank domains/cpp/_ast.py:\n${areaC}`);
+
+    // #45: Scaffold default check_command uses cached `tectum check` (not `--no-cache`)
+    const hooksCfg = contract.hooks as { check_command?: string } | undefined;
+    assert.equal(hooksCfg?.check_command, "tectum check");
+
+    // #53: Co-located `pkg/worksearch/tests/test_ws.py` classifies into `L_Tests` (not `L2_App`)
+    fs.mkdirSync(path.join(tmp, "pkg/worksearch/tests"), { recursive: true });
+    fs.writeFileSync(path.join(tmp, "pkg/worksearch/tests/test_ws.py"), "def test_colocated() -> None:\n    assert True\n");
+    const graphColoc = buildRepoGraph(tmp, contract, { useCache: false });
+    assert.equal(graphColoc.files["pkg/worksearch/tests/test_ws.py"]?.layer, "L_Tests");
+
+    // #54: Function-targeted `area` prints queried function BEFORE unrelated classes AND deduplicates full cards across multi-topic calls
+    fs.writeFileSync(
+      path.join(tmp, "pkg/worksearch/many_cls.py"),
+      [
+        "class UnrelatedA: pass",
+        "class UnrelatedB: pass",
+        "class UnrelatedC: pass",
+        "class UnrelatedD: pass",
+        "def find_exact_facet(q: str) -> str: return q",
+        "def find_other_facet(q: str) -> str: return q",
+      ].join("\n"),
+    );
+    const graphFn = buildRepoGraph(tmp, contract, { useCache: false });
+    const seenFull = new Set<string>();
+    const card1 = renderArea(graphFn, "find_exact_facet", { seenFullFiles: seenFull });
+    const card2 = renderArea(graphFn, "find_other_facet", { seenFullFiles: seenFull });
+    assert.ok(card1.indexOf("find_exact_facet") > 0 && card1.indexOf("find_exact_facet") < card1.indexOf("UnrelatedA"), `queried function must render before unrelated classes:\n${card1}`);
+    assert.ok(!card1.includes("UnrelatedC"), `unrelated classes should be capped to 2 on function query:\n${card1}`);
+    assert.ok(card2.includes("(uses=") && !card2.includes("  uses: "), `second topic matching same file must render compact rather than duplicate FULL card:\n${card2}`);
+
+    // #56: Stdlib submodule calls (`os.path.basename`) must NOT resolve to unrelated repo class methods
+    fs.writeFileSync(path.join(tmp, "pkg/datastore.py"), "class DataStore:\n    def basename(self, p: str) -> str:\n        return p\n");
+    fs.writeFileSync(path.join(tmp, "pkg/stubgen.py"), "import os\ndef gen(p: str) -> str:\n    return os.path.basename(p)\n");
+    const graph56 = buildRepoGraph(tmp, contract, { useCache: false });
+    assert.ok(
+      !graph56.callEdges.some((e) => e.fromFile === "pkg/stubgen.py" && e.toFile === "pkg/datastore.py"),
+      `os.path.basename must not link to DataStore.basename: ${JSON.stringify(graph56.callEdges)}`,
+    );
+
+    // #57: PEP-562 lazy barrel (`__init__.py` with `__getattr__` + `__all__`) must NOT outrank defining module in `area`
+    fs.mkdirSync(path.join(tmp, "pkg/pyd"), { recursive: true });
+    fs.writeFileSync(path.join(tmp, "pkg/pyd/fields.py"), "class FieldInfo:\n    pass\n");
+    fs.writeFileSync(
+      path.join(tmp, "pkg/pyd/__init__.py"),
+      "from .fields import FieldInfo\n__all__ = ['FieldInfo']\ndef __getattr__(name: str) -> object:\n    return globals()[name]\n",
+    );
+    fs.writeFileSync(path.join(tmp, "pkg/u1.py"), "from pkg.pyd import FieldInfo\nA = FieldInfo\n");
+    fs.writeFileSync(path.join(tmp, "pkg/u2.py"), "from pkg.pyd import FieldInfo\nB = FieldInfo\n");
+    const graph57 = buildRepoGraph(tmp, contract, { useCache: false });
+    const areaFi = renderArea(graph57, "FieldInfo");
+    const idxDef = areaFi.indexOf("## pkg/pyd/fields.py");
+    const idxBarrel = areaFi.indexOf("## pkg/pyd/__init__.py");
+    assert.ok(idxDef > 0 && (idxBarrel === -1 || idxDef < idxBarrel), `defining fields.py must outrank PEP-562 barrel __init__.py:\n${areaFi}`);
+
+    // #58: Door flow trace deduplicates repeated calls to the same target function
+    fs.writeFileSync(
+      path.join(tmp, "pkg/helper_dup.py"),
+      "def bump(x: int) -> int:\n    return x + 1\ndef finish(x: int) -> int:\n    return x\n",
+    );
+    fs.writeFileSync(
+      path.join(tmp, "pkg/routes_dup.py"),
+      [
+        "from pkg.helper_dup import bump, finish",
+        "@app.post('/calc')",
+        "def calc(n: int) -> int:",
+        "    n = bump(n)",
+        "    n = bump(n)",
+        "    n = bump(n)",
+        "    n = bump(n)",
+        "    n = bump(n)",
+        "    return finish(n)",
+      ].join("\n"),
+    );
+    // #59: 10-LOC symmetric wrappers (`< 12` floor) respect `min_clone_loc=15`, while >=12-LOC identical clones still fire
+    fs.writeFileSync(
+      path.join(tmp, "pkg/axes.py"),
+      [
+        "def set_xlabels(ax, label: str, clear: bool = False):",
+        "    if clear:",
+        "        ax.clear()",
+        "    for item in ax.items:",
+        "        item.set_text(label)",
+        "        item.set_visible(True)",
+        "        item.refresh()",
+        "    ax.redraw()",
+        "    return ax",
+        "def set_ylabels(ax, label: str, clear: bool = False):",
+        "    if clear:",
+        "        ax.clear()",
+        "    for item in ax.items:",
+        "        item.set_text(label)",
+        "        item.set_visible(True)",
+        "        item.refresh()",
+        "    ax.redraw()",
+        "    return ax",
+      ].join("\n"),
+    );
+    const graph58 = buildRepoGraph(tmp, contract, { useCache: false });
+    const flowCalc = renderFlow(graph58, "calc");
+    assert.ok(flowCalc.includes("pkg/helper_dup.py:finish"), `deduped door trace must reach finish() after repeated bump() calls:\n${flowCalc}`);
+    const bumpMatches = flowCalc.match(/pkg\/helper_dup\.py:bump/g) ?? [];
+    assert.equal(bumpMatches.length, 1, `door trace must deduplicate repeated calls to bump():\n${flowCalc}`);
+    const gate59 = evaluateContract(tmp, contract, { useCache: false, useBaseline: false });
+    assert.ok(!gate59.violations.some((v) => v.rule === "function_clone" && v.detail.includes("set_xlabels")), `9L symmetric wrappers must respect min_clone_loc=15: ${JSON.stringify(gate59.violations)}`);
+
+    // #60: Filtered type query omits unrelated classes/methods so #1 defining file stays compact & full under 3-topic budget
+    fs.writeFileSync(
+      path.join(tmp, "pkg/domains/cpp/_ast.py"),
+      [
+        "class ASTBase:",
+        "    def describe(self) -> str: return 'base'",
+        "class ASTIdentifier(ASTBase):",
+        "    def get_id(self) -> str: return 'id'",
+        "class ASTNestedName(ASTBase):",
+        "    def nested(self) -> str: return 'n'",
+        "class ASTDeclaration(ASTBase):",
+        "    def get_newest_id(self) -> str: return 'decl'",
+      ].join("\n"),
+    );
+    const graph60 = buildRepoGraph(tmp, contract, { useCache: false });
+    const areaDecl = renderArea(graph60, "ASTDeclaration", { cardsBudget: 1266 });
+    assert.ok(areaDecl.includes("class ASTDeclaration") && areaDecl.includes("ASTDeclaration.get_newest_id"), areaDecl);
+    assert.ok(!areaDecl.includes("class ASTIdentifier") && !areaDecl.includes("ASTIdentifier.get_id"), `unrelated classes/methods must be pruned on exact type hit:\n${areaDecl}`);
+
+    // #61: getHooksConfig fallback default matches scaffold `tectum check`
+    assert.equal(getHooksConfig({}).checkCommand, "tectum check");
+
+    // #63: Dotted Class.member (`CertificateErrorWrapper.html`, `PlayIterator._host_states`) never trips `isFileQuery` AND surfaces enclosing class callers/importers
+    fs.writeFileSync(
+      path.join(tmp, "pkg/cert.py"),
+      "class CertificateErrorWrapper:\n    def html(self) -> str:\n        return '<err/>'\n",
+    );
+    fs.writeFileSync(
+      path.join(tmp, "pkg/iter_mod.py"),
+      "class PlayIterator:\n    def __init__(self) -> None:\n        self._host_states = {}\n    def get_host_state(self, h: str) -> str:\n        return h\n",
+    );
+    fs.writeFileSync(
+      path.join(tmp, "pkg/strat.py"),
+      "from pkg.iter_mod import PlayIterator\ndef run(it: PlayIterator, h: str) -> str:\n    return it.get_host_state(h)\n",
+    );
+    // #64: Leaf module test callers are capped to <= 2 per test file so `## Definitions` stays visible
+    fs.writeFileSync(path.join(tmp, "pkg/leaf_mod.py"), "def main() -> int:\n    return 1\n");
+    fs.writeFileSync(
+      path.join(tmp, "tests/test_leaf_mod.py"),
+      [
+        "from pkg.leaf_mod import main",
+        "def test_a(): return main()",
+        "def test_b(): return main()",
+        "def test_c(): return main()",
+        "def test_d(): return main()",
+        "def test_e(): return main()",
+      ].join("\n"),
+    );
+    const graph63 = buildRepoGraph(tmp, contract, { useCache: false });
+    const flowCertHtml = renderFlow(graph63, "CertificateErrorWrapper.html");
+    assert.ok(flowCertHtml.includes("fn CertificateErrorWrapper.html"), `Class.html must not be misread as a file query:\n${flowCertHtml}`);
+    const flowHostStates = renderFlow(graph63, "PlayIterator._host_states");
+    assert.ok(flowHostStates.includes("field PlayIterator._host_states"), flowHostStates);
+    assert.ok(flowHostStates.includes("Enclosing Class Callers ('PlayIterator'") && flowHostStates.includes("pkg/strat.py"), `Class.field flow must fall back to enclosing class callers:\n${flowHostStates}`);
+    assert.ok(flowHostStates.includes("iter_mod.py::PlayIterator <- pkg/strat.py"), `Class.field flow must fall back to enclosing class importers:\n${flowHostStates}`);
+    const flowLeaf = renderFlow(graph63, "pkg/leaf_mod.py");
+    assert.ok(flowLeaf.includes("+3 more test callers in tests/test_leaf_mod.py"), `test callers per file must be capped at 2:\n${flowLeaf}`);
+    assert.ok(flowLeaf.includes("## Definitions"), flowLeaf);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

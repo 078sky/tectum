@@ -12,7 +12,7 @@ import {
 } from "./contract.ts";
 import { matchGlob } from "./glob.ts";
 import { cmpStr } from "./graph.ts";
-import type { JsonObject } from "./ir.ts";
+import type { JsonObject, TruncatedScc } from "./ir.ts";
 import { checkLayers } from "./ratchet-layers.ts";
 import {
   checkBoundariesAndNaming,
@@ -34,7 +34,7 @@ const HOOKS_DEFAULTS: Readonly<JsonObject> = {
   require_stamp_on_protected_merge: false,
   require_stamp_on_protected_push: false,
   forbid_tainted_stamps: true,
-  check_command: "tectum check --no-cache",
+  check_command: "tectum check",
 };
 
 const TOP_NON_SHRINKING = [
@@ -334,4 +334,148 @@ export function checkIsolatedFileCommit(
     }
   }
   return errors;
+}
+
+export const DEFAULT_BASELINE_REL = ".tectum/baseline.json";
+
+export const UNBASELINABLE_RULES: ReadonlySet<string> = new Set([
+  "contract_schema",
+  "scan_zero_files",
+  "symlink_escape",
+  "unassigned_file",
+  "baseline_schema",
+]);
+
+export function violationFingerprint(rule: string, detail: string): string {
+  const core = detail.replace(/\s*\|\s*FIX:.*$/, "").trim();
+  const norm = core
+    .replace(/([A-Za-z0-9_./@-]+):\d+\b/g, "$1")
+    .replace(/\s*\(shared[^)]*\)/gi, "")
+    .replace(/,\s*shared[^)]*/gi, "")
+    .replace(/\s*\(\d+L\)/g, "")
+    .replace(/\b\d+(?:\.\d+)?%/g, "%")
+    .replace(/\b\d+L\b/g, "L")
+    .replace(/\b\d+\s+(?:LOC|lines)\b/gi, "LOC")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+  return `${rule}::${norm}`;
+}
+
+/** Rewrite renamed file paths inside a violation detail back to their pre-rename paths for baseline matching (`#107`). */
+export function remapViolationDetailPaths(detail: string, renameNewToOld: ReadonlyMap<string, string>): string {
+  if (renameNewToOld.size === 0) return detail;
+  const ordered = [...renameNewToOld.entries()].sort((a, b) => b[0].length - a[0].length);
+  let out = detail;
+  for (const [newPath, oldPath] of ordered) {
+    if (out.includes(newPath)) out = out.replaceAll(newPath, oldPath);
+  }
+  return out;
+}
+
+export function buildBaselinePayload(
+  violations: readonly { readonly rule: string; readonly detail: string }[],
+  truncatedSccs?: readonly TruncatedScc[],
+): { readonly schema_version: 1; readonly violations: Record<string, number>; readonly sccs?: Record<string, string[]> } {
+  const counts = new Map<string, number>();
+  for (const v of violations) {
+    if (UNBASELINABLE_RULES.has(v.rule)) continue;
+    const fp = violationFingerprint(v.rule, v.detail);
+    counts.set(fp, (counts.get(fp) ?? 0) + 1);
+  }
+  const sorted: Record<string, number> = {};
+  for (const k of [...counts.keys()].sort(cmpStr)) sorted[k] = counts.get(k)!;
+  if (!truncatedSccs || truncatedSccs.length === 0) return { schema_version: 1, violations: sorted };
+  const sccs: Record<string, string[]> = {};
+  const ordered = [...truncatedSccs].sort(
+    (a, b) => cmpStr(a.kind, b.kind) || cmpStr(a.members[0] ?? "", b.members[0] ?? "") || a.members.length - b.members.length,
+  );
+  ordered.forEach((s, idx) => {
+    sccs[`${s.kind}:${idx}`] = [...new Set(s.members)].sort(cmpStr);
+  });
+  return { schema_version: 1, violations: sorted, sccs };
+}
+
+export function parseBaselineJson(
+  rawText: string,
+  label = DEFAULT_BASELINE_REL,
+): { readonly counts: Record<string, number> | null; readonly sccs?: Record<string, string[]>; readonly error: string | null } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText.replace(/^\uFEFF/, ""));
+  } catch (exc) {
+    return { counts: null, error: `${label}: invalid JSON (fail-closed): ${exc instanceof Error ? exc.message : String(exc)}` };
+  }
+  if (!isPlainObject(parsed) || parsed.schema_version !== 1 || !isPlainObject(parsed.violations)) {
+    return { counts: null, error: `${label}: expected { schema_version: 1, violations: { ... } } (fail-closed)` };
+  }
+  const out: Record<string, number> = Object.create(null) as Record<string, number>;
+  for (const [k, v] of Object.entries(parsed.violations)) {
+    if (isForbiddenIdentifier(k)) {
+      return { counts: null, error: `${label}: forbidden prototype key '${k}' (fail-closed)` };
+    }
+    if (!isStrictInt(v) || v <= 0) {
+      return { counts: null, error: `${label}: count for '${k}' must be a positive integer (fail-closed)` };
+    }
+    out[k] = v;
+  }
+  let sccsOut: Record<string, string[]> | undefined;
+  if ("sccs" in parsed && parsed.sccs !== undefined) {
+    if (!isPlainObject(parsed.sccs)) {
+      return { counts: null, error: `${label}: sccs must be a JSON object of string arrays (fail-closed)` };
+    }
+    sccsOut = Object.create(null) as Record<string, string[]>;
+    for (const [k, v] of Object.entries(parsed.sccs)) {
+      if (isForbiddenIdentifier(k) || !Array.isArray(v) || v.length === 0 || v.some((x) => typeof x !== "string" || !x)) {
+        return { counts: null, error: `${label}: sccs['${k}'] must be a non-empty string array (fail-closed)` };
+      }
+      sccsOut[k] = [...new Set(v as string[])].sort(cmpStr);
+    }
+  }
+  return sccsOut ? { counts: out, sccs: sccsOut, error: null } : { counts: out, error: null };
+}
+
+export function checkBaselineRatchet(
+  oldBaselineText: string | null,
+  newBaselineText: string | null,
+  hadOldContract: boolean,
+  filePath = DEFAULT_BASELINE_REL,
+): string[] {
+  if (newBaselineText === null) return [];
+  const next = parseBaselineJson(newBaselineText, filePath);
+  if (next.error || !next.counts) return [next.error ?? `${filePath}: invalid baseline (fail-closed)`];
+  if (oldBaselineText === null) {
+    if (hadOldContract) {
+      return [`${filePath}: cannot introduce baseline after contract already exists (contract weakening forbidden)`];
+    }
+    return [];
+  }
+  const prev = parseBaselineJson(oldBaselineText, filePath);
+  if (prev.error || !prev.counts) return [prev.error ?? `${filePath}: previous baseline unreadable (fail-closed)`];
+  const errs: string[] = [];
+  for (const [fp, cnt] of Object.entries(next.counts)) {
+    const oldCnt = Object.hasOwn(prev.counts, fp) ? prev.counts[fp]! : 0;
+    if (oldCnt === 0) {
+      errs.push(`${filePath}: new baselined violation '${fp}' added (baseline is ratchet-only)`);
+    } else if (cnt > oldCnt) {
+      errs.push(`${filePath}: baselined count for '${fp}' grew (${oldCnt} -> ${cnt}; baseline is ratchet-only)`);
+    }
+  }
+  if (next.sccs) {
+    const prevByKind = new Map<string, Set<string>[]>();
+    for (const [k, ms] of Object.entries(prev.sccs ?? {})) {
+      const kind = k.split(":")[0] ?? "";
+      const list = prevByKind.get(kind) ?? [];
+      list.push(new Set(ms));
+      prevByKind.set(kind, list);
+    }
+    for (const [k, ms] of Object.entries(next.sccs)) {
+      const kind = k.split(":")[0] ?? "";
+      const pools = prevByKind.get(kind) ?? [];
+      const covered = pools.some((pool) => ms.every((f) => pool.has(f)));
+      if (!covered) {
+        errs.push(`${filePath}: sccs['${k}'] added or expanded beyond previous baseline (baseline is ratchet-only)`);
+      }
+    }
+  }
+  return errs;
 }

@@ -14,9 +14,11 @@ import {
 import type { JsonObject } from "../core/ir.ts";
 import {
   checkAppendOnlyLedger,
+  checkBaselineRatchet,
   checkContractRatchet,
   checkIsolatedFileCommit,
   checkMergeLedgerPreservation,
+  DEFAULT_BASELINE_REL,
 } from "../core/ratchet.ts";
 
 export const ZERO_SHA = "0".repeat(40);
@@ -352,8 +354,12 @@ function checkBaselineAgainstHead(
   const netRes = runGitPaths(repo, ["diff", "--name-only", "-z", baseCommit, headCommit]);
   if (netRes.err) { pushUniqueErrors(errors, seen, [netRes.err]); return; }
   const netChanged = new Set(netRes.paths);
+  const baselineRel = subPrefix ? `${subPrefix}/${DEFAULT_BASELINE_REL}` : DEFAULT_BASELINE_REL;
   if (netChanged.has(contractRel) || (requireCheckWithoutDiff && (hasBlob(repo, baseCommit, contractRel) || hasBlob(repo, headCommit, contractRel)))) {
     pushUniqueErrors(errors, seen, checkContractRatchet(gitShowText(repo, `${baseCommit}:${contractRel}`), gitShowText(repo, `${headCommit}:${contractRel}`), contractRel));
+  }
+  if (netChanged.has(baselineRel) || (requireCheckWithoutDiff && (hasBlob(repo, baseCommit, baselineRel) || hasBlob(repo, headCommit, baselineRel)))) {
+    pushUniqueErrors(errors, seen, checkBaselineRatchet(gitShowText(repo, `${baseCommit}:${baselineRel}`), gitShowText(repo, `${headCommit}:${baselineRel}`), hasBlob(repo, baseCommit, contractRel), baselineRel));
   }
   for (const ledger of cfg.appendOnlyFiles) {
     const lRel = subPrefix ? `${subPrefix}/${ledger}` : ledger;
@@ -388,10 +394,17 @@ function verifyWalkedCommits(
         if (dRes.err) { pushUniqueErrors(errors, seen, [`[${sha.slice(0, 7)}] ${dRes.err}`]); continue; }
         for (const f of dRes.paths) touched.add(f);
       }
+      const baselineRel = subPrefix ? `${subPrefix}/${DEFAULT_BASELINE_REL}` : DEFAULT_BASELINE_REL;
       if (touched.has(contractRel)) {
         const shaC = gitShowText(repo, `${sha}:${contractRel}`);
         for (const p of parents) {
           pushUniqueErrors(errors, seen, checkContractRatchet(gitShowText(repo, `${p}:${contractRel}`), shaC, contractRel).map((e) => `[${sha.slice(0, 7)} vs ${p.slice(0, 7)}] ${e}`));
+        }
+      }
+      if (touched.has(baselineRel)) {
+        const shaB = gitShowText(repo, `${sha}:${baselineRel}`);
+        for (const p of parents) {
+          pushUniqueErrors(errors, seen, checkBaselineRatchet(gitShowText(repo, `${p}:${baselineRel}`), shaB, hasBlob(repo, p, contractRel), baselineRel).map((e) => `[${sha.slice(0, 7)} vs ${p.slice(0, 7)}] ${e}`));
         }
       }
       for (const ledger of cfg.appendOnlyFiles) {
@@ -417,8 +430,12 @@ function verifyWalkedCommits(
             pushUniqueErrors(errors, seen, checkAppendOnlyLedger(gitShowText(repo, `${parent}:${lRel}`), gitShowText(repo, `${sha}:${lRel}`), lRel).map((e) => `[${sha.slice(0, 7)}] ${e}`));
           }
         }
+        const baselineRel = subPrefix ? `${subPrefix}/${DEFAULT_BASELINE_REL}` : DEFAULT_BASELINE_REL;
         if (!hasEffectiveBase && changed.includes(contractRel)) {
           pushUniqueErrors(errors, seen, checkContractRatchet(gitShowText(repo, `${parent}:${contractRel}`), gitShowText(repo, `${sha}:${contractRel}`), contractRel).map((e) => `[${sha.slice(0, 7)}] ${e}`));
+        }
+        if (!hasEffectiveBase && changed.includes(baselineRel)) {
+          pushUniqueErrors(errors, seen, checkBaselineRatchet(gitShowText(repo, `${parent}:${baselineRel}`), gitShowText(repo, `${sha}:${baselineRel}`), hasBlob(repo, parent, contractRel), baselineRel).map((e) => `[${sha.slice(0, 7)}] ${e}`));
         }
       }
     }

@@ -202,6 +202,55 @@ function staticLiteralSpec(arg: ts.Expression | undefined): string | null {
   return null;
 }
 
+function extractRequireBindings(node: ts.CallExpression, sf: ts.SourceFile): { readonly asname: string; readonly names: string[]; readonly aliases: string[] } {
+  let cur: ts.Node = node;
+  let propName: string | null = null;
+  if (cur.parent && ts.isAwaitExpression(cur.parent) && cur.parent.expression === cur) cur = cur.parent;
+  if (cur.parent && ts.isPropertyAccessExpression(cur.parent) && cur.parent.expression === cur) {
+    propName = cur.parent.name.text;
+    cur = cur.parent;
+  }
+  while (cur.parent && ts.isParenthesizedExpression(cur.parent)) cur = cur.parent;
+  const parent = cur.parent;
+  if (parent && ts.isVariableDeclaration(parent) && parent.initializer === cur) {
+    if (ts.isIdentifier(parent.name)) {
+      const alias = parent.name.text;
+      if (propName) return { asname: "", names: [propName], aliases: [alias] };
+      return { asname: alias, names: ["default"], aliases: [alias] };
+    }
+    if (ts.isObjectBindingPattern(parent.name)) {
+      const names: string[] = [];
+      const aliases: string[] = [];
+      for (const el of parent.name.elements) {
+        if (!ts.isBindingElement(el) || !ts.isIdentifier(el.name)) continue;
+        const orig = el.propertyName && ts.isIdentifier(el.propertyName) ? el.propertyName.text : el.name.text;
+        names.push(orig);
+        aliases.push(el.name.text);
+      }
+      if (names.length > 0) return { asname: "", names, aliases };
+    }
+  }
+  // CJS object property value (`prop: require('./mod')`, #82)
+  if (parent && ts.isPropertyAssignment(parent) && parent.initializer === cur) {
+    const alias = stripQuotes(parent.name.getText(sf));
+    if (propName) return { asname: "", names: [propName], aliases: [alias || propName] };
+    return { asname: alias, names: ["default"], aliases: alias ? [alias] : [] };
+  }
+  // CJS assignment (`Target.sub = require('./sub')` / `x = require('./x')`, #85)
+  if (parent && ts.isBinaryExpression(parent) && parent.right === cur && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+    const lhs = unwrapExprAll(parent.left);
+    const alias = ts.isIdentifier(lhs) ? lhs.text : ts.isPropertyAccessExpression(lhs) ? lhs.name.text : "";
+    if (propName) return { asname: "", names: [propName], aliases: [alias || propName] };
+    return { asname: alias, names: ["default"], aliases: alias ? [alias] : [] };
+  }
+  // CJS HOF augmentation call (`require('./sub')(Target)`, #85)
+  if (parent && ts.isCallExpression(parent) && parent.expression === cur && !propName) {
+    return { asname: "", names: ["default"], aliases: [] };
+  }
+  if (propName) return { asname: "", names: [propName], aliases: [propName] };
+  return { asname: "", names: [], aliases: [] };
+}
+
 function checkCallNode(
   acc: HygieneTarget,
   node: ts.CallExpression,
@@ -219,6 +268,33 @@ function checkCallNode(
     const root = rootIdentName(node.arguments[0]);
     if (root && !localShadows.has(root)) acc.mutatedNames.add(root);
   }
+  // AMD `define(['dep1', ...], function(d1, ...) {})` / `define('id', ['dep1', ...], fn)` dependencies (#103)
+  if (ts.isIdentifier(ce) && ce.text === "define") {
+    const depIdx = node.arguments.findIndex((a) => ts.isArrayLiteralExpression(a));
+    if (depIdx >= 0 && depIdx <= 1) {
+      const depArr = node.arguments[depIdx] as ts.ArrayLiteralExpression;
+      const cbArg = node.arguments[depIdx + 1];
+      const cbFn = cbArg ? unwrapExprAll(cbArg) : undefined;
+      const params = cbFn && (ts.isFunctionExpression(cbFn) || ts.isArrowFunction(cbFn)) ? cbFn.parameters : [];
+      const ln = lineOf(sf, node.getStart(sf));
+      depArr.elements.forEach((el, idx) => {
+        const spec = staticLiteralSpec(el);
+        if (!spec) return;
+        const p = params[idx];
+        const asname = p && ts.isIdentifier(p.name) ? p.name.text : "";
+        acc.imports.push({
+          module: spec,
+          topModule: spec.startsWith(".") ? "" : (spec.split("/")[0] ?? ""),
+          asname,
+          names: ["default"],
+          aliases: asname ? [asname] : [],
+          level: 0,
+          typeOnly: false,
+          line: ln,
+        });
+      });
+    }
+  }
   if (ce.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(ce) && ce.text === "require")) {
     const spec = staticLiteralSpec(node.arguments[0]);
     if (spec) {
@@ -228,7 +304,8 @@ function checkCallNode(
         if (ts.isTypeNode(p) || ts.isInterfaceDeclaration(p) || ts.isTypeAliasDeclaration(p)) { inTypeCtx = true; break; }
         if (ts.isBlock(p) || ts.isFunctionLike(p)) break;
       }
-      acc.imports.push({ module: spec, topModule: spec.startsWith(".") ? "" : (spec.split("/")[0] ?? ""), asname: "", names: [], aliases: [], level: 0, typeOnly: inTypeCtx, line: ln });
+      const { asname, names, aliases } = extractRequireBindings(node, sf);
+      acc.imports.push({ module: spec, topModule: spec.startsWith(".") ? "" : (spec.split("/")[0] ?? ""), asname, names, aliases, level: 0, typeOnly: inTypeCtx, line: ln });
       if (curFn && !inTypeCtx) acc.inlineImports.push({ line: ln, function: curFn, module: spec });
     }
   }

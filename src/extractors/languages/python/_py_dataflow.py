@@ -19,6 +19,58 @@ from _py_types import (
 STATE_MUT_METHODS = frozenset({
     "append", "extend", "insert", "pop", "remove", "clear", "update", "setdefault", "add", "discard", "put", "write",
 })
+COMMON_BUILTIN_METHODS = frozenset({
+    "append", "extend", "insert", "pop", "remove", "clear", "update", "setdefault", "discard", "copy", "items",
+    "values", "keys", "split", "rsplit", "splitlines", "strip", "lstrip", "rstrip", "lower", "upper", "title",
+    "replace", "format", "encode", "decode", "startswith", "endswith", "index", "count", "rindex", "rfind",
+    "isdigit", "isalpha", "isalnum", "isspace", "isupper", "islower", "zfill", "center", "ljust", "rjust",
+    "write", "writelines", "read", "readline", "readlines", "close", "flush", "seek", "tell",
+    "match", "search", "findall", "finditer", "subn", "fullmatch", "group", "groups", "groupdict",
+    "debug", "warning", "error", "critical", "exception", "fatal", "log",
+    "union", "intersection", "difference", "issubset", "issuperset", "popitem",
+    "isoformat", "strftime", "strptime", "timestamp", "utcnow", "today",
+    "exists", "is_file", "is_dir", "mkdir", "unlink", "rmdir", "resolve", "relative_to", "read_text", "write_text",
+    "basename", "dirname", "abspath", "realpath", "normpath", "splitext", "expanduser", "isfile", "isdir", "islink",
+    "makedirs", "listdir", "scandir", "getenv", "dumps", "loads", "hexdigest", "digest", "acquire", "release", "start", "sleep",
+    "assertEqual", "assertTrue", "assertFalse", "assertIn", "assertNotIn", "assertRaises", "assertIsNone",
+    "assertIsNotNone", "assertDictEqual", "assertListEqual", "assert_called", "assert_called_once",
+    "assert_called_with", "assert_called_once_with", "assert_not_called",
+})
+
+
+def _extract_type_name(ann: ast.AST | None) -> str | None:
+    """Extract primary class/type identifier from a Python type annotation (unwrapping Optional/Union/Generics)."""
+    if ann is None:
+        return None
+    if isinstance(ann, ast.Name):
+        return None if ann.id in ("None", "Any", "object") else ann.id
+    if isinstance(ann, ast.Attribute):
+        return ann.attr
+    if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
+        raw = ann.value.strip().split("|")[0].strip().split("[")[0].strip().split(".")[-1].strip()
+        return raw if raw.isidentifier() and raw not in ("None", "Any", "object") else None
+    if isinstance(ann, ast.BinOp) and isinstance(ann.op, ast.BitOr):
+        return _extract_type_name(ann.left) or _extract_type_name(ann.right)
+    if isinstance(ann, ast.Subscript):
+        base = dotted_name(ann.value).split(".")[-1]
+        if base in ("Optional", "Annotated", "Final", "ClassVar", "Union"):
+            if isinstance(ann.slice, ast.Tuple):
+                for elt in ann.slice.elts:
+                    t = _extract_type_name(elt)
+                    if t:
+                        return t
+                return None
+            return _extract_type_name(ann.slice)
+        return _extract_type_name(ann.value)
+    return None
+
+
+def _ctor_type_name(expr: ast.AST | None) -> str | None:
+    """Extract class name from a constructor-style call `ClassName(...)` or `mod.ClassName(...)`."""
+    if not isinstance(expr, ast.Call):
+        return None
+    tail = expr.func.id if isinstance(expr.func, ast.Name) else (expr.func.attr if isinstance(expr.func, ast.Attribute) else "")
+    return tail if (len(tail) >= 2 and tail[0].isupper() and not tail.isupper()) else None
 
 
 def _unwrap_root_chain(expr: ast.AST) -> tuple[ast.Name, list[str], list[int]] | None:
@@ -89,6 +141,7 @@ class _DFVisitor(ScopedNodeVisitor):
         local_fns: set[str],
         py_calls: list[dict[str, Any]],
         state_refs: list[dict[str, Any]],
+        is_test: bool = False,
     ) -> None:
         super().__init__()
         self.imp_syms = imp_syms
@@ -96,14 +149,18 @@ class _DFVisitor(ScopedNodeVisitor):
         self.local_fns = local_fns
         self.py_calls = py_calls
         self.state_refs = state_refs
+        self.is_test = is_test
         self.fn_stack: list[str] = ["<module>"]
         self.cls_stack: list[str] = []
+        self.var_types_stack: list[dict[str, str]] = [{}]
+        self.self_attr_types: dict[str, dict[str, str]] = {}
         self.loop_depth = 0
         self.await_calls: set[int] = set()
         self.skip_load_ids: set[int] = set()
 
     def _rec_state(self, recv: str, name: str, line: int, mode: str) -> None:
-        self.state_refs.append({"recv": recv, "name": name, "fn": self.fn_stack[-1], "line": line, "mode": mode})
+        if not self.is_test:
+            self.state_refs.append({"recv": recv, "name": name, "fn": self.fn_stack[-1], "line": line, "mode": mode})
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         self.cls_stack.append(node.name)
@@ -126,6 +183,12 @@ class _DFVisitor(ScopedNodeVisitor):
         saved_scopes = self.scopes
         self.scopes = [(sc, False) for sc, is_cls in saved_scopes if not is_cls]
         self.scopes.append((collect_local_bindings(node), False))
+        vt: dict[str, str] = {}
+        for a in [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]:
+            tn = _extract_type_name(a.annotation)
+            if tn:
+                vt[a.arg] = tn
+        self.var_types_stack.append(vt)
         self.fn_stack.append(lbl)
         prev_loop = self.loop_depth
         self.loop_depth = 0
@@ -133,6 +196,7 @@ class _DFVisitor(ScopedNodeVisitor):
             self.visit(b)
         self.loop_depth = prev_loop
         self.fn_stack.pop()
+        self.var_types_stack.pop()
         self.scopes = saved_scopes
 
     visit_AsyncFunctionDef = visit_FunctionDef
@@ -184,7 +248,7 @@ class _DFVisitor(ScopedNodeVisitor):
                 self._record_mutated_target(e, line)
 
     def visit_Subscript(self, node: ast.Subscript) -> None:
-        if isinstance(node.ctx, (ast.Store, ast.Del)) and id(node) not in self.skip_load_ids:
+        if not self.is_test and isinstance(node.ctx, (ast.Store, ast.Del)) and id(node) not in self.skip_load_ids:
             hit = _resolve_imported_target(node.value, self.imp_syms, self.imp_mods, self.is_shadowed)
             if hit:
                 recv, nm, ids = hit
@@ -193,14 +257,25 @@ class _DFVisitor(ScopedNodeVisitor):
                 self._rec_state(recv, nm, node.lineno, "write")
         self.generic_visit(node)
 
+    def _bind_var_type(self, target: ast.AST, tname: str | None) -> None:
+        if not tname:
+            return
+        if isinstance(target, ast.Name):
+            self.var_types_stack[-1][target.id] = tname
+        elif isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id == "self" and self.cls_stack:
+            self.self_attr_types.setdefault(self.cls_stack[-1], {})[target.attr] = tname
+
     def visit_Assign(self, node: ast.Assign) -> None:
+        ctor_t = _ctor_type_name(node.value)
         for t in node.targets:
             self._record_mutated_target(t, node.lineno)
+            self._bind_var_type(t, ctor_t)
         self.generic_visit(node)
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         if node.value is not None:
             self._record_mutated_target(node.target, node.lineno)
+        self._bind_var_type(node.target, _extract_type_name(node.annotation) or _ctor_type_name(node.value))
         self.generic_visit(node)
 
     def visit_AugAssign(self, node: ast.AugAssign) -> None:
@@ -232,18 +307,30 @@ class _DFVisitor(ScopedNodeVisitor):
                 self._rec_state(recv, nm, node.lineno, "write")
             else:
                 dn = dotted_name(val)
-                if dn == "self" and self.cls_stack:
+                if dn in ("self", "cls") and self.cls_stack:
                     self.py_calls.append({"fromFn": cur_fn, "recv": f"self:{self.cls_stack[-1]}", "target": attr, "line": node.lineno, "inLoop": in_loop, "isAsync": is_async})
+                elif isinstance(val, ast.Call) and isinstance(val.func, ast.Name) and val.func.id == "super" and self.cls_stack:
+                    self.py_calls.append({"fromFn": cur_fn, "recv": f"super:{self.cls_stack[-1]}", "target": attr, "line": node.lineno, "inLoop": in_loop, "isAsync": is_async})
                 elif dn and not self.is_shadowed(dn.split(".")[0]) and dn in self.imp_mods:
                     self.skip_load_ids.add(id(node.func))
                     unw = _unwrap_root_chain(val)
                     if unw is not None:
                         self.skip_load_ids.update(unw[2])
                     self.py_calls.append({"fromFn": cur_fn, "recv": dn, "target": attr, "line": node.lineno, "inLoop": in_loop, "isAsync": is_async})
+                else:
+                    vtype: str | None = None
+                    if isinstance(val, ast.Name):
+                        vtype = self.var_types_stack[-1].get(val.id)
+                    elif dn.startswith("self.") and self.cls_stack:
+                        vtype = self.self_attr_types.get(self.cls_stack[-1], {}).get(dn[5:])
+                    if vtype:
+                        self.py_calls.append({"fromFn": cur_fn, "recv": f"type:{vtype}", "target": attr, "line": node.lineno, "inLoop": in_loop, "isAsync": is_async})
+                    elif not attr.startswith("_") and len(attr) >= 5 and attr not in COMMON_BUILTIN_METHODS and not (dn and dn.split(".")[0] in self.imp_mods):
+                        self.py_calls.append({"fromFn": cur_fn, "recv": "attr", "target": attr, "line": node.lineno, "inLoop": in_loop, "isAsync": is_async})
         self.generic_visit(node)
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
-        if id(node) not in self.skip_load_ids and isinstance(node.ctx, ast.Load):
+        if not self.is_test and id(node) not in self.skip_load_ids and isinstance(node.ctx, ast.Load):
             dn = dotted_name(node.value)
             if dn and dn in self.imp_mods and not self.is_shadowed(dn.split(".")[0]):
                 unw = _unwrap_root_chain(node.value)
@@ -253,13 +340,14 @@ class _DFVisitor(ScopedNodeVisitor):
         self.generic_visit(node)
 
     def visit_Name(self, node: ast.Name) -> None:
-        if id(node) not in self.skip_load_ids and isinstance(node.ctx, ast.Load) and node.id in self.imp_syms and not self.is_shadowed(node.id):
+        if not self.is_test and id(node) not in self.skip_load_ids and isinstance(node.ctx, ast.Load) and node.id in self.imp_syms and not self.is_shadowed(node.id):
             self._rec_state("", node.id, node.lineno, "read")
 
 
 def collect_py_dataflow(
     tree: ast.Module,
     imports: list[dict[str, Any]],
+    is_test: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Collect intra/cross-file call records and imported-state read/write refs for GraphIR dataflow."""
     imp_syms: set[str] = set()
@@ -286,7 +374,7 @@ def collect_py_dataflow(
     _collect_top_local_fns(tree.body, local_fns)
     py_calls: list[dict[str, Any]] = []
     state_refs: list[dict[str, Any]] = []
-    _DFVisitor(imp_syms, imp_mods, local_fns, py_calls, state_refs).visit(tree)
+    _DFVisitor(imp_syms, imp_mods, local_fns, py_calls, state_refs, is_test=is_test).visit(tree)
     return py_calls, state_refs
 
 

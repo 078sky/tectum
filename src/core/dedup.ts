@@ -167,7 +167,7 @@ export function detectShingleClones(
       Math.min(f1.bstmts, f2.bstmts) >= 3 && Math.min(f1.bag.size, f2.bag.size) >= minShingles &&
       kUniq >= smallMinShingles && jacc >= minJaccard;
     const isSmallExact =
-      Math.min(f1.bloc, f2.bloc) >= 8 && Math.min(f1.bstmts, f2.bstmts) >= 4 &&
+      Math.min(f1.bloc, f2.bloc) >= 12 && Math.min(f1.bstmts, f2.bstmts) >= 4 &&
       Math.min(f1.bag.size, f2.bag.size) >= Math.max(40, minShingles) && jacc >= Math.max(0.85, minJaccard);
     if (!isStd && !isSmallExact) continue;
     if (cmpStr(f1.rel, f2.rel) > 0 || (f1.rel === f2.rel && f1.line > f2.line)) [f1, f2] = [f2, f1];
@@ -334,7 +334,9 @@ function extractTypeEntries(files: Readonly<Record<string, FileInfo>>): {
       const dataFmap = new Map(propsByOwner.get(okey) ?? []);
       const ownFmap = new Map(dataFmap);
       if (dataFmap.size > 0) {
-        for (const mnm of t.methodNames) ownFmap.set(`__method__:${mnm.toLowerCase()}`, "method");
+        for (const mnm of t.methodNames) {
+          if (!mnm.startsWith("_")) ownFmap.set(`__method__:${mnm.toLowerCase()}`, "method");
+        }
       }
       const fmap = new Map(ownFmap);
       const tmap = new Map(tagsByOwner.get(okey) ?? []);
@@ -383,24 +385,51 @@ function setsIntersect<T>(a: ReadonlySet<T>, b: ReadonlySet<T>): boolean {
   return false;
 }
 
+function expandTransitiveBases(
+  directBases: ReadonlySet<string>,
+  basesBySimpleName: ReadonlyMap<string, ReadonlySet<string>>,
+): Set<string> {
+  const out = new Set<string>(directBases);
+  let frontier = [...directBases];
+  for (let depth = 0; depth < 6 && frontier.length > 0; depth++) {
+    const next: string[] = [];
+    for (const b of frontier) {
+      for (const parent of basesBySimpleName.get(b) ?? []) {
+        if (!out.has(parent)) {
+          out.add(parent);
+          next.push(parent);
+        }
+      }
+    }
+    frontier = next;
+  }
+  return out;
+}
+
 function compareTypePair(
   ea: TypeEntry,
   eb: TypeEntry,
+  ancA: ReadonlySet<string>,
+  ancB: ReadonlySet<string>,
+  ma: ReadonlySet<string>,
+  mb: ReadonlySet<string>,
+  dataCountA: number,
+  dataCountB: number,
   minFields: number,
   minSimilarity: number,
   minTypeCompat: number,
   shareMethodProto: boolean,
   membersBySimpleName: ReadonlyMap<string, ReadonlySet<string>>,
 ): { readonly similarity: number; readonly matchKind: "fields" | "methods"; readonly sharedFields: string[] } | null {
-  if (ea.bases.has(eb.simpleName) || eb.bases.has(ea.simpleName)) return null;
-  const sharedBases = [...ea.bases].filter((b) => eb.bases.has(b) && !TRIVIAL_BASES.has(b));
+  if (ancA.has(eb.simpleName) || ancB.has(ea.simpleName)) return null;
+  const sharedBases = [...ancA].filter((b) => ancB.has(b) && !TRIVIAL_BASES.has(b));
   const fa = ea.fields;
   const fb = eb.fields;
   let sim = 0;
   let matchKind: "fields" | "methods" = "fields";
   let sharedList: string[] = [];
 
-  if (fa.size >= minFields && fb.size >= minFields) {
+  if (dataCountA >= minFields && dataCountB >= minFields && fa.size >= minFields && fb.size >= minFields) {
     const shared = [...fa.keys()].filter((k) => fb.has(k));
     const disjointTag = shared.some(
       (k) => ea.literalTags.has(k) && eb.literalTags.has(k) && ea.literalTags.get(k) !== eb.literalTags.get(k),
@@ -446,8 +475,6 @@ function compareTypePair(
     }
   }
 
-  const ma = new Set([...ea.methods].filter((m) => m !== "__init__"));
-  const mb = new Set([...eb.methods].filter((m) => m !== "__init__"));
   const isPortVsImpl = (ea.kind === "interface" && eb.kind === "class") || (ea.kind === "class" && eb.kind === "interface");
   if (sim < minSimilarity && ma.size >= 5 && mb.size >= 5 && sharedBases.length === 0 && !shareMethodProto && !isPortVsImpl) {
     const mshared = [...ma].filter((m) => mb.has(m));
@@ -461,48 +488,61 @@ function compareTypePair(
   return sim >= (matchKind === "methods" ? 0.65 : minSimilarity) ? { similarity: sim, matchKind, sharedFields: sharedList } : null;
 }
 
+function addPrefixCandidatePairs(keyLists: readonly (readonly string[])[], minSim: number, n: number, out: Set<number>): void {
+  const freq = new Map<string, number>();
+  for (const ks of keyLists) for (const k of ks) freq.set(k, (freq.get(k) ?? 0) + 1);
+  const postings = new Map<string, number[]>();
+  for (let i = 0; i < keyLists.length; i++) {
+    const ks = keyLists[i]!;
+    if (ks.length === 0) continue;
+    const ordered = [...ks].sort((a, b) => (freq.get(a) ?? 0) - (freq.get(b) ?? 0));
+    const pLen = minSim <= 0 ? ordered.length : Math.min(ordered.length, Math.max(1, ordered.length - Math.ceil(minSim * ordered.length) + 1));
+    for (let k = 0; k < pLen; k++) { const b = postings.get(ordered[k]!) ?? []; b.push(i); postings.set(ordered[k]!, b); }
+  }
+  for (const b of postings.values()) {
+    for (let a = 0; a < b.length; a++) for (let c = a + 1; c < b.length; c++) out.add(b[a]! * n + b[c]!);
+  }
+}
+
 export function detectStructuralTypeDuplicates(
   files: Readonly<Record<string, FileInfo>>,
-  opts: {
-    readonly minFields?: number;
-    readonly minSimilarity?: number;
-    readonly minTypeCompat?: number;
-    readonly layerRank?: Readonly<Record<string, number>>;
-  } = {},
+  opts: { readonly minFields?: number; readonly minSimilarity?: number; readonly minTypeCompat?: number; readonly layerRank?: Readonly<Record<string, number>> } = {},
 ): StructuralTypeDuplicate[] {
   const minFields = opts.minFields ?? 3;
   const minSimilarity = opts.minSimilarity ?? 0.7;
   const minTypeCompat = opts.minTypeCompat ?? 0.75;
   const layerRank = opts.layerRank ?? {};
-
   const { protos, entries: rawEntries, membersBySimpleName } = extractTypeEntries(files);
-  const entries = rawEntries.filter(
-    (e) => e.fields.size >= minFields || [...e.methods].filter((m) => m !== "__init__").length >= 5,
-  );
-  const protoSets = entries.map((e) => {
+  const basesBySimpleName = new Map<string, Set<string>>();
+  for (const info of Object.values(files)) {
+    for (const t of info.types) {
+      if (t.local) continue;
+      const sn = t.simpleName || t.name.slice(t.name.lastIndexOf(".") + 1);
+      const bs = basesBySimpleName.get(sn) ?? new Set<string>();
+      for (const b of t.bases) { const nb = normalizeBaseName(b); if (nb) bs.add(nb); }
+      basesBySimpleName.set(sn, bs);
+    }
+  }
+  const entries = rawEntries.filter((e) => e.fields.size >= minFields || [...e.methods].filter((m) => !m.startsWith("_")).length >= 5);
+  const protoSets: Set<number>[] = [];
+  const methodProtoSets: Set<number>[] = [];
+  for (const e of entries) {
     const fieldKeys = new Set(e.fields.keys());
     const nonInitLen = Math.max(1, [...e.methods].filter((m) => m !== "__init__").length);
-    const out = new Set<number>();
+    const ps = new Set<number>();
+    const mps = new Set<number>();
     protos.forEach((p, idx) => {
+      if (p.methods.size >= 2 && isSubset(p.methods, e.methods) && p.methods.size / nonInitLen >= 0.5) mps.add(idx);
       if (!isSubset(p.fields, fieldKeys) || (p.methods.size > 0 && !isSubset(p.methods, e.methods))) return;
       if (p.fields.size === 0 && e.fields.size > 0) return;
       const fieldCov = p.fields.size / Math.max(1, e.fields.size);
       const explicitOk = e.bases.has(p.name) && (e.fields.size === 0 || fieldCov >= 0.5);
       const sharedM = [...e.methods].filter((m) => p.methods.has(m)).length;
-      if (explicitOk || (sharedM >= 2 && (p.fields.size === 0 || fieldCov >= 0.5) && p.methods.size / nonInitLen >= 0.5)) {
-        out.add(idx);
-      }
+      if (explicitOk || (sharedM >= 2 && (p.fields.size === 0 || fieldCov >= 0.5) && p.methods.size / nonInitLen >= 0.5)) ps.add(idx);
     });
-    return out;
-  });
-  const methodProtoSets = entries.map((e) => {
-    const nonInitLen = Math.max(1, [...e.methods].filter((m) => m !== "__init__").length);
-    const out = new Set<number>();
-    protos.forEach((p, idx) => {
-      if (p.methods.size >= 2 && isSubset(p.methods, e.methods) && p.methods.size / nonInitLen >= 0.5) out.add(idx);
-    });
-    return out;
-  });
+    protoSets.push(ps);
+    methodProtoSets.push(mps);
+  }
 
   const rankOf = (layer: string): number => (Object.hasOwn(layerRank, layer) ? (layerRank[layer] ?? 999) : 999);
   type RankTuple = readonly [number, number, number, string, number];
@@ -512,27 +552,35 @@ export function detectStructuralTypeDuplicates(
   const cmpRank = (a: RankTuple, b: RankTuple): number =>
     a[0] - b[0] || a[1] - b[1] || a[2] - b[2] || cmpStr(a[3], b[3]) || a[4] - b[4];
 
+  const n = entries.length;
+  const ancSets = entries.map((e) => expandTransitiveBases(e.bases, basesBySimpleName));
+  const pubMethodSets = entries.map((e) => new Set([...e.methods].filter((m) => !m.startsWith("_"))));
+  const dataCounts = entries.map((e) => [...e.fields.keys()].filter((k) => !k.startsWith("__method__:")).length);
+  const candPairs = new Set<number>();
+  addPrefixCandidatePairs(entries.map((e, i) => (dataCounts[i]! >= minFields && e.fields.size >= minFields ? [...e.fields.keys()] : [])), minSimilarity, n, candPairs);
+  addPrefixCandidatePairs(pubMethodSets.map((ms) => (ms.size >= 5 ? [...ms] : [])), 0.65, n, candPairs);
+
   const rawPairs: { readonly cr: RankTuple; readonly negSim: number; readonly dr: RankTuple; readonly dup: StructuralTypeDuplicate }[] = [];
-  for (let i = 0; i < entries.length; i++) {
+  for (const pairKey of candPairs) {
+    const i = Math.floor(pairKey / n);
+    const j = pairKey - i * n;
     const ea = entries[i]!;
-    for (let j = i + 1; j < entries.length; j++) {
-      const eb = entries[j]!;
-      if (ea.file === eb.file && ea.line === eb.line) continue;
-      if (setsIntersect(protoSets[i]!, protoSets[j]!) || eb.bases.has(ea.simpleName) || ea.bases.has(eb.simpleName)) continue;
-      const hit = compareTypePair(ea, eb, minFields, minSimilarity, minTypeCompat, setsIntersect(methodProtoSets[i]!, methodProtoSets[j]!), membersBySimpleName);
-      if (!hit) continue;
-      const [ce, cr, de, dr] = cmpRank(ranks[i]!, ranks[j]!) <= 0
-        ? [ea, ranks[i]!, eb, ranks[j]!]
-        : [eb, ranks[j]!, ea, ranks[i]!];
-      rawPairs.push({
-        cr, negSim: -hit.similarity, dr,
-        dup: {
-          similarity: hit.similarity, matchKind: hit.matchKind, sharedFields: hit.sharedFields,
-          fileA: ce.file, lineA: ce.line, typeA: ce.type, layerA: ce.layer, capsA: ce.capabilities, fieldsA: ce.fields.size,
-          fileB: de.file, lineB: de.line, typeB: de.type, layerB: de.layer, capsB: de.capabilities, fieldsB: de.fields.size,
-        },
-      });
-    }
+    const eb = entries[j]!;
+    if (ea.file === eb.file && ea.line === eb.line) continue;
+    if (setsIntersect(protoSets[i]!, protoSets[j]!) || eb.bases.has(ea.simpleName) || ea.bases.has(eb.simpleName)) continue;
+    const hit = compareTypePair(ea, eb, ancSets[i]!, ancSets[j]!, pubMethodSets[i]!, pubMethodSets[j]!, dataCounts[i]!, dataCounts[j]!, minFields, minSimilarity, minTypeCompat, setsIntersect(methodProtoSets[i]!, methodProtoSets[j]!), membersBySimpleName);
+    if (!hit) continue;
+    const [ce, cr, de, dr] = cmpRank(ranks[i]!, ranks[j]!) <= 0
+      ? [ea, ranks[i]!, eb, ranks[j]!]
+      : [eb, ranks[j]!, ea, ranks[i]!];
+    rawPairs.push({
+      cr, negSim: -hit.similarity, dr,
+      dup: {
+        similarity: hit.similarity, matchKind: hit.matchKind, sharedFields: hit.sharedFields,
+        fileA: ce.file, lineA: ce.line, typeA: ce.type, layerA: ce.layer, capsA: ce.capabilities, fieldsA: ce.fields.size,
+        fileB: de.file, lineB: de.line, typeB: de.type, layerB: de.layer, capsB: de.capabilities, fieldsB: de.fields.size,
+      },
+    });
   }
   rawPairs.sort((a, b) => cmpRank(a.cr, b.cr) || a.negSim - b.negSim || cmpRank(a.dr, b.dr));
   const seenDups = new Set<string>();

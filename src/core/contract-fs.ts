@@ -153,10 +153,22 @@ function isInsideRoot(rootReal: string, candPath: string): boolean {
   return rel === "" || !isRelativeEscape(rel);
 }
 
-/** Walk scan_roots and report internal directory symlinks (`fromRel -> toDirRel`) respecting scan_excludes and symlinked scan_roots/ancestors. */
-export function collectDirSymlinks(repoRoot: string, contract: JsonObject): { readonly fromRel: string; readonly toDirRel: string }[] {
+function getContractRoots(contract: JsonObject, includeTestRoots = true): string[] {
   const rawRoots = contract.scan_roots ?? DEFAULT_SCAN_ROOTS;
   if (!Array.isArray(rawRoots)) return [];
+  const roots = rawRoots.filter((r): r is string => typeof r === "string" && r.trim().length > 0);
+  if (includeTestRoots && Array.isArray(contract.test_roots)) {
+    for (const tr of contract.test_roots) {
+      if (typeof tr === "string" && tr.trim().length > 0 && !roots.includes(tr)) roots.push(tr);
+    }
+  }
+  return roots;
+}
+
+/** Walk scan_roots (and test_roots) and report internal directory symlinks (`fromRel -> toDirRel`) respecting scan_excludes and symlinked roots/ancestors. */
+export function collectDirSymlinks(repoRoot: string, contract: JsonObject): { readonly fromRel: string; readonly toDirRel: string }[] {
+  const rawRoots = getContractRoots(contract, true);
+  if (rawRoots.length === 0) return [];
   const rawExcl = contract.scan_excludes ?? DEFAULT_SCAN_EXCLUDES;
   const excludes = Array.isArray(rawExcl) ? rawExcl.filter((x): x is string => typeof x === "string" && x.trim().length > 0) : [];
   const rootAbs = path.resolve(repoRoot);
@@ -205,10 +217,10 @@ export function collectDirSymlinks(repoRoot: string, contract: JsonObject): { re
   return out;
 }
 
-/** Walk scan_roots and report file, directory, or dangling/cyclic symlinks pointing outside `repoRoot` (respecting `scan_excludes`). */
+/** Walk scan_roots (and test_roots) and report file, directory, or dangling/cyclic symlinks pointing outside `repoRoot` (respecting `scan_excludes`). */
 export function collectExternalSymlinks(repoRoot: string, contract: JsonObject): ExternalSymlinkHit[] {
-  const rawRoots = contract.scan_roots ?? DEFAULT_SCAN_ROOTS;
-  if (!Array.isArray(rawRoots)) return [];
+  const rawRoots = getContractRoots(contract, true);
+  if (rawRoots.length === 0) return [];
   const rawExcl = contract.scan_excludes ?? DEFAULT_SCAN_EXCLUDES;
   const excludes = Array.isArray(rawExcl) ? rawExcl.filter((x): x is string => typeof x === "string" && x.trim().length > 0) : [];
   const rootAbs = path.resolve(repoRoot);
@@ -352,10 +364,109 @@ export function walkRepoFilesSafe(
   );
 }
 
-function walkFilesSorted(rootReal: string, rootAbs: string, dirPath: string, excludes: readonly string[], out: string[]): void {
+interface GitIgnoreRule {
+  readonly baseRel: string;
+  readonly negated: boolean;
+  readonly dirOnly: boolean;
+  readonly anchored: boolean;
+  readonly pattern: string;
+}
+
+function parseGitIgnoreRules(filePath: string, baseRel: string): GitIgnoreRule[] {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(filePath, "utf-8");
+  } catch {
+    // allow-swallow unreadable .gitignore skipped safely
+    return [];
+  }
+  const rules: GitIgnoreRule[] = [];
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const trimmed = rawLine.replace(/(?<!\\)[ \t]+$/, "");
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    let pat = trimmed;
+    let negated = false;
+    if (pat.startsWith("!")) {
+      negated = true;
+      pat = pat.slice(1);
+    } else if (pat.startsWith("\\#") || pat.startsWith("\\!")) {
+      pat = pat.slice(1);
+    }
+    if (!pat) continue;
+    const dirOnly = pat.endsWith("/");
+    if (dirOnly) pat = pat.slice(0, -1);
+    if (!pat) continue;
+    const anchored = pat.startsWith("/") || pat.includes("/");
+    if (pat.startsWith("/")) pat = pat.slice(1);
+    if (!pat) continue;
+    rules.push({ baseRel, negated, dirOnly, anchored, pattern: pat.replaceAll("\\ ", " ") });
+  }
+  return rules;
+}
+
+function matchesGitIgnoreRule(rule: GitIgnoreRule, relPath: string, isDir: boolean): boolean {
+  if (rule.dirOnly && !isDir) return false;
+  let sub = relPath;
+  if (rule.baseRel) {
+    if (relPath === rule.baseRel) return false;
+    if (!relPath.startsWith(`${rule.baseRel}/`)) return false;
+    sub = relPath.slice(rule.baseRel.length + 1);
+  }
+  if (!sub) return false;
+  if (rule.anchored) return matchGlob(sub, rule.pattern);
+  const base = path.posix.basename(sub);
+  return matchGlob(base, rule.pattern) || matchGlob(sub, `**/${rule.pattern}`);
+}
+
+function createGitIgnoreMatcher(rootReal: string, rootAbs: string): (relPath: string, isDir: boolean) => boolean {
+  const dirCache = new Map<string, readonly GitIgnoreRule[]>();
+  const loadDirRules = (relDir: string): readonly GitIgnoreRule[] => {
+    const cached = dirCache.get(relDir);
+    if (cached !== undefined) return cached;
+    const out: GitIgnoreRule[] = [];
+    if (relDir === "") {
+      const infoExclude = path.join(rootAbs, ".git", "info", "exclude");
+      if (fs.existsSync(infoExclude) && isInsideRoot(rootReal, infoExclude)) {
+        out.push(...parseGitIgnoreRules(infoExclude, ""));
+      }
+    }
+    const giPath = relDir ? path.join(rootAbs, relDir, ".gitignore") : path.join(rootAbs, ".gitignore");
+    if (fs.existsSync(giPath) && isInsideRoot(rootReal, giPath)) {
+      out.push(...parseGitIgnoreRules(giPath, relDir));
+    }
+    dirCache.set(relDir, out);
+    return out;
+  };
+  return (relPath: string, isDir: boolean): boolean => {
+    const parts = relPath.split("/");
+    const dirs: string[] = [""];
+    let cur = "";
+    for (let i = 0; i < parts.length - 1; i++) {
+      cur = cur ? `${cur}/${parts[i]!}` : parts[i]!;
+      dirs.push(cur);
+    }
+    let ignored = false;
+    for (const d of dirs) {
+      for (const r of loadDirRules(d)) {
+        if (matchesGitIgnoreRule(r, relPath, isDir)) ignored = !r.negated;
+      }
+    }
+    return ignored;
+  };
+}
+
+function walkFilesSorted(
+  rootReal: string,
+  rootAbs: string,
+  dirPath: string,
+  excludes: readonly string[],
+  out: string[],
+  isGitIgnored?: (relPath: string, isDir: boolean) => boolean,
+): void {
   const skip = (fullDir: string): boolean => {
     const rel = path.relative(rootAbs, fullDir).replaceAll("\\", "/");
-    return Boolean(rel) && excludes.some((ex) => isRecursiveDirExclude(ex, rel));
+    if (!rel) return false;
+    return excludes.some((ex) => isRecursiveDirExclude(ex, rel)) || Boolean(isGitIgnored?.(rel, true));
   };
   walkRepoFilesSafe(rootReal, dirPath, out, new Set([".git"]), skip);
 }
@@ -367,18 +478,19 @@ export function collectSourceFiles(repoRoot: string, contract: JsonObject): stri
   if (!Array.isArray(rawRoots) || !Array.isArray(rawExts) || !Array.isArray(rawExcludes)) {
     return [];
   }
-  const roots = rawRoots.filter((r): r is string => typeof r === "string" && r.trim().length > 0);
+  const roots = getContractRoots(contract, true);
   const exts = new Set(rawExts.filter((e): e is string => typeof e === "string" && e.trim().length > 0));
   const excludes = rawExcludes.filter((ex): ex is string => typeof ex === "string" && ex.trim().length > 0);
   const rootAbs = path.resolve(repoRoot);
   const rootReal = fs.existsSync(rootAbs) ? fs.realpathSync(rootAbs) : rootAbs;
+  const isGitIgnored = createGitIgnoreMatcher(rootReal, rootAbs);
   const found = new Set<string>();
 
   const consider = (fullPath: string): void => {
     if (!exts.has(path.extname(fullPath))) return;
     const rel = path.relative(rootAbs, fullPath).replaceAll("\\", "/");
     if (!rel || isRelativeEscape(rel)) return;
-    if (!excludes.some((ex) => matchGlob(rel, ex))) found.add(rel);
+    if (!excludes.some((ex) => matchGlob(rel, ex)) && !isGitIgnored(rel, false)) found.add(rel);
   };
 
   for (const r of roots) {
@@ -389,7 +501,7 @@ export function collectSourceFiles(repoRoot: string, contract: JsonObject): stri
       consider(base);
     } else if (st.isDirectory()) {
       const files: string[] = [];
-      walkFilesSorted(rootReal, rootAbs, base, excludes, files);
+      walkFilesSorted(rootReal, rootAbs, base, excludes, files, isGitIgnored);
       for (const f of files) consider(f);
     }
   }

@@ -9,18 +9,27 @@ import type { JsonObject } from "../core/ir.ts";
 export type TectumLang = "typescript" | "python";
 
 const CANDIDATE_TS_ROOTS = ["src", "app", "apps", "packages", "lib", "server", "client", "web", "api", "backend", "frontend"] as const;
+const CANDIDATE_TEST_ROOTS = ["test", "tests", "__tests__"] as const;
 const CANDIDATE_PY_ROOTS = ["src", "app", "backend", "pkg", "packages", "lib", "services"] as const;
 const SKIP_SCAN_DIRS = new Set([
   "node_modules", ".git", "dist", "build", ".next", ".nuxt", ".svelte-kit",
   ".venv", "venv", "env", "__pycache__", ".tectum", ".pytest_cache", "coverage",
+  "vendor", "_vendor", "third_party", "third-party", "3rdparty", "extern", "external",
 ]);
 const SKIP_PY_PKG_DIRS = new Set([
   ...SKIP_SCAN_DIRS, "docs", "doc", "examples", "example", "benchmarks", "benchmark",
   "tests", "test", "t", "htmlcov", "site-packages", "scripts",
 ]);
+const ROOT_TOOL_CONFIG_RE =
+  /(?:^|\.)(?:config|conf|rc)\.[cm]?[jt]s$|^(?:gulpfile|gruntfile|webpack|rollup|babel|eslint|prettier|postcss|tailwind|jest|vitest|karma|playwright|cypress|next|nuxt|svelte|astro|vite)\b.*\.[cm]?[jt]s$|^(?:setup|conftest|noxfile|fabfile)\.py$/i;
 const DEFAULT_DETECT_DEPTH = 16;
 
-function dirHasExt(dir: string, exts: ReadonlySet<string>, maxDepth = DEFAULT_DETECT_DEPTH): boolean {
+function dirHasExt(
+  dir: string,
+  exts: ReadonlySet<string>,
+  maxDepth = DEFAULT_DETECT_DEPTH,
+  ignoreRootToolConfigs = false,
+): boolean {
   if (maxDepth < 0 || !fs.existsSync(dir)) return false;
   let ents: fs.Dirent[];
   try {
@@ -31,7 +40,10 @@ function dirHasExt(dir: string, exts: ReadonlySet<string>, maxDepth = DEFAULT_DE
   }
   for (const e of ents) {
     if (SKIP_SCAN_DIRS.has(e.name)) continue;
-    if (e.isFile() && !e.name.endsWith(".d.ts") && exts.has(path.extname(e.name))) return true;
+    if (e.isFile() && !e.name.endsWith(".d.ts") && exts.has(path.extname(e.name))) {
+      if (ignoreRootToolConfigs && ROOT_TOOL_CONFIG_RE.test(e.name)) continue;
+      return true;
+    }
     if (e.isDirectory() && !e.name.startsWith(".") && maxDepth > 0 && dirHasExt(path.join(dir, e.name), exts, maxDepth - 1)) return true;
   }
   return false;
@@ -61,6 +73,107 @@ function detectRootPythonPackages(repoRoot: string, includeNamespace = false): s
   return pkgs.sort();
 }
 
+function readWorkspacePatterns(repoRoot: string): string[] {
+  const patterns: string[] = [];
+  const pjPath = path.join(repoRoot, "package.json");
+  if (fs.existsSync(pjPath)) {
+    try {
+      const pj = JSON.parse(fs.readFileSync(pjPath, "utf-8")) as { workspaces?: unknown };
+      if (Array.isArray(pj.workspaces)) patterns.push(...pj.workspaces.map(String));
+      else if (pj.workspaces && typeof pj.workspaces === "object" && Array.isArray((pj.workspaces as { packages?: unknown }).packages)) {
+        patterns.push(...((pj.workspaces as { packages: unknown[] }).packages.map(String)));
+      }
+    } catch {
+      // allow-swallow unreadable package.json skipped during workspace auto-detection
+    }
+  }
+  const pnpmPath = path.join(repoRoot, "pnpm-workspace.yaml");
+  if (fs.existsSync(pnpmPath)) {
+    try {
+      let inPkgs = false;
+      for (const raw of fs.readFileSync(pnpmPath, "utf-8").split(/\r?\n/)) {
+        const line = raw.replace(/#.*$/, "").trim();
+        if (!line) continue;
+        if (/^packages\s*:/.test(line)) { inPkgs = true; continue; }
+        if (inPkgs && /^-\s+/.test(line)) {
+          patterns.push(line.replace(/^-\s+/, "").replace(/^["']|["']$/g, "").trim());
+        } else if (inPkgs && /^[A-Za-z0-9_-]+\s*:/.test(line)) {
+          inPkgs = false;
+        }
+      }
+    } catch {
+      // allow-swallow unreadable pnpm-workspace.yaml skipped during workspace auto-detection
+    }
+  }
+  return patterns;
+}
+
+function readTsConfigReferences(repoRoot: string): string[] {
+  const refs: string[] = [];
+  for (const cfg of ["tsconfig.json", "jsconfig.json"]) {
+    const p = path.join(repoRoot, cfg);
+    if (!fs.existsSync(p)) continue;
+    try {
+      const stripped = fs.readFileSync(p, "utf-8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "").replace(/,\s*([}\]])/g, "$1");
+      const parsed = JSON.parse(stripped) as { references?: unknown };
+      if (Array.isArray(parsed.references)) {
+        for (const item of parsed.references) {
+          if (item && typeof item === "object" && typeof (item as { path?: unknown }).path === "string") {
+            refs.push((item as { path: string }).path);
+          }
+        }
+      }
+    } catch {
+      // allow-swallow unreadable tsconfig skipped during reference discovery
+    }
+  }
+  return refs;
+}
+
+function detectTsWorkspaceRoots(repoRoot: string): string[] {
+  const roots: string[] = [];
+  const seen = new Set<string>();
+  const skipTop = new Set<string>([
+    ...SKIP_SCAN_DIRS, ...CANDIDATE_TEST_ROOTS, ...CANDIDATE_TS_ROOTS,
+    "docs", "doc", "examples", "example", "website", "benchmarks", "benchmark", "scripts",
+  ]);
+  const addRoot = (rel: string): void => {
+    if (!rel || seen.has(rel) || SKIP_SCAN_DIRS.has(rel) || rel.startsWith(".")) return;
+    if (dirHasExt(path.join(repoRoot, rel), TS_JS_ALL_EXTS)) {
+      seen.add(rel);
+      roots.push(rel);
+    }
+  };
+  for (const rawPat of [...readWorkspacePatterns(repoRoot), ...readTsConfigReferences(repoRoot)]) {
+    const clean = rawPat.trim().replaceAll("\\", "/").replace(/^(?:\.\/)+/, "").replace(/\/+$/, "");
+    if (!clean || clean.startsWith("!")) continue;
+    const stripped = clean.replace(/\/\*+(?:\/\*+)*$/, "").replace(/\/tsconfig[^/]*\.json$/, "");
+    const top = stripped.split("/")[0] ?? "";
+    if (top && !top.includes("*") && !CANDIDATE_TEST_ROOTS.includes(top as (typeof CANDIDATE_TEST_ROOTS)[number])) addRoot(top);
+  }
+  // General nested `<dir>/src` discovery (e.g. `public/src`, `worker/src`, `desktop/src`) without hardcoding folder names.
+  let entries: fs.Dirent[] = [];
+  try {
+    entries = fs.readdirSync(repoRoot, { withFileTypes: true });
+  } catch {
+    // allow-swallow unreadable repo root handled by caller
+  }
+  for (const ent of entries) {
+    if (!ent.isDirectory() || ent.name.startsWith(".") || skipTop.has(ent.name) || seen.has(ent.name)) continue;
+    const nestedSrc = path.join(repoRoot, ent.name, "src");
+    if (fs.existsSync(nestedSrc)) addRoot(`${ent.name}/src`);
+  }
+  return roots.sort();
+}
+
+function detectTestRoots(repoRoot: string, languages: readonly TectumLang[]): string[] {
+  const exts = new Set<string>([
+    ...(languages.includes("typescript") ? TS_JS_ALL_EXTS : []),
+    ...(languages.includes("python") ? PY_EXTS : []),
+  ]);
+  return CANDIDATE_TEST_ROOTS.filter((d) => dirHasExt(path.join(repoRoot, d), exts));
+}
+
 function detectScanRootsForLang(repoRoot: string, lang: TectumLang): string[] {
   const exts = lang === "typescript" ? TS_JS_ALL_EXTS : PY_EXTS;
   const cands = lang === "typescript" ? CANDIDATE_TS_ROOTS : CANDIDATE_PY_ROOTS;
@@ -71,33 +184,39 @@ function detectScanRootsForLang(repoRoot: string, lang: TectumLang): string[] {
     if (merged.length > 0) return merged;
     const nsPkgs = detectRootPythonPackages(repoRoot, true);
     if (nsPkgs.length > 0) return nsPkgs;
-    if (dirHasExt(repoRoot, PY_EXTS, 0)) return ["."];
+    if (dirHasExt(repoRoot, PY_EXTS, 0, true)) return ["."];
     if (dirHasExt(path.join(repoRoot, "scripts"), PY_EXTS)) return ["scripts"];
     return ["src"];
   }
-  if (found.length > 0) return [...found];
-  if (dirHasExt(repoRoot, TS_JS_ALL_EXTS, 0)) return ["."];
+  const wsRoots = detectTsWorkspaceRoots(repoRoot);
+  const tsMerged = [...new Set([...found, ...wsRoots])];
+  if (tsMerged.length > 0) return tsMerged;
+  if (dirHasExt(repoRoot, TS_JS_ALL_EXTS, 0, true)) return ["."];
   return ["src"];
 }
 
 function detectRepoLanguages(repoRoot: string): TectumLang[] {
   const hasTsConfig = fs.existsSync(path.join(repoRoot, "tsconfig.json")) || fs.existsSync(path.join(repoRoot, "jsconfig.json"));
+  const hasPkgJson = fs.existsSync(path.join(repoRoot, "package.json"));
   const hasPyMarker = ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt"].some((f) => fs.existsSync(path.join(repoRoot, f)));
-  const hasTsSrc =
+  const hasTsDirs =
     CANDIDATE_TS_ROOTS.some((d) => dirHasExt(path.join(repoRoot, d), TS_JS_ALL_EXTS)) ||
-    dirHasExt(repoRoot, TS_JS_ALL_EXTS, 0);
+    detectTsWorkspaceRoots(repoRoot).length > 0;
+  const hasRootTsApp = dirHasExt(repoRoot, TS_JS_ALL_EXTS, 0, true);
+  const hasTsSrc = hasTsDirs || hasRootTsApp;
+  const hasTsRepo = hasTsSrc || hasTsConfig;
   const hasPySrc =
     CANDIDATE_PY_ROOTS.some((d) => dirHasExt(path.join(repoRoot, d), PY_EXTS)) ||
-    detectRootPythonPackages(repoRoot, true).length > 0 ||
-    dirHasExt(repoRoot, PY_EXTS, 0) ||
-    dirHasExt(path.join(repoRoot, "scripts"), PY_EXTS);
+    detectRootPythonPackages(repoRoot, !hasTsRepo).length > 0 ||
+    dirHasExt(repoRoot, PY_EXTS, 0, true) ||
+    (!hasTsRepo && !hasPkgJson && dirHasExt(path.join(repoRoot, "scripts"), PY_EXTS));
   const langs: TectumLang[] = [];
   if (hasTsSrc || (hasTsConfig && !hasPySrc && !hasPyMarker)) langs.push("typescript");
   if (hasPySrc || (hasPyMarker && !hasTsSrc && !hasTsConfig)) langs.push("python");
   if (langs.length > 0) return langs;
   if (hasTsConfig) return ["typescript"];
   if (hasPyMarker) return ["python"];
-  return fs.existsSync(path.join(repoRoot, "package.json")) ? ["typescript"] : ["python"];
+  return hasPkgJson ? ["typescript"] : ["python"];
 }
 
 function detectTsScanExtensions(repoRoot: string, scanRoots: readonly string[]): string[] {
@@ -113,15 +232,21 @@ function buildStarterLayers(roots: readonly string[]): JsonObject[] {
   if (roots.length === 1) {
     const r = roots[0]!;
     const pfx = r === "." ? "" : `${r}/`;
+    const layerGlobs = (sub: string): string[] => (r === "." ? [`${sub}/**`, `*/${sub}/**`] : [`${pfx}${sub}/**`]);
     return [
-      { id: "L0_Models", rank: 0, globs: [`${pfx}models/**`], allow: [], description: "Immutable domain models & schemas (SSOT)." },
-      { id: "L0_Core", rank: 1, globs: [`${pfx}core/**`], allow: ["L0_Models"], description: "Pure domain logic (0 I/O)." },
-      { id: "L1_Services", rank: 2, globs: [`${pfx}services/**`], allow: ["L0_Models", "L0_Core"], description: "Application services & adapters." },
+      { id: "L0_Models", rank: 0, globs: layerGlobs("models"), allow: [], description: "Immutable domain models & schemas (SSOT)." },
+      { id: "L0_Core", rank: 1, globs: layerGlobs("core"), allow: ["L0_Models"], description: "Pure domain logic (0 I/O)." },
+      { id: "L1_Services", rank: 2, globs: layerGlobs("services"), allow: ["L0_Models", "L0_Core"], description: "Application services & adapters." },
       { id: "L2_App", rank: 3, globs: [`${pfx}**`], allow: ["L0_Models", "L0_Core", "L1_Services"], description: "Entrypoints, pages, routes, and CLI." },
     ];
   }
   const ordered = [...roots].sort((a, b) => {
-    const score = (x: string): number => (x === "." ? 3 : x === "packages" || x === "lib" ? 0 : x === "src" || x === "backend" || x === "server" ? 1 : 2);
+    const score = (x: string): number =>
+      x === "." ? 3
+      : x === "test" || x === "tests" || x === "__tests__" ? 4
+      : x === "packages" || x === "lib" ? 0
+      : x === "src" || x === "backend" || x === "server" ? 1
+      : 2;
     return score(a) - score(b) || (a < b ? -1 : a > b ? 1 : 0);
   });
   const layers: JsonObject[] = [];
@@ -138,21 +263,49 @@ function buildStarterLayers(roots: readonly string[]): JsonObject[] {
 function defaultContractForLanguages(
   languages: readonly TectumLang[],
   srcRoots: string | readonly string[] = "src",
-  opts: { readonly strict?: boolean; readonly scanExtensions?: readonly string[] } = {},
+  opts: { readonly strict?: boolean; readonly scanExtensions?: readonly string[]; readonly testRoots?: readonly string[]; readonly includeTests?: boolean } = {},
 ): JsonObject {
   const hasTs = languages.includes("typescript");
   const hasPy = languages.includes("python");
   const roots = (Array.isArray(srcRoots) ? srcRoots : [srcRoots]).filter((r) => typeof r === "string" && r.trim().length > 0);
   const scanRoots = roots.length > 0 ? roots : ["src"];
+  const testRoots = (opts.testRoots ?? []).filter((r) => typeof r === "string" && r.trim().length > 0 && !scanRoots.includes(r));
   const strict = opts.strict === true;
   const layers = buildStarterLayers(scanRoots);
+  // Always emit co-located L_Tests unless `--no-tests` is set (covers monorepos with `testRoots.length === 0`, #68).
+  if (opts.includeTests !== false) {
+    const prodIds = layers.map((l) => String(l.id));
+    const maxRank = layers.reduce((acc, l) => Math.max(acc, Number(l.rank ?? 0)), -1);
+    const colocatedGlobs = [
+      ...(hasPy ? ["**/tests/**", "**/test/**", "**/test_*.py", "**/*_test.py"] : []),
+      ...(hasTs ? ["**/tests/**", "**/test/**", "**/__tests__/**", "**/*.test.*", "**/*.spec.*", "**/*-test.*"] : []),
+    ];
+    const testLayer: JsonObject = {
+      id: "L_Tests",
+      rank: maxRank + 1,
+      globs: [...new Set([...testRoots.map((r) => `${r}/**`), ...colocatedGlobs])],
+      allow: prodIds,
+      description: "Auto-detected test suites (navigation + prod->test boundary).",
+    };
+    // Insert L_Tests before catch-all production layers so co-located tests classify as L_Tests (#53).
+    layers.unshift(testLayer);
+  }
   const singleRoot = scanRoots.length === 1;
   const scanExtensions = opts.scanExtensions && opts.scanExtensions.length > 0
     ? [...opts.scanExtensions]
     : [...(hasTs ? [".ts", ".tsx", ".mts", ".cts"] : []), ...(hasPy ? [".py"] : [])];
   const excludes = [
     "**/node_modules/**",
-    ...(hasTs ? ["**/dist/**", "**/build/**", "**/.next/**", "**/*.d.ts"] : []),
+    "**/vendor/**",
+    "**/_vendor/**",
+    "**/third_party/**",
+    "**/third-party/**",
+    "**/3rdparty/**",
+    "**/extern/**",
+    "**/external/**",
+    "**/.yarn/**",
+    "**/yarn/releases/**",
+    ...(hasTs ? ["**/dist/**", "**/build/**", "**/.next/**", "**/*.d.ts", "**/*.min.js", "**/*.min.cjs", "**/*.min.mjs", "**/*.bundle.js"] : []),
     ...(hasPy ? ["**/.venv/**", "**/venv/**", "**/__pycache__/**", "**/.pytest_cache/**"] : []),
     "**/.tectum/**",
     "**/.claude/**",
@@ -162,6 +315,7 @@ function defaultContractForLanguages(
     description: `Tectum architecture, dataflow, and SSOT contract (${languages.join("+")}${strict ? ", strict" : ""}).`,
     languages: [...languages],
     scan_roots: scanRoots,
+    ...(testRoots.length > 0 ? { test_roots: testRoots } : {}),
     scan_extensions: scanExtensions,
     scan_excludes: [...new Set(excludes)],
     layers,
@@ -200,7 +354,7 @@ function defaultContractForLanguages(
       isolated_files: [],
       stamp_filename: "tectum_check_stamps.json",
       forbid_tainted_stamps: true,
-      check_command: "tectum check --no-cache",
+      check_command: "tectum check",
     },
     exceptions: {
       layer_edges: [],
@@ -276,11 +430,12 @@ function defaultAgentHooksJson(): string {
 
 export function initProject(
   repoRoot: string,
-  opts: { readonly lang?: TectumLang | "both"; readonly srcRoot?: string; readonly force?: boolean; readonly strict?: boolean } = {},
+  opts: { readonly lang?: TectumLang | "both"; readonly srcRoot?: string; readonly force?: boolean; readonly strict?: boolean; readonly includeTests?: boolean } = {},
 ): {
   readonly created: string[];
   readonly skipped: string[];
   readonly scanRoots: string[];
+  readonly testRoots: string[];
   readonly lang: TectumLang | "typescript+python";
   readonly languages: TectumLang[];
 } {
@@ -290,8 +445,10 @@ export function initProject(
   const rawSrc = (opts.srcRoot ?? "").trim().replaceAll("\\", "/").replace(/\/+$/, "").replace(/^(?:\.\/)+/, "");
   const detectedRoots = [...new Set(languages.flatMap((l) => detectScanRootsForLang(repoRoot, l)))];
   const scanRoots = rawSrc ? [rawSrc] : (detectedRoots.includes(".") ? ["."] : detectedRoots);
+  const includeTests = opts.includeTests !== false && !scanRoots.includes(".");
+  const testRoots = includeTests ? detectTestRoots(repoRoot, languages).filter((r) => !scanRoots.includes(r)) : [];
   const scanExtensions = [
-    ...(languages.includes("typescript") ? detectTsScanExtensions(repoRoot, scanRoots) : []),
+    ...(languages.includes("typescript") ? detectTsScanExtensions(repoRoot, [...scanRoots, ...testRoots]) : []),
     ...(languages.includes("python") ? [".py"] : []),
   ];
   const force = opts.force ?? false;
@@ -310,7 +467,7 @@ export function initProject(
     created.push(rel);
   };
 
-  writeIf(".tectum/contract.json", `${JSON.stringify(defaultContractForLanguages(languages, scanRoots, { strict: opts.strict === true, scanExtensions }), null, 2)}\n`);
+  writeIf(".tectum/contract.json", `${JSON.stringify(defaultContractForLanguages(languages, scanRoots, { strict: opts.strict === true, scanExtensions, testRoots, includeTests: opts.includeTests !== false }), null, 2)}\n`);
   writeIf(".tectum/.gitignore", ".cache/\n");
   writeIf(".githooks/pre-commit", hookScript("pre-commit"), true);
   writeIf(".githooks/pre-applypatch", hookScript("pre-commit"), true);
@@ -322,11 +479,11 @@ export function initProject(
     [
       "# Agent Operating Rules",
       "",
-      "1. **Orient via Map Instead of Blind Grep:** For unfamiliar areas, multi-file features, or refactors, run `npx tectum area <topic>` or `npx tectum flow <target>` (plus `npx tectum compact` once if unfamiliar) **instead of** broad `grep`/`find`/`ls` sweeps, and open only the target files returned by the map. If an error/stack trace already names an exact `file:line`, open it directly.",
+      "1. **Orient via Map Instead of Blind Sweeps:** When the prompt, error, or stack trace already names exact file(s) or `file:line` targets, open them directly on Turn 1 (run `tectum flow <target>` or `tectum area <topic>` in parallel only when you need callers/impact or surrounding module structure — do not spend a solo turn waiting on `tectum` before opening named files). For genuinely unfamiliar areas, multi-file features, or refactors where target files are unknown, run `tectum area <topic...>` (pass focused identifiers as separate args, e.g. `tectum area Foo Bar`, rather than one long sentence) or `tectum flow <target...>` (plus `tectum compact` once if unfamiliar; use `npx tectum` if installed locally) instead of broad `grep`/`rg`/`find`/`git ls-files` sweeps, and open the ranked targets returned by the map. Never semicolon-chain `tectum` with `cat` in the same command.",
       "2. **Single Source of Truth:** Check existing models, helpers, and state owners from the map before adding new types, constants, or stores.",
-      "3. **Zero Regressions:** Run `npx tectum check --no-cache` and tests before committing. Never bypass hooks or weaken `.tectum/contract.json`.",
+      "3. **Zero Regressions:** Run `tectum check` and tests before committing. Never bypass hooks or weaken `.tectum/contract.json` or `.tectum/baseline.json`.",
       "",
     ].join("\n"),
   );
-  return { created, skipped, scanRoots, lang, languages };
+  return { created, skipped, scanRoots, testRoots, lang, languages };
 }

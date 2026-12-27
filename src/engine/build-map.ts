@@ -31,7 +31,7 @@ import type { LanguageExtractor } from "../extractors/protocol.ts";
 import { extractorByExtension, extractorsForContract } from "../extractors/registry.ts";
 import { isValidCachedGraph } from "./cache-schema.ts";
 
-const CACHE_VERSION = 4;
+const CACHE_VERSION = 5;
 
 function ownGet<T>(rec: Readonly<Record<string, T>>, key: string): T | undefined {
   return Object.hasOwn(rec, key) ? rec[key] : undefined;
@@ -55,7 +55,7 @@ function readTectumVersion(): string {
       // allow-swallow probe next candidate path
     }
   }
-  return "0.1.0";
+  return "0.1.1";
 }
 
 const TECTUM_VERSION = readTectumVersion();
@@ -363,21 +363,25 @@ export function buildRepoGraph(
   const states: StateNode[] = [];
   const strippedMap: Record<string, string> = {};
 
+  const appendAll = <T>(dst: T[], src: readonly T[]): void => {
+    for (const item of src) dst.push(item);
+  };
+
   for (const [ex, exFiles] of byExtractor) {
-    const batch = ex.extractBatch(rootAbs, exFiles, contract, { keepStripped });
+    const batch = ex.extractBatch(rootAbs, exFiles, contract, { keepStripped, useCache });
     for (const [rel, info] of Object.entries(batch.files)) {
       if (keepStripped && info.stripped !== undefined) setOwn(strippedMap, rel, info.stripped);
       const cleanInfo: FileInfo = { ...info };
       delete (cleanInfo as { stripped?: string }).stripped;
       setOwn(files, rel, cleanInfo);
     }
-    edges.push(...batch.edges);
+    appendAll(edges, batch.edges);
     mergeDedupSorted(uses, batch.uses);
     mergeDedupSorted(usedBy, batch.usedBy);
     mergeDedupSorted(symbolUsedBy, batch.symbolUsedBy);
-    doors.push(...batch.doors);
-    callEdges.push(...batch.callEdges);
-    states.push(...batch.states);
+    appendAll(doors, batch.doors);
+    appendAll(callEdges, batch.callEdges);
+    appendAll(states, batch.states);
   }
 
   const coupledMap = new Map<string, { readonly file: string; readonly line: number; readonly note: string }[]>();

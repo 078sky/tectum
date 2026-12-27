@@ -1,10 +1,8 @@
 // @capability: guards.agent
 /** Pragmatic PreToolUse seatbelt for cooperative coding agents (Antigravity / Claude Code / Cursor compatible). */
 
-import fs from "node:fs";
-import path from "node:path";
-
-import { DEFAULT_CONTRACT_REL, isPlainObject, realpathClosest } from "../core/contract.ts";
+import { isPlainObject } from "../core/contract.ts";
+import { checkGitSegment, isProtectedPath, PROTECTED_CMD_RE } from "./agent-guard-git.ts";
 
 export interface GuardDecision {
   readonly decision: "allow" | "deny";
@@ -27,17 +25,8 @@ const FILE_WRITE_TOOLS = new Set([
 const PATH_ARG_KEYS = ["TargetFile", "AbsolutePath", "file_path", "filePath", "notebook_path", "path", "Path", "target_file", "file"] as const;
 const PATCH_ARG_KEYS = ["patch", "input", "Patch", "diff", "content", "Content"] as const;
 
-const PROTECTED_PATH_RE = /(?:^|\/)(?:\.git(?:\/|$)|\.githooks(?:\/|$)|\.tectum\/contract\.json$|\.agents\/hooks\.json$|\.cursor\/hooks\.json$|\.claude\/settings(?:\.local)?\.json$|tectum_check_stamps\.json$)/i;
-const PROTECTED_CMD_RE = /(?:^|[\s"'`=>])(?:[^\s"'`;|&()]*\/)?(?:\.git(?:\/|[\s"'`;|&()]|$)|\.githooks(?:\/|[\s"'`;|&()]|$)|\.tectum\/contract\.json\b|\.agents\/hooks\.json\b|\.cursor\/hooks\.json\b|\.claude\/settings(?:\.local)?\.json\b|tectum_check_stamps\.json\b)/i;
-const PROTECTED_REDIR_RE = /(?:\d*(?:>>?|>\||<>))\s*["']?(?:[^\s"'`;|&()]*\/)?(?:\.git(?:\/|$|\s|["'])|\.githooks(?:\/|$|\s|["'])|\.tectum\/contract\.json\b|\.agents\/hooks\.json\b|\.cursor\/hooks\.json\b|\.claude\/settings(?:\.local)?\.json\b|tectum_check_stamps\.json\b)/i;
+const PROTECTED_REDIR_RE = /(?:\d*(?:>>?|>\||<>))\s*["']?(?:[^\s"'`;|&()]*\/)?(?:\.git(?:\/|$|\s|["'])|\.githooks(?:\/|$|\s|["'])|\.tectum\/(?:contract|baseline)\.json\b|\.agents\/hooks\.json\b|\.cursor\/hooks\.json\b|\.claude\/settings(?:\.local)?\.json\b|tectum_check_stamps\.json\b)/i;
 const ENV_BYPASS_RE = /\b(?:GIT_DIR|GIT_COMMON_DIR|GIT_WORK_TREE|GIT_INDEX_FILE|GIT_EXEC_PATH|GIT_CONFIG_PARAMETERS|GIT_CONFIG_COUNT|GIT_CONFIG_GLOBAL|GIT_CONFIG_SYSTEM|GIT_CONFIG_NOSYSTEM)\s*=|\b(?:HUSKY|LEFTHOOK)\s*=\s*(?:0|false)\b|\bstamp[-_]write\b/i;
-const PROTECTED_REF_RE = /^(?:[+:]?)(?:refs\/heads\/)?(?:main|master|HEAD)$/i;
-const PROTECTED_BRANCH_RE = /^(?:refs\/heads\/)?(?:main|master)$/i;
-const GIT_PLUMBING_SUBCMDS = new Set(["update-ref", "symbolic-ref", "fast-import", "commit-tree", "send-pack"]);
-const GIT_GLOBAL_ARG_FLAGS = new Set(["-C", "-c", "--namespace", "--config-env", "--super-prefix"]);
-const GIT_COMMIT_VAL_FLAGS = new Set(["-m", "--message", "-F", "--file", "-C", "--reuse-message", "-c", "--reedit-message", "--author", "--date", "--fixup", "--squash", "-t", "--template", "--cleanup", "--trailer", "--pathspec-from-file"]);
-const GIT_MERGE_VAL_FLAGS = new Set(["-m", "--message", "-F", "--file", "-s", "--strategy", "-X", "--strategy-option", "-S", "--gpg-sign", "--into-name", "--cleanup"]);
-const GIT_PUSH_VAL_FLAGS = new Set(["-o", "--push-option", "--repo", "--receive-pack", "--exec"]);
 const SHELL_PREFIX_KEYWORDS = new Set(["env", "command", "sudo", "time", "exec", "builtin", "nohup", "nice", "!", "then", "do", "else", "elif", "if"]);
 const SHELL_WRAPPER_VAL_FLAGS = new Set(["-u", "-C", "-n", "-a", "-S", "-g", "-h", "-p", "-r", "-t"]);
 const SIMPLE_WRITE_BINS = new Set(["rm", "rmdir", "unlink", "mv", "cp", "ln", "chmod", "chown", "truncate", "tee", "patch", "dd"]);
@@ -54,27 +43,6 @@ function deny(reason: string, cursorFormat: boolean): GuardDecision {
     ...(cursorFormat ? { permission: "deny" as const, user_message: reason, agent_message: reason } : {}),
     hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason },
   };
-}
-
-function normPath(raw: string): string {
-  const clean = raw.trim().replaceAll("\\", "/");
-  const abs = path.isAbsolute(clean) ? path.normalize(clean) : path.resolve(process.cwd(), clean);
-  const rel = path.relative(process.cwd(), abs).replaceAll("\\", "/");
-  return rel && !rel.startsWith("..") && !path.isAbsolute(rel) ? rel : clean;
-}
-
-function isProtectedPath(rawPath: string): boolean {
-  const trimmed = rawPath.trim();
-  const candidates = [trimmed.replaceAll("\\", "/"), normPath(trimmed)];
-  try {
-    // Pass raw relative or absolute path directly to realpathClosest so symlinks expand BEFORE `..` collapses.
-    const real = realpathClosest(trimmed).replaceAll("\\", "/");
-    const relReal = path.relative(realpathClosest(process.cwd()), real).replaceAll("\\", "/");
-    candidates.push(real, relReal);
-  } catch {
-    // allow-swallow unresolvable path checked lexically above
-  }
-  return candidates.some((p) => PROTECTED_PATH_RE.test(p));
 }
 
 function pkgJsonHasLocalTectumOverride(rawText: string): boolean {
@@ -217,210 +185,6 @@ function skipShellPrefixes(tokens: readonly string[]): number {
   return idx;
 }
 
-function isShortFlag(tok: string, chars: string): boolean {
-  if (!/^-[A-Za-z]+$/.test(tok)) return false;
-  for (const ch of chars) if (tok.includes(ch)) return true;
-  return false;
-}
-
-function hasNoVerifyFlag(flagRest: readonly string[], valFlags: ReadonlySet<string>): boolean {
-  for (let i = 0; i < flagRest.length; i++) {
-    const t = flagRest[i]!;
-    if (valFlags.has(t)) { i += 1; continue; }
-    if (t === "--no-verify" || isShortFlag(t, "n")) return true;
-  }
-  return false;
-}
-
-function readBranchAndProtectedBranches(startDir: string): { readonly branch: string | null; readonly protectedBranches: readonly string[] } {
-  const defaultPb = ["main", "master"];
-  let dir = path.resolve(startDir);
-  for (let depth = 0; depth < 32; depth++) {
-    const dotGit = path.join(dir, ".git");
-    if (fs.existsSync(dotGit)) {
-      let gitDir = dotGit;
-      try {
-        const st = fs.lstatSync(dotGit);
-        if (st.isFile()) {
-          const m = fs.readFileSync(dotGit, "utf-8").match(/^gitdir:\s*(.+)$/m);
-          if (m?.[1]) gitDir = path.resolve(dir, m[1].trim());
-        }
-        const headRaw = fs.readFileSync(path.join(gitDir, "HEAD"), "utf-8").trim();
-        const branch = headRaw.startsWith("ref: refs/heads/") ? headRaw.slice("ref: refs/heads/".length) : null;
-        let pb = defaultPb;
-        const cpath = path.join(dir, DEFAULT_CONTRACT_REL);
-        if (fs.existsSync(cpath)) {
-          const parsed: unknown = JSON.parse(fs.readFileSync(cpath, "utf-8").replace(/^\uFEFF/, ""));
-          if (isPlainObject(parsed) && isPlainObject(parsed.hooks) && Array.isArray(parsed.hooks.protected_branches)) {
-            const list = parsed.hooks.protected_branches.filter((x): x is string => typeof x === "string" && x.trim().length > 0);
-            if (list.length > 0) pb = list;
-          }
-        }
-        return { branch, protectedBranches: pb };
-      } catch {
-        // allow-swallow unreadable git HEAD/contract falls back to unknown branch
-        return { branch: null, protectedBranches: defaultPb };
-      }
-    }
-    const parent = path.dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  return { branch: null, protectedBranches: defaultPb };
-}
-
-function checkGitPush(flagRest: readonly string[], rest: readonly string[]): string | null {
-  if (hasNoVerifyFlag(flagRest, GIT_PUSH_VAL_FLAGS)) return "bypassing git push hooks (--no-verify / -n) is forbidden";
-  if (flagRest.includes("--mirror")) return "force-pushing or deleting protected branches is forbidden";
-  let isForce = false;
-  let isDelete = false;
-  let isAll = false;
-  let hasRepoFlag = false;
-  const pos: string[] = [];
-  for (let i = 0; i < rest.length; i++) {
-    const t = rest[i]!;
-    if (t === "--") { pos.push(...rest.slice(i + 1)); break; }
-    if (i < flagRest.length && t.startsWith("-")) {
-      if (t === "--repo" || t.startsWith("--repo=")) hasRepoFlag = true;
-      if (GIT_PUSH_VAL_FLAGS.has(t)) { i += 1; continue; }
-      if (t === "--all" || t === "--branches") isAll = true;
-      if (t === "--force" || t === "--force-with-lease" || t === "--force-if-includes" || isShortFlag(t, "f")) isForce = true;
-      if (t.startsWith("--force-with-lease=")) {
-        isForce = true;
-        const leaseRef = t.slice("--force-with-lease=".length).split(":")[0] ?? "";
-        if (leaseRef && PROTECTED_REF_RE.test(leaseRef)) return "force-pushing or deleting protected branches is forbidden";
-      }
-      if (t === "--delete" || isShortFlag(t, "d")) isDelete = true;
-      continue;
-    }
-    pos.push(t);
-  }
-  if (isForce && isAll) return "force-pushing all branches (--force --all) is forbidden";
-  if ((isForce || isDelete) && pos.length < (hasRepoFlag ? 1 : 2)) {
-    return "force-pushing or deleting without an explicit non-protected target branch is forbidden";
-  }
-  for (const t of pos) {
-    if (/^[+:](?:refs\/heads\/)?(?:main|master|HEAD)$/i.test(t)) return "force-pushing or deleting protected branches is forbidden";
-    if ((isForce || isDelete) && PROTECTED_REF_RE.test(t)) return "force-pushing or deleting protected branches is forbidden";
-    if (t.includes(":")) {
-      const rhs = t.split(":").slice(1).join(":");
-      if ((t.startsWith("+") || t.startsWith(":") || isForce || isDelete) && PROTECTED_REF_RE.test(rhs)) {
-        return "force-pushing or deleting protected branches is forbidden";
-      }
-    }
-  }
-  return null;
-}
-
-function checkGitMergeOrPull(flagRest: readonly string[], gitCwd: string): string | null {
-  if (hasNoVerifyFlag(flagRest, GIT_MERGE_VAL_FLAGS)) return "bypassing git merge/pull hooks (--no-verify / -n) is forbidden";
-  let lastFf: "ff" | "no-ff" | null = null;
-  let isStateOp = false;
-  for (let i = 0; i < flagRest.length; i++) {
-    const t = flagRest[i]!;
-    if (GIT_MERGE_VAL_FLAGS.has(t)) { i += 1; continue; }
-    if (t === "--squash" || t === "--ff-only" || t === "--no-commit") {
-      return "merging with --squash, --ff-only, or --no-commit is forbidden";
-    }
-    if (t === "--ff") lastFf = "ff";
-    if (t === "--no-ff") lastFf = "no-ff";
-    if (t === "--abort" || t === "--continue" || t === "--quit") isStateOp = true;
-  }
-  if (lastFf === "ff") return "fast-forward merge (--ff) bypasses pre-merge-commit hooks; use --no-ff";
-  if (!isStateOp && lastFf !== "no-ff") {
-    const { branch, protectedBranches } = readBranchAndProtectedBranches(gitCwd);
-    if (branch && protectedBranches.some((pb) => pb.trim().toLowerCase().replace(/^refs\/heads\//, "") === branch.toLowerCase())) {
-      return `fast-forward merge on protected branch '${branch}' bypasses pre-merge-commit hooks; pass --no-ff`;
-    }
-  }
-  return null;
-}
-
-function checkGitResetBranchCreate(sub: "checkout" | "switch", flagRest: readonly string[]): string | null {
-  const shortChar = sub === "checkout" ? "B" : "C";
-  for (let i = 0; i < flagRest.length; i++) {
-    const t = flagRest[i]!;
-    let target: string | null = null;
-    if (sub === "switch" && t.startsWith("--force-create=")) {
-      target = t.slice("--force-create=".length);
-    } else if (sub === "switch" && t === "--force-create") {
-      target = flagRest[i + 1] ?? "";
-    } else if (t === `-${shortChar}` || isShortFlag(t, shortChar)) {
-      const posInFlag = t.indexOf(shortChar);
-      target = posInFlag >= 0 && posInFlag < t.length - 1 ? t.slice(posInFlag + 1) : (flagRest[i + 1] ?? "");
-    }
-    if (target && PROTECTED_BRANCH_RE.test(target)) {
-      return "force-resetting protected branches (checkout -B / switch -C) is forbidden";
-    }
-  }
-  return null;
-}
-
-function checkGitSegment(tokens: readonly string[], startIdx: number): string | null {
-  if (tokens[startIdx]?.replace(/^.*\//, "") !== "git") return null;
-  let idx = startIdx + 1;
-  let gitCwd = process.cwd();
-  while (idx < tokens.length) {
-    const t = tokens[idx]!;
-    if (t === "--") { idx += 1; break; }
-    if (/^--(?:git-dir|work-tree|exec-path)(?:=|$)/.test(t)) return "overriding --git-dir, --work-tree, or --exec-path is forbidden";
-    if (t === "-C") {
-      const dir = tokens[idx + 1] ?? "";
-      if (dir) gitCwd = path.resolve(gitCwd, dir);
-      idx += 2;
-      continue;
-    }
-    if (t === "-c" || t === "--config-env") {
-      if (/^core\.hookspath\s*=/i.test(tokens[idx + 1] ?? "")) return "overriding core.hooksPath is forbidden";
-      idx += 2;
-      continue;
-    }
-    if (t.startsWith("--config-env=") || (t.startsWith("-c") && t.length > 2)) {
-      const val = t.startsWith("--config-env=") ? t.slice("--config-env=".length) : t.slice(2);
-      if (/^core\.hookspath\s*=/i.test(val)) return "overriding core.hooksPath is forbidden";
-      idx += 1;
-      continue;
-    }
-    if (GIT_GLOBAL_ARG_FLAGS.has(t)) { idx += 2; continue; }
-    if (t.startsWith("-")) { idx += 1; continue; }
-    break;
-  }
-  const sub = tokens[idx]?.toLowerCase() ?? "";
-  const rest = tokens.slice(idx + 1);
-  const ddIdx = rest.indexOf("--");
-  const flagRest = ddIdx >= 0 ? rest.slice(0, ddIdx) : rest;
-  if (!sub) return null;
-  if (GIT_PLUMBING_SUBCMDS.has(sub)) return "low-level git plumbing ref manipulation is forbidden";
-  if (sub === "config") {
-    if (rest.some((t) => /^core\.hookspath(?:=|\b|$)/i.test(t))) return "overriding core.hooksPath is forbidden";
-    const removesSec = rest.some((t) => ["--remove-section", "--rename-section", "remove-section", "rename-section"].includes(t));
-    if (removesSec && rest.some((t) => /^core(?:\.|$)/i.test(t))) return "removing or renaming git 'core' config section is forbidden";
-  }
-  if (sub === "commit" && hasNoVerifyFlag(flagRest, GIT_COMMIT_VAL_FLAGS)) return "bypassing git commit hooks (--no-verify / -n) is forbidden";
-  if (sub === "merge" || sub === "pull") return checkGitMergeOrPull(flagRest, gitCwd);
-  if (sub === "push") return checkGitPush(flagRest, rest);
-  if (sub === "checkout" || sub === "switch") return checkGitResetBranchCreate(sub, flagRest);
-  if (sub === "rm" || sub === "mv") {
-    const pos = rest.filter((t, i) => !(i < flagRest.length && t.startsWith("-")) && t !== "--");
-    const joins = (p: string): string => (path.isAbsolute(p) ? p : `${gitCwd}/${p}`);
-    if (pos.some((p) => isProtectedPath(p) || (gitCwd !== process.cwd() && isProtectedPath(joins(p))))) {
-      return `git ${sub} targeting protected git/hook/stamp/contract paths is forbidden`;
-    }
-  }
-  if (sub === "apply" && rest.some((t) => PROTECTED_CMD_RE.test(t) || isProtectedPath(t))) {
-    return "applying patches to protected git/hook/stamp/contract files is forbidden";
-  }
-  if (sub === "branch") {
-    const isDel = flagRest.some((t) => t === "--delete" || isShortFlag(t, "dD"));
-    const isMove = flagRest.some((t) => t === "--move" || isShortFlag(t, "mM"));
-    const isForce = flagRest.some((t) => t === "--force" || isShortFlag(t, "f"));
-    const pos = rest.filter((t, i) => !(i < flagRest.length && t.startsWith("-")) && t !== "--");
-    if ((isDel || isMove) && pos.some((p) => PROTECTED_BRANCH_RE.test(p))) return "deleting, moving, or forcing protected branches is forbidden";
-    if (isForce && pos.length > 0 && PROTECTED_BRANCH_RE.test(pos[0]!)) return "deleting, moving, or forcing protected branches is forbidden";
-  }
-  return null;
-}
-
 function sedHasInPlaceFlag(args: readonly string[]): boolean {
   for (let i = 0; i < args.length; i++) {
     const t = args[i]!;
@@ -470,6 +234,41 @@ function segmentHasProtectedRedir(raw: string, unquoted: string): boolean {
   return false;
 }
 
+const INTERP_BIN_RE = /\b(?:python\d*(?:\.\d+)*|node|bun|deno|tsx|ruby|perl)\b/i;
+
+function hasProtectedHeredocWrite(trimmed: string, unquoted: string): boolean {
+  if (!/(?:<<|<<<)/.test(unquoted) || !INTERP_BIN_RE.test(unquoted)) return false;
+  // 1. Check same-segment here-strings (`python3 - <<< "..."`) scoped strictly to that segment.
+  for (const seg of splitShellSegments(trimmed, unquoted)) {
+    if (seg.unquoted.includes("<<<") && INTERP_BIN_RE.test(seg.unquoted) && PROTECTED_CMD_RE.test(seg.raw) && INLINE_SCRIPT_WRITE_RE.test(seg.raw)) {
+      return true;
+    }
+  }
+  // 2. Check multi-line heredocs (`python3 - <<'E'\n...\nE`) scoped strictly to each heredoc body
+  //    so benign edits chained with a later read-only `cat .githooks/*` never false-trigger (#46).
+  const rawLines = trimmed.split("\n");
+  const unqLines = unquoted.split("\n");
+  for (let i = 0; i < rawLines.length; i++) {
+    const uline = unqLines[i] ?? "";
+    if (!INTERP_BIN_RE.test(uline) || !uline.includes("<<")) continue;
+    const rawLine = rawLines[i] ?? "";
+    const dm = rawLine.match(/<<-?\s*(?:['"\\])?([A-Za-z_][A-Za-z0-9_]*)(?:['"])?/);
+    if (!dm?.[1]) continue;
+    const delim = dm[1];
+    const bodyLines: string[] = [];
+    let j = i + 1;
+    while (j < rawLines.length) {
+      if (rawLines[j]!.trim() === delim) break;
+      bodyLines.push(rawLines[j]!);
+      j += 1;
+    }
+    const body = bodyLines.join("\n");
+    if (PROTECTED_CMD_RE.test(body) && INLINE_SCRIPT_WRITE_RE.test(body)) return true;
+    i = j;
+  }
+  return false;
+}
+
 function checkShellCommand(cmd: string): string | null {
   const trimmed = cmd.trim();
   if (!trimmed) return null;
@@ -483,6 +282,9 @@ function checkShellCommand(cmd: string): string | null {
     if (gitErr) return gitErr;
     const writeErr = checkSegmentProtectedWrite(seg.raw, tokens, startIdx);
     if (writeErr) return writeErr;
+  }
+  if (hasProtectedHeredocWrite(trimmed, unquoted)) {
+    return "modifying or deleting protected git/hook/stamp/contract files via heredoc inline script is forbidden";
   }
   if (/(?:^|[\s"'`=>])(?:[^\s"'`;|&]*\/)?package\.json\b/i.test(trimmed) && pkgJsonHasLocalTectumOverride(trimmed)) {
     return "pointing 'tectum' dependency to a local path in package.json is forbidden";

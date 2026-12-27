@@ -3,7 +3,7 @@
 import { isPlainObject, isStrictInt, knownLayerIds } from "../core/contract.ts";
 import { matchGlob } from "../core/glob.ts";
 import { cmpStr, enumerateElementaryCycles, minRotation } from "../core/graph.ts";
-import type { DependencyEdge, GraphIR, JsonObject } from "../core/ir.ts";
+import type { DependencyEdge, GraphIR, JsonObject, TruncatedScc } from "../core/ir.ts";
 
 const EFFECT_EXC_ALLOWED_KEYS = new Set(["rule", "file", "allowed_imports", "allowed_patterns", "reason", "note", "owner", "expires"]);
 
@@ -252,6 +252,116 @@ export function checkEffectRules(
   });
 }
 
+function shortestCycleWitness(
+  start: string,
+  sccSet: ReadonlySet<string>,
+  adj: Readonly<Record<string, readonly string[]>>,
+): string[] {
+  const prev = new Map<string, string>();
+  const q: string[] = [];
+  for (const nb of ownGet(adj, start) ?? []) {
+    if (!sccSet.has(nb)) continue;
+    if (nb === start) return [start, start];
+    if (!prev.has(nb)) {
+      prev.set(nb, start);
+      q.push(nb);
+    }
+  }
+  let qi = 0;
+  while (qi < q.length) {
+    const u = q[qi++]!;
+    for (const nb of ownGet(adj, u) ?? []) {
+      if (!sccSet.has(nb)) continue;
+      if (nb === start) {
+        const pathRev = [start, u];
+        let cur = u;
+        while (cur !== start) {
+          const p = prev.get(cur);
+          if (!p) break;
+          pathRev.push(p);
+          cur = p;
+        }
+        return pathRev.reverse();
+      }
+      if (!prev.has(nb)) {
+        prev.set(nb, u);
+        q.push(nb);
+      }
+    }
+  }
+  return [];
+}
+
+export function reconcileTruncatedSccs(
+  graph: GraphIR,
+  truncatedSccs: readonly TruncatedScc[],
+  baselinedSccs: Readonly<Record<string, readonly string[]>> | undefined,
+  addV: (rule: string, detail: string) => void,
+  renameNewToOld?: ReadonlyMap<string, string>,
+): number {
+  if (truncatedSccs.length === 0) return 0;
+  const adjVal: Record<string, string[]> = Object.create(null);
+  const adjAll: Record<string, string[]> = Object.create(null);
+  for (const e of graph.edges) {
+    const allList = adjAll[e.from] ?? [];
+    adjAll[e.from] = allList;
+    allList.push(e.to);
+    if (e.value) {
+      const valList = adjVal[e.from] ?? [];
+      adjVal[e.from] = valList;
+      valList.push(e.to);
+    }
+  }
+  const baseByKind = new Map<string, ReadonlySet<string>[]>();
+  if (baselinedSccs) {
+    for (const [k, ms] of Object.entries(baselinedSccs)) {
+      const kind = k.split(":")[0] ?? "";
+      const list = baseByKind.get(kind) ?? [];
+      list.push(new Set(ms));
+      baseByKind.set(kind, list);
+    }
+  }
+  const inBase = (pool: ReadonlySet<string>, file: string): boolean => {
+    if (pool.has(file)) return true;
+    const oldPath = renameNewToOld?.get(file);
+    return Boolean(oldPath && pool.has(oldPath));
+  };
+  let baselined = 0;
+  for (const scc of truncatedSccs) {
+    const lbl = scc.kind === "value" ? "value-cycle" : (scc.kind === "strict" ? "strict type-cycle" : "type-cycle");
+    const adj = scc.kind === "value" ? adjVal : adjAll;
+    const pools = baseByKind.get(scc.kind) ?? [];
+    if (pools.length > 0) {
+      let bestBase = pools[0]!;
+      let bestOverlap = -1;
+      for (const p of pools) {
+        let ov = 0;
+        for (const f of scc.members) if (inBase(p, f)) ov += 1;
+        if (ov > bestOverlap) { bestOverlap = ov; bestBase = p; }
+      }
+      const added = scc.members.filter((f) => !inBase(bestBase, f));
+      if (added.length === 0) {
+        baselined += 1;
+        continue;
+      }
+      const sccSet = new Set(scc.members);
+      const w = shortestCycleWitness(added[0]!, sccSet, adj);
+      const wTxt = w.length > 0 ? `. Shortest cycle: ${w.join(" -> ")}` : "";
+      const outInScc = [...new Set((adj[added[0]!] ?? []).filter((t) => t !== added[0] && sccSet.has(t)))].sort(cmpStr);
+      const outTxt =
+        outInScc.length > 1
+          ? `. Outgoing SCC imports from ${added[0]}: ${outInScc.slice(0, 6).join(", ")}${outInScc.length > 6 ? ` (+${outInScc.length - 6} more)` : ""}`
+          : "";
+      addV("cycle", `${lbl} SCC expanded (+${added.length} file(s): ${added.slice(0, 5).join(", ")}; ${bestBase.size} -> ${scc.members.length} files)${wTxt}${outTxt} | FIX: Break this cycle via a lower layer, import type, or dependency inversion.`);
+      continue;
+    }
+    const w = scc.witness && scc.witness.length > 0 ? scc.witness : shortestCycleWitness(scc.members[0]!, new Set(scc.members), adj);
+    const wTxt = w.length > 0 ? `. Shortest cycle: ${w.join(" -> ")}` : "";
+    addV("cycle", `${lbl} SCC (${scc.members.length} files: ${scc.members.slice(0, 5).join(", ")}) exceeded max_cycles_per_scc=${scc.maxCycles}${wTxt} (fail-closed)`);
+  }
+  return baselined;
+}
+
 export function checkLayerCycles(
   graph: GraphIR,
   adjAll: Readonly<Record<string, readonly string[]>>,
@@ -259,6 +369,8 @@ export function checkLayerCycles(
   contract: JsonObject,
   cy: CycleAllowances,
   addV: (rule: string, detail: string) => void,
+  isTestOnlyFile?: (rel: string) => boolean,
+  truncatedSccsOut?: TruncatedScc[],
 ): void {
   const { exList: exCycleList, exByKey: exCycleByKey, exUsed: exCycleUsed, allowed: allowedCycles, allowedByKey: allowedCycleByKey, allowedUsed: allowedCycleUsed } = cy;
   const knownLayers = knownLayerIds(contract);
@@ -289,6 +401,7 @@ export function checkLayerCycles(
     return null;
   };
   const record = (cycle: readonly string[], kind: string, isValue: boolean): void => {
+    if (isTestOnlyFile && cycle.every(isTestOnlyFile)) return;
     const rot = minRotation(cycle);
     const rotKey = rot.join("\0");
     if (reported.has(rotKey)) return;
@@ -311,18 +424,33 @@ export function checkLayerCycles(
   };
 
   const truncV: string[][] = [];
-  for (const cyc of enumerateElementaryCycles(allNodes, adjVal, maxC, truncV)) record(cyc, "runtime value cycle", true);
-  for (const scc of truncV) addV("cycle", `value-cycle SCC (${scc.length} files: ${scc.slice(0, 5).join(", ")}) exceeded max_cycles_per_scc=${maxC} (fail-closed)`);
+  const rawValCycles = enumerateElementaryCycles(allNodes, adjVal, maxC, truncV);
+  const truncVNodes = new Set(truncV.flat());
+  for (const cyc of rawValCycles) {
+    if (!cyc.some((f) => truncVNodes.has(f))) record(cyc, "runtime value cycle", true);
+  }
+  for (const scc of truncV) {
+    if (isTestOnlyFile && scc.every(isTestOnlyFile)) continue;
+    const sorted = [...scc].sort(cmpStr);
+    const witness = shortestCycleWitness(sorted[0]!, new Set(sorted), adjVal);
+    if (truncatedSccsOut) truncatedSccsOut.push({ kind: "value", members: sorted, maxCycles: maxC, witness });
+    else addV("cycle", `value-cycle SCC (${sorted.length} files: ${sorted.slice(0, 5).join(", ")}) exceeded max_cycles_per_scc=${maxC} (fail-closed)`);
+  }
 
   const frozenSet = new Set(allNodes.filter((f) => rawFrozen.some((g) => matchGlob(f, g))));
   if (frozenSet.size > 0) {
     const truncT: string[][] = [];
-    for (const cyc of enumerateElementaryCycles(allNodes, adjAll, maxC, truncT)) {
-      if (cyc.some((f) => frozenSet.has(f))) record(cyc, "frozen type cycle", false);
+    const rawTypeCycles = enumerateElementaryCycles(allNodes, adjAll, maxC, truncT);
+    const truncTNodes = new Set(truncT.flat());
+    for (const cyc of rawTypeCycles) {
+      if (!cyc.some((f) => truncTNodes.has(f)) && cyc.some((f) => frozenSet.has(f))) record(cyc, "frozen type cycle", false);
     }
     for (const scc of truncT) {
       if (scc.some((f) => frozenSet.has(f))) {
-        addV("cycle", `type-cycle SCC (${scc.length} files) exceeded max_cycles_per_scc=${maxC} (fail-closed)`);
+        const sorted = [...scc].sort(cmpStr);
+        const witness = shortestCycleWitness(sorted[0]!, new Set(sorted), adjAll);
+        if (truncatedSccsOut) truncatedSccsOut.push({ kind: "type", members: sorted, maxCycles: maxC, witness });
+        else addV("cycle", `type-cycle SCC (${sorted.length} files) exceeded max_cycles_per_scc=${maxC} (fail-closed)`);
       }
     }
   }
@@ -332,11 +460,16 @@ export function checkLayerCycles(
     const adjStrict = Object.create(null) as Record<string, string[]>;
     for (const f of strictNodes) adjStrict[f] = (ownGet(adjAll, f) ?? []).filter((t) => strictNodeSet.has(t));
     const truncS: string[][] = [];
-    for (const cyc of enumerateElementaryCycles(strictNodes, adjStrict, maxC, truncS)) {
-      record(cyc, "strict type cycle", false);
+    const rawStrictCycles = enumerateElementaryCycles(strictNodes, adjStrict, maxC, truncS);
+    const truncSNodes = new Set(truncS.flat());
+    for (const cyc of rawStrictCycles) {
+      if (!cyc.some((f) => truncSNodes.has(f))) record(cyc, "strict type cycle", false);
     }
     for (const scc of truncS) {
-      addV("cycle", `strict type-cycle SCC (${scc.length} files: ${scc.slice(0, 5).join(", ")}) exceeded max_cycles_per_scc=${maxC} (fail-closed)`);
+      const sorted = [...scc].sort(cmpStr);
+      const witness = shortestCycleWitness(sorted[0]!, new Set(sorted), adjStrict);
+      if (truncatedSccsOut) truncatedSccsOut.push({ kind: "strict", members: sorted, maxCycles: maxC, witness });
+      else addV("cycle", `strict type-cycle SCC (${sorted.length} files: ${sorted.slice(0, 5).join(", ")}) exceeded max_cycles_per_scc=${maxC} (fail-closed)`);
     }
   }
 }

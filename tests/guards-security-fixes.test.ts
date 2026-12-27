@@ -727,7 +727,7 @@ test("repo hygiene: CI workflow, CODEOWNERS, .gitattributes, and guard module bo
 
   // Check guard file LOC budgets (< 550 LOC) and single @capability: guards.git ownership
   let gitCapCount = 0;
-  for (const name of ["agent-guard.ts", "git-guard.ts", "git-guard-diff.ts", "stamp-store.ts"]) {
+  for (const name of ["agent-guard.ts", "agent-guard-git.ts", "git-guard.ts", "git-guard-diff.ts", "stamp-store.ts"]) {
     const content = fs.readFileSync(path.join(REPO_ROOT, "src/guards", name), "utf-8");
     const loc = content.split("\n").length;
     assert.ok(loc < 550, `expected ${name} < 550 LOC, got ${loc}`);

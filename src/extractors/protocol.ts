@@ -1,6 +1,11 @@
 // @capability: extractors.protocol
 /** Pluggable LanguageExtractor protocol producing unified GraphIR batches (files, edges, doors, calls, state R/W). */
 
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+
+import { isPlainObject } from "../core/contract.ts";
 import type {
   CallEdge,
   DependencyEdge,
@@ -31,7 +36,7 @@ export interface LanguageExtractor {
     repoRoot: string,
     relFiles: readonly string[],
     contract: JsonObject,
-    opts?: { readonly keepStripped?: boolean },
+    opts?: { readonly keepStripped?: boolean; readonly useCache?: boolean },
   ): BatchExtractionResult;
 
   /** Parse a single in-memory snippet (used for unit tests and single-file inspection). */
@@ -55,4 +60,82 @@ export function emptyBatchResult(): BatchExtractionResult {
     callEdges: [],
     states: [],
   };
+}
+
+export function shardForRel(rel: string, shards = 16): number {
+  let h = 2166136261;
+  for (let i = 0; i < rel.length; i++) h = Math.imul(h ^ rel.charCodeAt(i), 16777619);
+  return (h >>> 0) % shards;
+}
+
+export function hashFileBytesSha256(absPath: string): string | null {
+  try {
+    return crypto.createHash("sha256").update(fs.readFileSync(absPath)).digest("hex").slice(0, 32);
+  } catch {
+    // allow-swallow unreadable file falls through to parser diagnostics
+    return null;
+  }
+}
+
+export function loadShardedFileCache<T>(
+  repoRoot: string,
+  cacheRelDir: string,
+  headerMatches: (parsed: Record<string, unknown>) => boolean,
+  isEntry: (val: Record<string, unknown>) => boolean,
+  shards = 16,
+): Map<string, T> {
+  const out = new Map<string, T>();
+  const dir = path.join(repoRoot, cacheRelDir);
+  if (!fs.existsSync(dir)) return out;
+  for (let s = 0; s < shards; s++) {
+    const p = path.join(dir, `s${s}.json`);
+    if (!fs.existsSync(p)) continue;
+    try {
+      const parsed: unknown = JSON.parse(fs.readFileSync(p, "utf-8"));
+      if (!isPlainObject(parsed) || !headerMatches(parsed) || !isPlainObject(parsed.files)) continue;
+      for (const [rel, val] of Object.entries(parsed.files)) {
+        if (isPlainObject(val) && isEntry(val)) out.set(rel, val as unknown as T);
+      }
+    } catch {
+      // allow-swallow corrupted shard rebuilds cleanly
+    }
+  }
+  return out;
+}
+
+export function saveShardedFileCache<T>(
+  repoRoot: string,
+  cacheRelDir: string,
+  header: Readonly<Record<string, unknown>>,
+  entries: ReadonlyMap<string, T>,
+  dirtyShards: ReadonlySet<number>,
+  shards = 16,
+): void {
+  if (dirtyShards.size === 0) return;
+  const dir = path.join(repoRoot, cacheRelDir);
+  const buckets = new Map<number, Record<string, T>>();
+  for (const s of dirtyShards) buckets.set(s, {});
+  for (const [k, v] of entries) {
+    const b = buckets.get(shardForRel(k, shards));
+    if (b) b[k] = v;
+  }
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    for (const [s, filesObj] of buckets) {
+      const cachePath = path.join(dir, `s${s}.json`);
+      let tmp = "";
+      try {
+        tmp = `${cachePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}`;
+        fs.writeFileSync(tmp, JSON.stringify({ ...header, files: filesObj }), "utf-8");
+        fs.renameSync(tmp, cachePath);
+      } catch {
+        // allow-swallow read-only filesystem skips disk cache write safely
+        if (tmp) {
+          try { fs.rmSync(tmp, { force: true }); } catch { /* allow-swallow cleanup best-effort */ }
+        }
+      }
+    }
+  } catch {
+    // allow-swallow read-only filesystem skips disk cache write safely
+  }
 }

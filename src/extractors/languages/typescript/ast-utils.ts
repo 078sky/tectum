@@ -59,33 +59,32 @@ export function stripQuotes(s: string): string {
   return s.replace(/^['"]|['"]$/g, "");
 }
 
-export function resolveCanonicalSymbol(checker: ts.TypeChecker, node: ts.Node): ts.Symbol | null {
-  let sym = checker.getSymbolAtLocation(node);
-  if (!sym) return null;
-  if ((sym.flags & ts.SymbolFlags.Alias) !== 0) {
-    try {
-      sym = checker.getAliasedSymbol(sym);
-    } catch {
-      // allow-swallow unresolved external alias keeps original symbol
+function unwrapRealAlias(checker: ts.TypeChecker, sym: ts.Symbol): ts.Symbol {
+  if ((sym.flags & ts.SymbolFlags.Alias) === 0) return sym;
+  try {
+    const aliased = checker.getAliasedSymbol(sym);
+    // Guard against TypeScript's shared global `unknownSymbol` singleton (declarations === undefined)
+    // returned for unresolved external/CJS imports so distinct imports never collide as one state.
+    if (aliased && (aliased.valueDeclaration || (aliased.declarations && aliased.declarations.length > 0))) {
+      return aliased;
     }
+  } catch {
+    // allow-swallow unresolved external alias keeps original symbol
   }
   return sym;
 }
 
+export function resolveCanonicalSymbol(checker: ts.TypeChecker, node: ts.Node): ts.Symbol | null {
+  const sym = checker.getSymbolAtLocation(node);
+  return sym ? unwrapRealAlias(checker, sym) : null;
+}
+
 export function resolveShorthandOrCanonicalSymbol(checker: ts.TypeChecker, node: ts.Identifier): ts.Symbol | null {
-  let sym =
+  const sym =
     node.parent && ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
       ? checker.getShorthandAssignmentValueSymbol(node.parent)
       : checker.getSymbolAtLocation(node);
-  if (!sym) return null;
-  if ((sym.flags & ts.SymbolFlags.Alias) !== 0) {
-    try {
-      sym = checker.getAliasedSymbol(sym);
-    } catch {
-      // allow-swallow unresolved external alias keeps original symbol
-    }
-  }
-  return sym;
+  return sym ? unwrapRealAlias(checker, sym) : null;
 }
 
 export function unwrapExprAll(expr: ts.Expression): ts.Expression {
@@ -100,6 +99,33 @@ export function unwrapExprAll(expr: ts.Expression): ts.Expression {
     cur = cur.expression;
   }
   return cur;
+}
+
+const NON_HOF_WRAP_CALLEES = new Set([
+  "map", "filter", "reduce", "reduceRight", "forEach", "find", "findIndex", "findLast", "findLastIndex",
+  "some", "every", "flatMap", "sort", "toSorted", "then", "catch", "finally",
+  "replace", "replaceAll", "on", "once", "off", "addEventListener", "removeEventListener",
+  "subscribe", "setTimeout", "setInterval", "setImmediate", "nextTick", "queueMicrotask",
+  "use", "get", "post", "put", "patch", "delete", "all",
+]);
+
+/** Unwrap HOF function wrappers (`helpers.try(async () => ...)`, `React.memo((p) => ...)`, `debounce(fn, 100)`). */
+export function unwrapFnWrapperCall(expr: ts.Expression): ts.ArrowFunction | ts.FunctionExpression | null {
+  let cur = unwrapExprAll(expr);
+  for (let depth = 0; depth < 2; depth++) {
+    if (ts.isArrowFunction(cur) || ts.isFunctionExpression(cur)) return cur;
+    const sw = isShallowWrapCall(cur);
+    if (sw) { cur = unwrapExprAll(sw); continue; }
+    if (!ts.isCallExpression(cur) || cur.arguments.length < 1 || cur.arguments.length > 3) return null;
+    const callee = unwrapExprAll(cur.expression);
+    const calleeName = ts.isPropertyAccessExpression(callee) ? callee.name.text : ts.isIdentifier(callee) ? callee.text : "";
+    if (!calleeName || NON_HOF_WRAP_CALLEES.has(calleeName)) return null;
+    const firstArg = unwrapExprAll(cur.arguments[0]!);
+    if (ts.isArrowFunction(firstArg) || ts.isFunctionExpression(firstArg)) return firstArg;
+    if (cur.arguments.length === 1 && ts.isCallExpression(firstArg)) { cur = firstArg; continue; }
+    return null;
+  }
+  return ts.isArrowFunction(cur) || ts.isFunctionExpression(cur) ? cur : null;
 }
 
 export function isShallowWrapCall(expr: ts.Expression): ts.Expression | null {
@@ -380,16 +406,26 @@ export function enclosingNamespacePrefix(node: ts.Node, sf: ts.SourceFile): stri
 }
 
 function unwrapParentWrappers(node: ts.Node): ts.Node | undefined {
+  let child: ts.Node = node;
   let p = node.parent;
-  while (
-    p &&
-    (ts.isParenthesizedExpression(p) ||
+  while (p) {
+    if (
+      ts.isParenthesizedExpression(p) ||
       ts.isAsExpression(p) ||
       ts.isTypeAssertionExpression(p) ||
       ts.isSatisfiesExpression(p) ||
-      ts.isNonNullExpression(p))
-  ) {
-    p = p.parent;
+      ts.isNonNullExpression(p)
+    ) {
+      child = p;
+      p = p.parent;
+      continue;
+    }
+    if (ts.isCallExpression(p) && p.arguments[0] === child && unwrapFnWrapperCall(p) !== null) {
+      child = p;
+      p = p.parent;
+      continue;
+    }
+    break;
   }
   return p;
 }
@@ -424,6 +460,19 @@ export function enclosingFunctionName(node: ts.Node, sf: ts.SourceFile): string 
         const cls = holder.parent && ts.isClassLike(holder.parent) && holder.parent.name ? `${holder.parent.name.text}.` : "";
         return `${ns}${cls}${stripQuotes(holder.name.getText(sf))}`;
       }
+      if (holder && ts.isBinaryExpression(holder) && holder.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+        const lhs = unwrapExprAll(holder.left);
+        if (ts.isIdentifier(lhs)) return lhs.text;
+        if (ts.isPropertyAccessExpression(lhs)) {
+          const base = unwrapExprAll(lhs.expression);
+          if (ts.isIdentifier(base)) {
+            if (base.text === "module" && lhs.name.text === "exports") return "default";
+            if (base.text === "exports") return lhs.name.text;
+            return `${base.text}.${lhs.name.text}`;
+          }
+          return lhs.name.text;
+        }
+      }
     }
     cur = cur.parent;
   }
@@ -448,8 +497,124 @@ export function isInsideLoop(node: ts.Node): boolean {
   return false;
 }
 
-export function formatCheckerType(checker: ts.TypeChecker, ty: ts.Type, maxLen = 64): string {
-  if ((ty as ts.Type & { intrinsicName?: string }).intrinsicName === "error") return "<unresolved>";
-  const s = collapseWs(checker.typeToString(ty));
+const IMPORT_QUAL_RE = /import\("[^"]*"\)\./g;
+
+export function stripImportQualifiers(s: string): string {
+  return s.replace(IMPORT_QUAL_RE, "");
+}
+
+function clampTypeText(raw: string, maxLen: number): string {
+  const s = stripImportQualifiers(collapseWs(raw));
   return s.length > maxLen ? `${s.slice(0, maxLen - 3)}...` : s;
+}
+
+/** Recover explicit AST type annotation when TypeChecker reports an unresolved external type (`#98`). */
+function fallbackAstTypeText(checker: ts.TypeChecker, node: ts.Node, maxLen = 64): string | null {
+  if ((ts.isParameter(node) || ts.isVariableDeclaration(node) || ts.isPropertyDeclaration(node) || ts.isPropertySignature(node)) && node.type) {
+    return clampTypeText(node.type.getText(node.getSourceFile()), maxLen);
+  }
+  const unw = ts.isExpression(node) ? unwrapExprAll(node) : node;
+  if (ts.isAsExpression(node) || ts.isSatisfiesExpression(node)) {
+    return clampTypeText(node.type.getText(node.getSourceFile()), maxLen);
+  }
+  if (ts.isNewExpression(unw)) {
+    return clampTypeText(unw.expression.getText(unw.getSourceFile()), maxLen);
+  }
+  const target = ts.isCallExpression(unw) ? unw.expression : unw;
+  const sym = checker.getSymbolAtLocation(target);
+  const decl = sym?.valueDeclaration ?? sym?.declarations?.[0];
+  if (!decl) return null;
+  if (
+    (ts.isParameter(decl) || ts.isVariableDeclaration(decl) || ts.isPropertyDeclaration(decl) || ts.isPropertySignature(decl)) &&
+    decl.type
+  ) {
+    return clampTypeText(decl.type.getText(decl.getSourceFile()), maxLen);
+  }
+  if ((ts.isFunctionLike(decl) || ts.isCallSignatureDeclaration(decl)) && decl.type) {
+    return clampTypeText(decl.type.getText(decl.getSourceFile()), maxLen);
+  }
+  return null;
+}
+
+export function formatCheckerType(checker: ts.TypeChecker, ty: ts.Type, maxLen = 64, node?: ts.Node): string {
+  if ((ty as ts.Type & { intrinsicName?: string }).intrinsicName === "error") {
+    if (node) {
+      const fb = fallbackAstTypeText(checker, node, maxLen);
+      if (fb) return fb;
+    }
+    return "<unresolved>";
+  }
+  return clampTypeText(checker.typeToString(ty), maxLen);
+}
+
+export function collectFileIdentRefs(sf: ts.SourceFile): { readonly valueIds: Set<string>; readonly typeIds: Set<string> } {
+  const valueIds = new Set<string>();
+  const typeIds = new Set<string>();
+  const walk = (n: ts.Node, inType: boolean): void => {
+    if (ts.isImportDeclaration(n) || (ts.isExportDeclaration(n) && n.moduleSpecifier)) return;
+    if (ts.isExportDeclaration(n) && !n.moduleSpecifier) {
+      if (n.exportClause && ts.isNamedExports(n.exportClause)) {
+        for (const el of n.exportClause.elements) {
+          const id = (el.propertyName ?? el.name).text;
+          if (n.isTypeOnly || el.isTypeOnly) typeIds.add(id);
+          else valueIds.add(id);
+        }
+      }
+      return;
+    }
+    if (ts.isInterfaceDeclaration(n) || ts.isTypeAliasDeclaration(n) || ts.isTypeNode(n) || ts.isTypeParameterDeclaration(n)) {
+      const scanType = (t: ts.Node): void => {
+        if (ts.isIdentifier(t)) typeIds.add(t.text);
+        ts.forEachChild(t, scanType);
+      };
+      scanType(n);
+      return;
+    }
+    if (ts.isHeritageClause(n) && n.token === ts.SyntaxKind.ImplementsKeyword) {
+      for (const t of n.types) walk(t, true);
+      return;
+    }
+    if (ts.isIdentifier(n)) {
+      if (inType) typeIds.add(n.text);
+      else valueIds.add(n.text);
+      return;
+    }
+    if (ts.isPropertyAccessExpression(n)) { walk(n.expression, inType); return; }
+    if (ts.isPropertyAssignment(n)) {
+      if (ts.isComputedPropertyName(n.name)) walk(n.name.expression, false);
+      walk(n.initializer, false);
+      return;
+    }
+    if (ts.isShorthandPropertyAssignment(n)) { valueIds.add(n.name.text); return; }
+    if (ts.isBindingElement(n)) {
+      if (n.propertyName && ts.isComputedPropertyName(n.propertyName)) walk(n.propertyName.expression, false);
+      if (n.initializer) walk(n.initializer, false);
+      if (ts.isObjectBindingPattern(n.name) || ts.isArrayBindingPattern(n.name)) walk(n.name, false);
+      return;
+    }
+    if (ts.isVariableDeclaration(n) || ts.isParameter(n) || ts.isPropertyDeclaration(n)) {
+      if (n.name && ts.isComputedPropertyName(n.name)) walk(n.name.expression, false);
+      if (n.name && (ts.isObjectBindingPattern(n.name) || ts.isArrayBindingPattern(n.name))) walk(n.name, false);
+      if (n.type) walk(n.type, true);
+      if (n.initializer) walk(n.initializer, false);
+      if (ts.canHaveModifiers(n)) for (const m of ts.getModifiers(n) ?? []) walk(m, false);
+      return;
+    }
+    ts.forEachChild(n, (c) => walk(c, inType));
+  };
+  ts.forEachChild(sf, (c) => walk(c, false));
+  return { valueIds, typeIds };
+}
+
+export function isPureTypeSymbol(checker: ts.TypeChecker | undefined, node: ts.Node): boolean {
+  if (!checker) return false;
+  let sym = checker.getSymbolAtLocation(node);
+  if (!sym) return false;
+  if (sym.flags & ts.SymbolFlags.Alias) {
+    const aliased = checker.getAliasedSymbol(sym);
+    if (!aliased || aliased.flags === 0 || (aliased.flags & ts.SymbolFlags.Alias)) return false;
+    sym = aliased;
+  }
+  if (sym.flags === 0) return false;
+  return Boolean(sym.flags & (ts.SymbolFlags.Type | ts.SymbolFlags.Interface | ts.SymbolFlags.TypeAlias)) && !(sym.flags & ts.SymbolFlags.Value);
 }

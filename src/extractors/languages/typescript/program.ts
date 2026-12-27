@@ -9,6 +9,20 @@ import { astDepthExceeds, stripQuotes, unwrapExprAll } from "./ast-utils.ts";
 
 export const TS_JS_EXTENSIONS = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"] as const;
 
+export function moduleAndPackage(relPath: string): { readonly module: string | null; readonly packageName: string | null } {
+  const norm = relPath.replaceAll("\\", "/");
+  for (const ext of TS_JS_EXTENSIONS) {
+    if (norm.endsWith(ext)) {
+      let stem = norm.slice(0, -ext.length);
+      if (stem.endsWith("/index")) stem = stem.slice(0, -6);
+      const parts = stem.split("/").filter(Boolean);
+      if (parts.length === 0) return { module: null, packageName: null };
+      return { module: parts.join("."), packageName: parts[0] ?? null };
+    }
+  }
+  return { module: null, packageName: null };
+}
+
 const JS_TO_TS_EXTS: Readonly<Record<string, readonly string[]>> = {
   ".js": [".ts", ".tsx", ".js", ".jsx"],
   ".mjs": [".mts", ".ts", ".mjs"],
@@ -35,6 +49,15 @@ export interface WorkspaceIndex {
     readonly baseDir: string | null;
     readonly rules: readonly { readonly pattern: string; readonly hasWild: boolean; readonly pfxLen: number; readonly sfxLen: number; readonly tgts: readonly PathTargetRule[] }[];
   }[];
+}
+
+export interface TsProgramEnv {
+  readonly rootAbs: string;
+  readonly relToAbs: ReadonlyMap<string, string>;
+  readonly absToRel: ReadonlyMap<string, string>;
+  readonly compilerOptions: ts.CompilerOptions;
+  readonly workspace: WorkspaceIndex;
+  readonly knownFiles: ReadonlySet<string>;
 }
 
 export interface ProgramContext {
@@ -256,16 +279,26 @@ function registerPackageExports(
   const rawRel = path.relative(repoRoot, dir).replaceAll("\\", "/");
   if (rawRel.startsWith("..")) return;
   const relPkg = rawRel === "." ? "" : rawRel;
-  const srcRel = fs.existsSync(path.join(dir, "src")) ? (relPkg ? `${relPkg}/src` : "src") : (relPkg || ".");
+  const srcSub = ["src", "lib"].find((d) => fs.existsSync(path.join(dir, d)));
+  const srcRel = srcSub ? (relPkg ? `${relPkg}/${srcSub}` : srcSub) : (relPkg || ".");
   wsPkgs.set(name, srcRel);
   const exp = pj.exports;
-  const normTargets = (rawTargets: string[]): string[] =>
-    rawTargets
-      .map((t) => {
-        const clean = t.replace(/^\.\//, "");
-        return path.posix.normalize(relPkg ? `${relPkg}/${clean}` : clean);
-      })
-      .filter((t) => !t.startsWith("../"));
+  const normTargets = (rawTargets: string[]): string[] => {
+    const out: string[] = [];
+    for (const t of rawTargets) {
+      const clean = t.replace(/^\.\//, "");
+      const norm = path.posix.normalize(relPkg ? `${relPkg}/${clean}` : clean);
+      if (!norm.startsWith("../") && !out.includes(norm)) out.push(norm);
+      if (/^(?:dist|build)\//.test(clean)) {
+        const tail = clean.replace(/^(?:dist|build)\//, "");
+        for (const candSub of ["src", "lib"]) {
+          const alt = path.posix.normalize(relPkg ? `${relPkg}/${candSub}/${tail}` : `${candSub}/${tail}`);
+          if (!alt.startsWith("../") && !out.includes(alt)) out.push(alt);
+        }
+      }
+    }
+    return out;
+  };
   if (typeof exp === "string" || Array.isArray(exp)) {
     const tgts = normTargets(extractExportTargets(exp));
     if (tgts.length > 0) subpathExports.set(name, tgts);
@@ -289,6 +322,10 @@ function registerPackageExports(
         }
       }
     }
+  } else {
+    const entryRaw = [pj.source, pj.module, pj.main].filter((v): v is string => typeof v === "string" && v.trim().length > 0);
+    const tgts = normTargets(entryRaw);
+    if (tgts.length > 0) subpathExports.set(name, tgts);
   }
 }
 
@@ -352,17 +389,15 @@ function discoverWorkspaceIndex(repoRoot: string, relFiles: readonly string[] = 
   return { wsPkgs, subpathExports, wildcardExports, tsPaths };
 }
 
-export function createTsProgramContext(repoRoot: string, relFiles: readonly string[]): ProgramContext {
+export function prepareTsProgramEnv(repoRoot: string, relFiles: readonly string[]): TsProgramEnv {
   const rootAbs = path.resolve(repoRoot);
   const relToAbs = new Map<string, string>();
   const absToRel = new Map<string, string>();
-  const rootNames: string[] = [];
   const symRelEntries: [string, string][] = [];
   for (const rel of relFiles) {
     const abs = path.resolve(rootAbs, rel);
     relToAbs.set(rel, abs);
     absToRel.set(abs, rel);
-    rootNames.push(abs);
     let isSym = false;
     try { isSym = fs.lstatSync(abs).isSymbolicLink(); } catch { /* allow-swallow missing */ }
     if (isSym) {
@@ -404,6 +439,7 @@ export function createTsProgramContext(repoRoot: string, relFiles: readonly stri
           noEmit: true,
           skipLibCheck: true,
           skipDefaultLibCheck: true,
+          maxNodeModuleJsDepth: 0,
           types: [],
         };
       }
@@ -415,6 +451,17 @@ export function createTsProgramContext(repoRoot: string, relFiles: readonly stri
 
   const workspace = discoverWorkspaceIndex(rootAbs, relFiles);
   const knownFiles = new Set(relFiles);
+  return { rootAbs, relToAbs, absToRel, compilerOptions, workspace, knownFiles };
+}
+
+export function createTsProgramContext(
+  repoRoot: string,
+  relFiles: readonly string[],
+  opts: { readonly rootRelFiles?: readonly string[]; readonly env?: TsProgramEnv } = {},
+): ProgramContext {
+  const env = opts.env ?? prepareTsProgramEnv(repoRoot, relFiles);
+  const { relToAbs, absToRel, compilerOptions, workspace, knownFiles } = env;
+  const rootNames = (opts.rootRelFiles ?? relFiles).map((r) => relToAbs.get(r)!).filter(Boolean);
   const fileErrors = new Map<string, string>();
   const tsExtFor = (rel: string): ts.Extension => {
     const low = rel.toLowerCase();
@@ -473,6 +520,9 @@ export function createTsProgramContext(repoRoot: string, relFiles: readonly stri
               return { resolvedModule: { resolvedFileName: targetAbs, extension: tsExtFor(targetRel), isExternalLibraryImport: false } };
             }
           }
+          if (!lit.text.startsWith(".") && !lit.text.startsWith("/")) {
+            return { resolvedModule: undefined };
+          }
         }
         return ts.resolveModuleName(lit.text, containingFile, opts, defaultHost);
       });
@@ -515,8 +565,8 @@ export function resolveTsSpecifier(
       const sub = spec.slice(matchedPkg.length).replace(/^\/+/, "");
       if (sub) {
         candidates.push(pkgRoot === "." ? sub : `${pkgRoot}/${sub}`);
-        if (pkgRoot === "src") candidates.push(sub);
-        else if (pkgRoot.endsWith("/src")) candidates.push(`${pkgRoot.slice(0, -4)}/${sub}`);
+        if (pkgRoot === "src" || pkgRoot === "lib") candidates.push(sub);
+        else if (pkgRoot.endsWith("/src") || pkgRoot.endsWith("/lib")) candidates.push(`${pkgRoot.slice(0, -4)}/${sub}`);
       } else {
         candidates.push(pkgRoot === "." ? "index" : `${pkgRoot}/index`, pkgRoot);
       }
@@ -544,6 +594,16 @@ export function resolveTsSpecifier(
       if (ruleMatched) break;
     }
     candidates.push(...baseCandidates);
+    // AMD / RequireJS baseUrl fallback under ancestor `src` / `modules` root (`#103`, e.g. `admin/manage/privileges` from `public/src/...`).
+    if (!spec.startsWith("@") && spec.includes("/")) {
+      const segs = path.posix.dirname(srcRel).split("/").filter(Boolean);
+      for (let i = segs.length; i >= 1; i--) {
+        const last = segs[i - 1]!;
+        if (last === "src" || last === "modules") {
+          candidates.push(`${segs.slice(0, i).join("/")}/${spec}`);
+        }
+      }
+    }
   }
 
   for (const cand of candidates) {
@@ -565,7 +625,7 @@ export function resolveTsSpecifier(
     }
   }
 
-  if (ctx) {
+  if (ctx && (spec.startsWith(".") || spec.startsWith("/"))) {
     const res = ts.resolveModuleName(spec, path.resolve(ctx.repoRoot, srcRel), ctx.compilerOptions, ts.sys);
     const resolvedFile = res.resolvedModule?.resolvedFileName;
     if (resolvedFile) {

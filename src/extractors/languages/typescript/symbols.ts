@@ -2,9 +2,10 @@
 
 import ts from "typescript";
 
-import { formatSignatureCompact } from "../../../core/glob.ts";
+import { formatSignatureCompact, isTestFilePath } from "../../../core/glob.ts";
 import { emptyFileInfo, type FileInfo, type FunctionFact, type HardcodedUserPathFact, type HighEntropyConstFact, type ImportFact, type InlineImportFact, type MissingCtxManagerFact, type PrivateImportFact, type PublicConstantFact, type PublicDeclFact, type SilentExceptFact, type StoredPropFact, type TypeFact, type UnclosedResourceFact, type UntypedAnyFact } from "../../../core/ir.ts";
-import { astShingles, collapseWs, countSourceLines, extractZodFields, hasMod, isAnyTypeNode, isLiteralConstExpr, isMemberPrivate, isMutableCtorExpr, isShallowWrapCall, jsdocSummary, lineOf, scanBodyMetrics, stripQuotes, typeParamsSig, unwrapExprAll } from "./ast-utils.ts";
+import { astShingles, collapseWs, collectFileIdentRefs, countSourceLines, extractZodFields, hasMod, isAnyTypeNode, isLiteralConstExpr, isMemberPrivate, isMutableCtorExpr, isPureTypeSymbol, isShallowWrapCall, jsdocSummary, lineOf, scanBodyMetrics, stripImportQualifiers, stripQuotes, typeParamsSig, unwrapExprAll, unwrapFnWrapperCall } from "./ast-utils.ts";
+import { handleCommonJsExportStmt, isModuleExportsExpr } from "./cjs-exports.ts";
 import { extractCommentFacts, stripTsCommentsAndStrings } from "./comments.ts";
 import { collectCloserNames, findAcquiredResourcesInCtor, scanMutationsAndHygiene } from "./hygiene.ts";
 import { getTsParseError, propNameLiteralKey } from "./program.ts";
@@ -19,6 +20,7 @@ interface NamespaceCtx {
 }
 
 interface FileAccum {
+  readonly rel: string;
   readonly sf: ts.SourceFile;
   readonly checker: ts.TypeChecker | undefined;
   readonly swallowSpans: readonly [number, number][];
@@ -39,22 +41,32 @@ interface FileAccum {
   readonly missingCtxManagers: MissingCtxManagerFact[];
   readonly mutatedNames: Set<string>;
   readonly overloadDocs: Map<string, string>;
+  readonly cjsExportAliases: Set<string>;
+  identRefs?: { readonly valueIds: Set<string>; readonly typeIds: Set<string> };
 }
 
 function checkerTypeSig(acc: FileAccum, node: ts.Node): string {
-  if (!acc.checker) return "";
+  if (!acc.checker || isTestFilePath(acc.rel)) return "";
   const ty = acc.checker.getTypeAtLocation(node);
   if ((ty as ts.Type & { intrinsicName?: string }).intrinsicName === "error") return "";
-  return collapseWs(acc.checker.typeToString(ty, node, ts.TypeFormatFlags.NoTruncation));
+  const s = stripImportQualifiers(collapseWs(acc.checker.typeToString(ty, node, ts.TypeFormatFlags.None)));
+  return s.length > 160 ? `${s.slice(0, 157)}...` : s;
 }
 
 function checkerReturnTypeSig(acc: FileAccum, fnNode: ts.SignatureDeclaration): string {
-  if (!acc.checker) return "";
+  if (!acc.checker || isTestFilePath(acc.rel)) return "";
   const sig = acc.checker.getSignatureFromDeclaration(fnNode);
   if (!sig) return "";
   const ret = sig.getReturnType();
   if ((ret as ts.Type & { intrinsicName?: string }).intrinsicName === "error") return "";
-  return collapseWs(acc.checker.typeToString(ret, fnNode, ts.TypeFormatFlags.NoTruncation));
+  const s = stripImportQualifiers(collapseWs(acc.checker.typeToString(ret, fnNode, ts.TypeFormatFlags.None)));
+  return s.length > 160 ? `${s.slice(0, 157)}...` : s;
+}
+
+function isImportBindingSemanticallyTypeOnly(acc: FileAccum, idNode: ts.Identifier): boolean {
+  if (isPureTypeSymbol(acc.checker, idNode)) return true;
+  if (!acc.identRefs) acc.identRefs = collectFileIdentRefs(acc.sf);
+  return acc.identRefs.typeIds.has(idNode.text) && !acc.identRefs.valueIds.has(idNode.text);
 }
 
 function isExported(node: ts.Node): boolean {
@@ -79,6 +91,20 @@ function collectLocalExportedNames(sf: ts.SourceFile): Set<string> {
       const sw = isShallowWrapCall(rawUnw);
       const unw = sw ? unwrapExprAll(sw) : rawUnw;
       if (ts.isIdentifier(unw)) names.add(unw.text);
+    } else if (ts.isExpressionStatement(st) && ts.isBinaryExpression(st.expression) && st.expression.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+      const lhs = unwrapExprAll(st.expression.left);
+      const rhs = unwrapExprAll(st.expression.right);
+      if (isModuleExportsExpr(lhs)) {
+        if (ts.isIdentifier(rhs)) names.add(rhs.text);
+        else if (ts.isObjectLiteralExpression(rhs)) {
+          for (const prop of rhs.properties) {
+            if (ts.isShorthandPropertyAssignment(prop)) names.add(prop.name.text);
+            else if (ts.isPropertyAssignment(prop) && ts.isIdentifier(unwrapExprAll(prop.initializer))) {
+              names.add((unwrapExprAll(prop.initializer) as ts.Identifier).text);
+            }
+          }
+        }
+      }
     }
   }
   return names;
@@ -94,6 +120,7 @@ interface RecordFnMeta {
   readonly declLine: number;
   readonly docNode: ts.Node;
   readonly isAmbient?: boolean;
+  readonly firstParamFallbackType?: string;
 }
 
 function recordFn(
@@ -101,7 +128,7 @@ function recordFn(
   fnNode: ts.SignatureDeclaration & { readonly body?: ts.ConciseBody },
   meta: RecordFnMeta,
 ): void {
-  const { name, owner, ownerPublic, access, kind, topLevel, declLine, docNode, isAmbient } = meta;
+  const { name, owner, ownerPublic, access, kind, topLevel, declLine, docNode, isAmbient, firstParamFallbackType } = meta;
   const { sf } = acc;
   const okKey = `${owner ?? ""}\0${name}`;
   const ownDoc = jsdocSummary(docNode, sf);
@@ -115,21 +142,22 @@ function recordFn(
   const paramTypes: string[] = [];
   const untypedSlots: string[] = [];
   const paramStrs: string[] = [];
-  for (const p of fnNode.parameters) {
-    const pn = p.name.getText(sf);
-    const pty = p.type ? collapseWs(p.type.getText(sf)) : "unknown";
+  fnNode.parameters.forEach((p, idx) => {
+    const pn = collapseWs(p.name.getText(sf));
+    const explicitType = p.type ? collapseWs(p.type.getText(sf)) : (idx === 0 && firstParamFallbackType ? firstParamFallbackType : "");
+    const pty = explicitType || "unknown";
     paramTypes.push(pty);
-    paramStrs.push(p.type ? `${pn}: ${pty}` : pn);
+    paramStrs.push(explicitType ? `${pn}: ${explicitType}` : pn);
     if (isAnyTypeNode(p.type)) untypedSlots.push(pn);
-  }
-  const retTy = fnNode.type ? collapseWs(fnNode.type.getText(sf)) : (checkerReturnTypeSig(acc, fnNode) || "unknown");
+  });
+  const retTy = fnNode.type ? collapseWs(fnNode.type.getText(sf)) : (access === "public" || topLevel ? (checkerReturnTypeSig(acc, fnNode) || "unknown") : "unknown");
   if (isAnyTypeNode(fnNode.type)) untypedSlots.push("return");
   const tp = typeParamsSig(fnNode.typeParameters, sf);
   const sig = `${tp}${formatSignatureCompact(paramStrs.join(", "), ` -> ${retTy}`, { maxLen: 260 })}`;
   const endLine = lineOf(sf, fnNode.getEnd());
   const loc = Math.max(1, endLine - declLine + 1);
   const metrics = fnNode.body ? scanBodyMetrics(fnNode.body, sf) : { bodyLoc: 1, bodyStmts: 0, maxNesting: 0, calls: [] };
-  const shingles = fnNode.body ? astShingles(fnNode.body, sf) : [];
+  const shingles = fnNode.body && !isTestFilePath(acc.rel) && metrics.bodyStmts >= 3 ? astShingles(fnNode.body, sf) : [];
   acc.functions.push({
     name, owner, ownerPublic, topLevel, access, kind, sig, paramTypes, returnType: retTy,
     doc, line: declLine, endLine, loc, effectiveLoc: loc,
@@ -149,11 +177,21 @@ function handleImportOrExport(acc: FileAccum, st: ts.ImportDeclaration | ts.Expo
     const names: string[] = [], aliases: string[] = [];
     let asname = "";
     const ic = st.importClause;
-    const typeOnly = Boolean(ic?.isTypeOnly);
-    if (ic?.name) { names.push("default"); aliases.push(ic.name.text); asname = ic.name.text; }
+    let typeOnly = Boolean(ic?.isTypeOnly);
+    const valNodes: ts.Identifier[] = [];
+    if (ic?.name) {
+      names.push("default");
+      aliases.push(ic.name.text);
+      asname = ic.name.text;
+      if (!typeOnly) valNodes.push(ic.name);
+    }
     if (ic?.namedBindings) {
-      if (ts.isNamespaceImport(ic.namedBindings)) { names.push("*"); aliases.push(ic.namedBindings.name.text); asname = ic.namedBindings.name.text; }
-      else {
+      if (ts.isNamespaceImport(ic.namedBindings)) {
+        names.push("*");
+        aliases.push(ic.namedBindings.name.text);
+        asname = ic.namedBindings.name.text;
+        if (!typeOnly) valNodes.push(ic.namedBindings.name);
+      } else {
         const valEls = ic.namedBindings.elements.filter((e) => !e.isTypeOnly);
         for (const el of ic.namedBindings.elements) {
           const orig = (el.propertyName ?? el.name).text;
@@ -162,12 +200,16 @@ function handleImportOrExport(acc: FileAccum, st: ts.ImportDeclaration | ts.Expo
           if (orig.startsWith("_") && orig !== "_" && !orig.startsWith("__")) {
             acc.privateImports.push({ line: sl, module: spec, name: orig });
           }
+          if (!typeOnly && !el.isTypeOnly) valNodes.push(el.name);
         }
         if (!typeOnly && ic.namedBindings.elements.length > 0 && valEls.length === 0 && !ic.name) {
           acc.imports.push({ module: spec, topModule: spec.startsWith(".") ? "" : (spec.split("/")[0] ?? ""), asname, names, aliases, level: 0, typeOnly: true, line: sl });
           return;
         }
       }
+    }
+    if (!typeOnly && valNodes.length > 0 && valNodes.every((idNode) => isImportBindingSemanticallyTypeOnly(acc, idNode))) {
+      typeOnly = true;
     }
     acc.imports.push({ module: spec, topModule: spec.startsWith(".") ? "" : (spec.split("/")[0] ?? ""), asname, names, aliases, level: 0, typeOnly, line: sl });
     return;
@@ -189,7 +231,7 @@ function handleImportOrExport(acc: FileAccum, st: ts.ImportDeclaration | ts.Expo
     let typeOnly = Boolean(st.isTypeOnly);
     if (st.exportClause && ts.isNamedExports(st.exportClause)) {
       const els = st.exportClause.elements;
-      if (!typeOnly && els.length > 0 && els.every((e) => e.isTypeOnly)) typeOnly = true;
+      if (!typeOnly && els.length > 0 && els.every((e) => e.isTypeOnly || isPureTypeSymbol(acc.checker, e.name))) typeOnly = true;
       for (const el of els) {
         const orig = (el.propertyName ?? el.name).text;
         names.push(orig);
@@ -342,6 +384,16 @@ function handleTypeAliasDecl(acc: FileAccum, st: ts.TypeAliasDeclaration, exp: b
   }
 }
 
+function extractReactFcPropsType(typeNode: ts.TypeNode | undefined, sf: ts.SourceFile): string | undefined {
+  if (!typeNode || !ts.isTypeReferenceNode(typeNode) || !typeNode.typeArguments?.length) return undefined;
+  const tn = typeNode.typeName;
+  const rightName = ts.isIdentifier(tn) ? tn.text : ts.isQualifiedName(tn) ? tn.right.text : "";
+  if (rightName === "FC" || rightName === "FunctionComponent" || rightName === "VFC" || rightName === "VoidFunctionComponent") {
+    return collapseWs(typeNode.typeArguments[0]!.getText(sf));
+  }
+  return undefined;
+}
+
 function handleVarStmt(acc: FileAccum, st: ts.VariableStatement, stmtExp: boolean, nsCtx?: NamespaceCtx): void {
   const { sf } = acc;
   const isConst = (st.declarationList.flags & ts.NodeFlags.Const) !== 0;
@@ -353,6 +405,7 @@ function handleVarStmt(acc: FileAccum, st: ts.VariableStatement, stmtExp: boolea
     const dline = lineOf(sf, d.getStart(sf));
     const init = d.initializer;
     if (init) {
+      if (!nsCtx && isModuleExportsExpr(init)) acc.cjsExportAliases.add(rawName);
       const zodProps = extractZodFields(init, vname, dline, sf);
       if (zodProps && zodProps.length > 0) {
         acc.typeStoredProps.push(...zodProps);
@@ -363,8 +416,10 @@ function handleVarStmt(acc: FileAccum, st: ts.VariableStatement, stmtExp: boolea
       const rawUnw = unwrapExprAll(init);
       const sw = isShallowWrapCall(rawUnw);
       const unw = sw ? unwrapExprAll(sw) : rawUnw;
-      if (ts.isArrowFunction(unw) || ts.isFunctionExpression(unw)) {
-        recordFn(acc, unw, { name: rawName, owner: nsCtx ? nsCtx.prefix : null, ownerPublic: Boolean(nsCtx?.exported), access: declExp ? "public" : "private", kind: "function", topLevel: true, declLine: dline, docNode: st, isAmbient: nsCtx?.isAmbient });
+      const fnNode = ts.isArrowFunction(unw) || ts.isFunctionExpression(unw) ? unw : (declExp ? unwrapFnWrapperCall(rawUnw) : null);
+      if (fnNode) {
+        const fcProps = extractReactFcPropsType(d.type, sf);
+        recordFn(acc, fnNode, { name: rawName, owner: nsCtx ? nsCtx.prefix : null, ownerPublic: Boolean(nsCtx?.exported), access: declExp ? "public" : "private", kind: "function", topLevel: true, declLine: dline, docNode: st, isAmbient: nsCtx?.isAmbient, ...(fcProps ? { firstParamFallbackType: fcProps } : {}) });
         continue;
       }
       if (ts.isClassExpression(unw)) { handleClassLike(acc, unw, declExp, dline, rawName, nsCtx); continue; }
@@ -433,12 +488,20 @@ function handleTopStmt(acc: FileAccum, st: ts.Statement, nsCtx?: NamespaceCtx): 
     return;
   }
   if (ts.isVariableStatement(st)) { handleVarStmt(acc, st, nsCtx ? (nsCtx.exported && rawExp) : rawExp, nsCtx); return; }
+  if (!nsCtx && ts.isExpressionStatement(st)) {
+    handleCommonJsExportStmt(acc, {
+      recordPublicFn: (fnNode, name, line, docNode) => recordFn(acc, fnNode, { name, owner: null, ownerPublic: false, access: "public", kind: "function", topLevel: true, declLine: line, docNode }),
+      recordPublicClass: (cls, line, name) => handleClassLike(acc, cls, true, line, name),
+    }, st, sl);
+    return;
+  }
   if (ts.isExportAssignment(st)) {
     const rawUnw = unwrapExprAll(st.expression);
     const sw = isShallowWrapCall(rawUnw);
     const unw = sw ? unwrapExprAll(sw) : rawUnw;
-    if (ts.isArrowFunction(unw) || ts.isFunctionExpression(unw)) {
-      recordFn(acc, unw, { name: "default", owner: null, ownerPublic: false, access: "public", kind: "function", topLevel: true, declLine: sl, docNode: st });
+    const fnNode = ts.isArrowFunction(unw) || ts.isFunctionExpression(unw) ? unw : unwrapFnWrapperCall(rawUnw);
+    if (fnNode) {
+      recordFn(acc, fnNode, { name: "default", owner: null, ownerPublic: false, access: "public", kind: "function", topLevel: true, declLine: sl, docNode: st });
     } else if (ts.isClassExpression(unw)) {
       handleClassLike(acc, unw, true, sl, "default");
     } else {
@@ -469,11 +532,11 @@ export function extractTsFileFacts(
     return { ...base, parseError, capabilities, coupled, ...(opts.keepStripped ? { stripped } : {}) };
   }
   const acc: FileAccum = {
-    sf, checker, swallowSpans, localExportedNames: collectLocalExportedNames(sf),
+    rel: relPath, sf, checker, swallowSpans, localExportedNames: collectLocalExportedNames(sf),
     imports: [], inlineImports: [], privateImports: [], types: [], typeStoredProps: [],
     publicDecls: [], functions: [], silentExcepts: [], publicConstants: [], highEntropyConstants: [],
     hardcodedUserPaths: [], untypedAnyUsages: [...ignoreAnys], unclosedResources: [], missingCtxManagers: [],
-    mutatedNames: new Set(), overloadDocs: new Map(),
+    mutatedNames: new Set(), overloadDocs: new Map(), cjsExportAliases: new Set(),
   };
   scanMutationsAndHygiene(acc);
   for (const st of sf.statements) handleTopStmt(acc, st);

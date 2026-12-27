@@ -55,11 +55,17 @@ def make_empty_file_info(rel_path: str, loc: int, parse_error: str | None, keep_
     return info
 
 
+_TEST_PATH_RE = re.compile(r"(?:^|/)(?:__tests__|tests?|spec|specs)(?:/|$)|(?:^|/)test_[^/]+\.py$|_test\.py$", re.IGNORECASE)
+_PUBLIC_DUNDERS = frozenset({"__init__", "__call__", "__new__"})
+
+
 class _FileParser:
     def __init__(self, tree: ast.Module, rel_path: str, norm_toks: list[tuple[int, str]], swallow_lines: set[int]) -> None:
         self.tree = tree
         self.rel_path = rel_path
         self.norm_toks = norm_toks
+        self.tok_lines = [ln for ln, _ in norm_toks]
+        self.is_test = bool(_TEST_PATH_RE.search(rel_path.replace("\\", "/")))
         self.swallow_lines = swallow_lines
         self.imports: list[dict[str, Any]] = []
         self.inline_imps: list[dict[str, Any]] = []
@@ -162,7 +168,8 @@ class _FileParser:
                 sub_cond = conditional or (cur_fn is None)
                 self._scan_body_hygiene(st.body, cur_fn, type_only, sub_cond)
                 for h in st.handlers:
-                    self._check_silent_handler(h)
+                    if not self.is_test:
+                        self._check_silent_handler(h)
                     self._scan_body_hygiene(h.body, cur_fn, type_only, sub_cond)
                 self._scan_body_hygiene(st.orelse, cur_fn, type_only, sub_cond)
                 self._scan_body_hygiene(st.finalbody, cur_fn, type_only, conditional)
@@ -182,22 +189,42 @@ class _FileParser:
 
     def _collect_fn_doors(self, fn: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         el = getattr(fn, "end_lineno", fn.lineno) or fn.lineno
+        by_id: dict[str, dict[str, Any]] = {d["id"]: d for d in self.doors}
         for d in fn.decorator_list:
             dc = d.func if isinstance(d, ast.Call) else d
             dname = dotted_name(dc).split(".")[-1]
             route = d.args[0].value if isinstance(d, ast.Call) and d.args and isinstance(d.args[0], ast.Constant) and isinstance(d.args[0].value, str) else None
+            kind: str | None = None
+            rc: str | None = None
             if dname in HTTP_DECS:
-                self.doors.append({"id": f"api:{self.rel_path}:{fn.name}:{fn.lineno}", "kind": "api", "file": self.rel_path, "symbol": fn.name, "line": fn.lineno, "endLine": el, **({"routeOrCommand": f"{dname.upper()} {route}"} if route else {})})
+                kind = "api"
+                rc = f"{dname.upper()} {route}" if route else None
             elif dname in RPC_DECS:
-                self.doors.append({"id": f"rpc:{self.rel_path}:{fn.name}:{fn.lineno}", "kind": "rpc", "file": self.rel_path, "symbol": fn.name, "line": fn.lineno, "endLine": el, "routeOrCommand": route or f"{dname}:{fn.name}"})
+                kind = "rpc"
+                rc = route or f"{dname}:{fn.name}"
             elif dname in CLI_DECS:
-                self.doors.append({"id": f"cli:{self.rel_path}:{fn.name}:{fn.lineno}", "kind": "cli", "file": self.rel_path, "symbol": fn.name, "line": fn.lineno, "endLine": el, **({"routeOrCommand": route} if route else {})})
+                kind = "cli"
+                rc = route
+            if kind is None:
+                continue
+            did = f"{kind}:{self.rel_path}:{fn.name}:{fn.lineno}"
+            prev = by_id.get(did)
+            if prev is not None:
+                if rc and rc not in str(prev.get("routeOrCommand") or ""):
+                    prev["routeOrCommand"] = f"{prev['routeOrCommand']}, {rc}" if prev.get("routeOrCommand") else rc
+                continue
+            door: dict[str, Any] = {"id": did, "kind": kind, "file": self.rel_path, "symbol": fn.name, "line": fn.lineno, "endLine": el}
+            if rc:
+                door["routeOrCommand"] = rc
+            self.doors.append(door)
+            by_id[did] = door
 
     def _record_fn(self, fn: ast.FunctionDef | ast.AsyncFunctionDef, owner: str | None, owner_pub: bool, top_level: bool) -> None:
         if is_overload_fn(fn):
             self._scan_body_hygiene(fn.body, f"{owner}.{fn.name}" if owner else fn.name, False)
             return
-        is_pub = self._is_pub_top(fn.name) if owner is None else (owner_pub and not fn.name.startswith("_"))
+        is_dunder_pub = owner is not None and owner_pub and fn.name in _PUBLIC_DUNDERS
+        is_pub = self._is_pub_top(fn.name) if owner is None else (owner_pub and (not fn.name.startswith("_") or is_dunder_pub))
         access = "public" if is_pub else "private"
         all_args = [*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs]
         if owner is not None and all_args and all_args[0].arg in ("self", "cls"):
@@ -220,20 +247,26 @@ class _FileParser:
         el = getattr(fn, "end_lineno", fn.lineno) or fn.lineno
         floc = max(1, el - fn.lineno + 1)
         dec_names = {dotted_name(d.func if isinstance(d, ast.Call) else d).split(".")[-1] for d in fn.decorator_list}
-        self._collect_fn_doors(fn)
-        for sub in ast.walk(fn):
-            if sub is not fn and isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)) and sub.decorator_list:
-                self._collect_fn_doors(sub)
-        calls, effects = detect_fn_effects(fn)
+        if self.is_test:
+            calls, effects, mnest = [], [], 0
+        else:
+            self._collect_fn_doors(fn)
+            for sub in ast.walk(fn):
+                if sub is not fn and isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)) and sub.decorator_list:
+                    self._collect_fn_doors(sub)
+            calls, effects = detect_fn_effects(fn)
+            mnest = max_nesting(fn)
+        bstmts = body_stmts(fn.body)
+        shingles = [] if (self.is_test or bstmts < 3) else compute_shingles(self.norm_toks, fn.lineno, el, tok_lines=self.tok_lines)
         self.funcs.append({
             "name": fn.name, "owner": owner, "ownerPublic": owner_pub, "topLevel": top_level, "access": access,
             "kind": "method" if owner else "function", "sig": short_sig, "paramTypes": ptypes, "returnType": ret,
             "doc": doc_summary(fn), "line": fn.lineno, "endLine": el, "loc": floc, "effectiveLoc": floc,
-            "bodyLoc": max(1, floc - 1), "bodyStmts": body_stmts(fn.body), "paramCount": len(all_args),
-            "maxNesting": max_nesting(fn), "gpuJit": bool(dec_names & GPU_JIT_DECS), "untypedDictSlots": untyped,
-            "tokenShingles": compute_shingles(self.norm_toks, fn.lineno, el), "calls": calls, "effects": effects,
+            "bodyLoc": max(1, floc - 1), "bodyStmts": bstmts, "paramCount": len(all_args),
+            "maxNesting": mnest, "gpuJit": bool(dec_names & GPU_JIT_DECS), "untypedDictSlots": untyped,
+            "tokenShingles": shingles, "calls": calls, "effects": effects,
         })
-        if is_pub:
+        if is_pub and not is_dunder_pub:
             self.pub_decls.append({"kind": "method" if owner else "function", "name": f"{owner}.{fn.name}" if owner else fn.name, "sig": f"def {fn.name}{full_sig}", "access": "public", "enclosingNonPublic": False, "line": fn.lineno})
         self._scan_body_hygiene(fn.body, f"{owner}.{fn.name}" if owner else fn.name, False)
 
@@ -403,7 +436,9 @@ def parse_py_file(src: str, rel_path: str, keep_stripped: bool) -> dict[str, Any
     """Parse a single Python source string into a Tectum GraphIR FileInfo dict."""
     clean = strip_bom(src)
     loc = count_loc(clean)
-    stripped, comments, norm_toks = strip_py(clean)
+    is_test = bool(_TEST_PATH_RE.search(rel_path.replace("\\", "/")))
+    need_toks = keep_stripped or not is_test or ("@capability" in clean or "COUPLED:" in clean or "allow-swallow" in clean)
+    stripped, comments, norm_toks = strip_py(clean, build_stripped=keep_stripped) if need_toks else ("", [], [])
     base = make_empty_file_info(rel_path, loc, None, keep_stripped, stripped)
     base["capabilities"] = [{"id": m.group(1), "line": ln} for ln, c in comments for m in (CAP_RE.search(c),) if m]
     coupled: list[dict[str, Any]] = []
@@ -438,10 +473,14 @@ def parse_py_file(src: str, rel_path: str, keep_stripped: bool) -> dict[str, Any
                 if al in parser.all_exports:
                     parser.pub_decls.append({"kind": "reexport", "name": al, "sig": f"from {mod} import {orig} as {al}", "access": "public", "enclosingNonPublic": False, "line": int(imp.get("line", 1))})
 
-    local_states, state_candidates = collect_local_states(tree, rel_path, parser.mod_state_names)
     fn_sigs, call_sites = collect_fn_sigs_and_calls(tree)
-    priv_imps, sys_path, user_paths, miss_ctx, unclosed = collect_hygiene(tree)
-    py_calls, py_state_refs = collect_py_dataflow(tree, parser.imports)
+    if is_test:
+        local_states, state_candidates = [], []
+        priv_imps, sys_path, user_paths, miss_ctx, unclosed = [], [], [], [], []
+    else:
+        local_states, state_candidates = collect_local_states(tree, rel_path, parser.mod_state_names)
+        priv_imps, sys_path, user_paths, miss_ctx, unclosed = collect_hygiene(tree)
+    py_calls, py_state_refs = collect_py_dataflow(tree, parser.imports, is_test=is_test)
 
     base.update({
         "imports": parser.imports, "types": parser.types, "typeStoredProps": parser.props,

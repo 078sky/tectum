@@ -128,6 +128,102 @@ function buildPyImportBindings(
   return { syms, mods };
 }
 
+interface PyCallContext {
+  readonly fnLookup: ReadonlyMap<string, FunctionFact>;
+  readonly typeLookup: ReadonlyMap<string, { readonly name: string; readonly bases: readonly string[] }>;
+  readonly prodTypesByName: ReadonlyMap<string, readonly { readonly file: string; readonly name: string }[]>;
+  readonly prodMethodsByName: ReadonlyMap<string, readonly { readonly file: string; readonly owner: string }[]>;
+  readonly bindingsByFile: ReadonlyMap<string, PyImportBindings>;
+  readonly followSym: (file: string, name: string, depth?: number) => { readonly file: string; readonly name: string };
+}
+
+function resolvePyClassRef(
+  ctx: PyCallContext,
+  src: string,
+  binds: PyImportBindings,
+  clsName: string,
+): { readonly file: string; readonly name: string } | null {
+  if (ctx.typeLookup.has(`${src}\0${clsName}`)) return { file: src, name: clsName };
+  const imp = binds.syms.get(clsName);
+  if (imp) {
+    const fin = ctx.followSym(imp.file, imp.name);
+    if (ctx.typeLookup.has(`${fin.file}\0${fin.name}`)) return fin;
+  }
+  const hits = ctx.prodTypesByName.get(clsName);
+  return hits && hits.length === 1 ? hits[0]! : null;
+}
+
+function resolvePyClassMethod(
+  ctx: PyCallContext,
+  file: string,
+  clsName: string,
+  method: string,
+  depth = 0,
+): { readonly file: string; readonly fn: string } | null {
+  if (depth > 4) return null;
+  if (ctx.fnLookup.has(`${file}\0${clsName}.${method}`)) return { file, fn: `${clsName}.${method}` };
+  const t = ctx.typeLookup.get(`${file}\0${clsName}`);
+  const binds = ctx.bindingsByFile.get(file);
+  if (!t || !binds || t.bases.length === 0) return null;
+  for (const rawBase of t.bases) {
+    const tail = (rawBase.split("[")[0] ?? "").split(".").pop()?.trim() ?? "";
+    const baseRef = tail ? resolvePyClassRef(ctx, file, binds, tail) : null;
+    if (!baseRef || (baseRef.file === file && baseRef.name === clsName)) continue;
+    const hit = resolvePyClassMethod(ctx, baseRef.file, baseRef.name, method, depth + 1);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function resolvePyCallTarget(
+  ctx: PyCallContext,
+  src: string,
+  binds: PyImportBindings,
+  importedFiles: ReadonlySet<string>,
+  rc: PyRawCall,
+): { readonly dstFile: string; readonly dstFnName: string } | null {
+  if (rc.recv === "") {
+    const impHit = binds.syms.get(rc.target);
+    if (impHit) {
+      const fin = ctx.followSym(impHit.file, impHit.name);
+      return { dstFile: fin.file, dstFnName: fin.name };
+    }
+    return ctx.fnLookup.has(`${src}\0${rc.target}`) || ctx.typeLookup.has(`${src}\0${rc.target}`)
+      ? { dstFile: src, dstFnName: rc.target }
+      : null;
+  }
+  if (rc.recv.startsWith("self:")) {
+    const hit = resolvePyClassMethod(ctx, src, rc.recv.slice(5), rc.target);
+    return hit ? { dstFile: hit.file, dstFnName: hit.fn } : null;
+  }
+  if (rc.recv.startsWith("super:")) {
+    const t = ctx.typeLookup.get(`${src}\0${rc.recv.slice(6)}`);
+    for (const rawBase of t?.bases ?? []) {
+      const tail = (rawBase.split("[")[0] ?? "").split(".").pop()?.trim() ?? "";
+      const baseRef = tail ? resolvePyClassRef(ctx, src, binds, tail) : null;
+      const hit = baseRef ? resolvePyClassMethod(ctx, baseRef.file, baseRef.name, rc.target) : null;
+      if (hit) return { dstFile: hit.file, dstFnName: hit.fn };
+    }
+    return null;
+  }
+  if (rc.recv.startsWith("type:")) {
+    const clsRef = resolvePyClassRef(ctx, src, binds, rc.recv.slice(5));
+    const hit = clsRef ? resolvePyClassMethod(ctx, clsRef.file, clsRef.name, rc.target) : null;
+    return hit ? { dstFile: hit.file, dstFnName: hit.fn } : null;
+  }
+  if (rc.recv === "attr") {
+    const cands = ctx.prodMethodsByName.get(rc.target);
+    if (!cands || cands.length === 0) return null;
+    const impCands = cands.filter((c) => importedFiles.has(c.file));
+    const pick = impCands.length === 1 ? impCands[0]! : cands.length === 1 ? cands[0]! : null;
+    return pick ? { dstFile: pick.file, dstFnName: `${pick.owner}.${rc.target}` } : null;
+  }
+  const mf = binds.mods.get(rc.recv);
+  if (!mf) return null;
+  const fin = ctx.followSym(mf, rc.target);
+  return { dstFile: fin.file, dstFnName: fin.name };
+}
+
 export function buildPythonDataflow(
   files: Record<string, FileInfo>,
   rawCallsByFile: ReadonlyMap<string, readonly PyRawCall[]>,
@@ -138,23 +234,36 @@ export function buildPythonDataflow(
 ): { readonly callEdges: CallEdge[]; readonly states: StateNode[] } {
   const hasRootInit = Object.hasOwn(files, "__init__.py");
   const fnLookup = new Map<string, FunctionFact>();
-  const typeLookup = new Map<string, { readonly name: string }>();
+  const typeLookup = new Map<string, { readonly name: string; readonly bases: readonly string[] }>();
+  const prodTypesByName = new Map<string, { readonly file: string; readonly name: string }[]>();
+  const prodMethodsByName = new Map<string, { readonly file: string; readonly owner: string }[]>();
   const bindingsByFile = new Map<string, PyImportBindings>();
   const stateMap = new Map<string, StateEntry>();
   const candidateMap = new Map<string, StateEntry>();
 
   for (const rel of Object.keys(files).sort(cmpStr)) {
     const info = files[rel]!;
+    const isTest = isTestFilePath(rel);
     bindingsByFile.set(rel, buildPyImportBindings(rel, info, fileToMod, hasRootInit, resolveMod));
     for (const fn of info.functions) {
       const key = fn.owner ? `${rel}\0${fn.owner}.${fn.name}` : `${rel}\0${fn.name}`;
       if (!fnLookup.has(key)) fnLookup.set(key, fn);
+      if (!isTest && fn.owner && !fn.name.startsWith("_")) {
+        const mb = prodMethodsByName.get(fn.name) ?? [];
+        if (!mb.some((m) => m.file === rel && m.owner === fn.owner)) mb.push({ file: rel, owner: fn.owner });
+        prodMethodsByName.set(fn.name, mb);
+      }
     }
     for (const t of info.types) {
       const tkey = `${rel}\0${t.name}`;
       if (!typeLookup.has(tkey)) typeLookup.set(tkey, t);
+      if (!isTest) {
+        const tb = prodTypesByName.get(t.name) ?? [];
+        if (!tb.some((x) => x.file === rel)) tb.push({ file: rel, name: t.name });
+        prodTypesByName.set(t.name, tb);
+      }
     }
-    if (isTestFilePath(rel)) continue;
+    if (isTest) continue;
     for (const st of info.localStates) stateMap.set(`${rel}\0${st.name}`, initStateEntry(st));
     for (const cand of rawStateCandidatesByFile.get(rel) ?? []) {
       const k = `${rel}\0${cand.name}`;
@@ -169,38 +278,20 @@ export function buildPythonDataflow(
     return next ? followSym(next.file, next.name, depth + 1) : { file, name };
   };
 
+  const callCtx: PyCallContext = { fnLookup, typeLookup, prodTypesByName, prodMethodsByName, bindingsByFile, followSym };
   const callEdges: CallEdge[] = [];
   const seenCalls = new Set<string>();
 
   for (const src of Object.keys(files).sort(cmpStr)) {
     const binds = bindingsByFile.get(src)!;
+    const importedFiles = new Set<string>([
+      ...binds.mods.values(),
+      ...[...binds.syms.values()].map((s) => followSym(s.file, s.name).file),
+    ]);
     for (const rc of rawCallsByFile.get(src) ?? []) {
-      let dstFile: string | null = null;
-      let dstFnName = rc.target;
-      if (rc.recv === "") {
-        const impHit = binds.syms.get(rc.target);
-        if (impHit) {
-          const fin = followSym(impHit.file, impHit.name);
-          dstFile = fin.file;
-          dstFnName = fin.name;
-        } else if (fnLookup.has(`${src}\0${rc.target}`) || typeLookup.has(`${src}\0${rc.target}`)) {
-          dstFile = src;
-        }
-      } else if (rc.recv.startsWith("self:")) {
-        const cls = rc.recv.slice(5);
-        if (fnLookup.has(`${src}\0${cls}.${rc.target}`)) {
-          dstFile = src;
-          dstFnName = `${cls}.${rc.target}`;
-        }
-      } else {
-        const mf = binds.mods.get(rc.recv);
-        if (mf) {
-          const fin = followSym(mf, rc.target);
-          dstFile = fin.file;
-          dstFnName = fin.name;
-        }
-      }
-      if (!dstFile) continue;
+      const resolved = resolvePyCallTarget(callCtx, src, binds, importedFiles, rc);
+      if (!resolved) continue;
+      const { dstFile, dstFnName } = resolved;
       const targetFn = fnLookup.get(`${dstFile}\0${dstFnName}`);
       const targetType = targetFn ? undefined : typeLookup.get(`${dstFile}\0${dstFnName}`);
       if (!targetFn && !targetType) continue;
