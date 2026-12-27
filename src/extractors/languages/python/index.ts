@@ -7,7 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { classifyLayer, isPlainObject, realpathClosest, safeRepoBase } from "../../../core/contract.ts";
+import { classifyLayer, isPlainObject, realpathClosest, safeRepoBase, strippedLayersForContract } from "../../../core/contract.ts";
 import { isTestFilePath } from "../../../core/glob.ts";
 import { cmpStr } from "../../../core/graph.ts";
 import { emptyFileInfo, type DependencyEdge, type DoorNode, type FileInfo, type JsonObject, type StateNode } from "../../../core/ir.ts";
@@ -254,11 +254,12 @@ function buildPythonEdges(
 function loadOrParsePyFiles(
   resolvedRoot: string,
   safeRelFiles: readonly string[],
+  contract: JsonObject,
   keepStripped: boolean,
   useCache: boolean,
 ): Record<string, PyBridgeFileInfo> {
   const rawFiles: Record<string, PyBridgeFileInfo> = {};
-  const useFileCache = Boolean(useCache && !keepStripped);
+  const useFileCache = Boolean(useCache);
   const prevCache = useFileCache ? loadPyAstCache(resolvedRoot) : new Map<string, CachedPyEntry>();
   const nextCache = new Map<string, CachedPyEntry>();
   const fileHashes = new Map<string, string>();
@@ -279,12 +280,13 @@ function loadOrParsePyFiles(
     toParse.push(rel);
   }
   const dirtyShards = new Set<number>();
+  const parseWithStripped = keepStripped && !useFileCache;
   for (let i = 0; i < toParse.length; i += PY_BATCH_CHUNK) {
     const res = runPythonBridge({
       mode: "batch",
       repo_root: resolvedRoot,
       files: toParse.slice(i, i + PY_BATCH_CHUNK),
-      keep_stripped: keepStripped,
+      keep_stripped: parseWithStripped,
     }) as { files: Record<string, PyBridgeFileInfo> };
     for (const [rel, data] of Object.entries(res.files ?? {})) {
       rawFiles[rel] = data;
@@ -300,6 +302,22 @@ function loadOrParsePyFiles(
       if (!nextCache.has(rel)) dirtyShards.add(shardForRel(rel));
     }
     if (dirtyShards.size > 0) savePyAstCacheShards(resolvedRoot, nextCache, dirtyShards);
+  }
+  if (keepStripped && useFileCache) {
+    const targetLayers = strippedLayersForContract(contract);
+    const needStrip = safeRelFiles.filter((rel) => {
+      const fi = rawFiles[rel];
+      if (!fi || fi.parseError) return false;
+      if (!targetLayers) return true;
+      const lid = classifyLayer(rel, contract);
+      return lid !== null && targetLayers.has(lid);
+    });
+    for (let i = 0; i < needStrip.length; i += PY_BATCH_CHUNK) {
+      const sres = runPythonBridge({ mode: "strip_batch", repo_root: resolvedRoot, files: needStrip.slice(i, i + PY_BATCH_CHUNK) }) as { stripped?: Record<string, string> };
+      for (const [rel, txt] of Object.entries(sres.stripped ?? {})) {
+        if (rawFiles[rel]) rawFiles[rel] = { ...rawFiles[rel]!, stripped: txt };
+      }
+    }
   }
   return rawFiles;
 }
@@ -349,7 +367,7 @@ export function createPythonExtractor(): LanguageExtractor {
       const safeRelFiles = relFiles.filter((rel) => safeRepoBase(repoRoot, rel) !== null);
       if (safeRelFiles.length === 0) return emptyBatchResult();
       const resolvedRoot = path.resolve(repoRoot);
-      const rawFiles = loadOrParsePyFiles(resolvedRoot, safeRelFiles, Boolean(opts.keepStripped), Boolean(opts.useCache));
+      const rawFiles = loadOrParsePyFiles(resolvedRoot, safeRelFiles, contract, Boolean(opts.keepStripped), Boolean(opts.useCache));
 
       const rawSr = contract.scan_roots;
       const scanRoots = Array.isArray(rawSr) ? rawSr.filter((r): r is string => typeof r === "string") : [];

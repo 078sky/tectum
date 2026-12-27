@@ -135,14 +135,30 @@ function registerFileStates(sf: ts.SourceFile, rel: string, checker: ts.TypeChec
       declId, declSym: sym, requireWrite: cls.requireWrite, readers: [], writers: [], seenAccess: new Set(),
     });
   };
+  const isPrimitiveLiteral = (init: ts.Expression | undefined): boolean => {
+    if (!init) return false;
+    const u = unwrapExprAll(init);
+    if (
+      ts.isStringLiteral(u) ||
+      ts.isNoSubstitutionTemplateLiteral(u) ||
+      ts.isNumericLiteral(u) ||
+      u.kind === ts.SyntaxKind.TrueKeyword ||
+      u.kind === ts.SyntaxKind.FalseKeyword
+    ) return true;
+    return ts.isPrefixUnaryExpression(u) && ts.isNumericLiteral(u.operand);
+  };
   const registerClassStatics = (cls: ts.ClassLikeDeclaration, cname: string): void => {
     for (const mem of cls.members) {
       if (!ts.isPropertyDeclaration(mem) || !hasMod(mem, ts.SyntaxKind.StaticKeyword)) continue;
       const pname = propNameLiteralKey(mem.name, sf, checker);
       if (!pname) continue;
       const isRo = hasMod(mem, ts.SyntaxKind.ReadonlyKeyword);
-      const kind = classifyStateKind(pname, mem.initializer, isRo, stateImports, localFnNames);
-      if (!kind) continue;
+      const rawKind = classifyStateKind(pname, mem.initializer, isRo, stateImports, localFnNames);
+      if (!rawKind) continue;
+      const kind =
+        !isRo && (CONST_LOOKUP_NAME_RE.test(pname) || isPrimitiveLiteral(mem.initializer))
+          ? { ...rawKind, requireWrite: true }
+          : rawKind;
       const sym = resolveCanonicalSymbol(checker, mem.name);
       addState(sym, `${cname}.${pname}`, mem.name, mem, kind);
     }
@@ -532,7 +548,12 @@ export function extractProgramDataflowPerFile(
     stateDeclsByFile.set(st.file, arr);
   }
 
-  const stateNames = new Set<string>([...stateBySym.values()].map((s) => s.name));
+  const stateNames = new Set<string>();
+  for (const s of stateBySym.values()) {
+    stateNames.add(s.name);
+    const dot = s.name.lastIndexOf(".");
+    if (dot >= 0 && dot + 1 < s.name.length) stateNames.add(s.name.slice(dot + 1));
+  }
   for (const rel of targetRels) {
     if (files[rel]?.parseError) continue;
     const abs = ctx.relToAbs.get(rel);

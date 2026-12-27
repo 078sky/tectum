@@ -431,9 +431,11 @@ function runGraphCli(cmd: string, rest: readonly string[]): number {
         console.log(
           `tectum check PASS — ${res.filesChecked} files, ${res.edgesChecked} edges, ${res.capabilitiesChecked} capabilities, ${res.coupledWires} coupled wires, ${vioLbl} (debt=${JSON.stringify(res.debtCounts)}; ${res.allowedCycles} allowed cycle(s)).`,
         );
+        if (res.unscannedSourceDirs?.length) console.log(`Note: unscanned top-level source dir(s) outside scan_roots: ${res.unscannedSourceDirs.join(", ")}`);
       } else {
         console.error(`tectum check FAIL — ${res.violations.length} ${bCount > 0 ? "new " : ""}violation(s)${bTag}:`);
         for (const vio of res.violations) console.error(`  [${vio.rule}] ${vio.detail}`);
+        if (res.unscannedSourceDirs?.length) console.error(`Note: unscanned top-level source dir(s) outside scan_roots: ${res.unscannedSourceDirs.join(", ")}`);
       }
       return res.ok ? 0 : 1;
     }

@@ -159,15 +159,22 @@ export function matchAreaFiles(graph: GraphIR, topic: string): FileInfo[] {
       else if (sym.includes(symTarget) && !symMatchByFile.has(file)) symMatchByFile.set(file, false);
     }
   }
+  const isIndexBarrel = (rel: string): boolean => {
+    const base = path.posix.basename(rel, path.posix.extname(rel));
+    return base === "index" || base === "__init__";
+  };
   const scored: { readonly info: FileInfo; readonly tier: number; readonly fanIn: number }[] = [];
   for (const info of Object.values(graph.files)) {
     const m = nq ? fileMatchesQuery(info, nq) : { hit: true, rank: 3 as const };
     const symExact = symMatchByFile.get(info.path);
     const hit = m.hit || symExact !== undefined;
     if (!hit) continue;
-    const barrel = isReexportOrLazyBarrel(info);
+    const barrel = isReexportOrLazyBarrel(info) || isIndexBarrel(info.path);
     const symRank = symExact === true ? (barrel ? 1 : 0) : 3;
-    const matchRank = m.hit ? (symExact === true ? Math.min(m.rank, symRank) : m.rank) : symRank;
+    let matchRank = m.hit ? (symExact === true ? Math.min(m.rank, symRank) : m.rank) : symRank;
+    if (barrel && matchRank === 0 && nq && normQuery(path.posix.basename(info.path, path.posix.extname(info.path))) !== nq) {
+      matchRank = 1;
+    }
     const isTest = isTestFile(graph, info.path);
     const tier = (isTest ? 8 : 0) + matchRank;
     scored.push({ info, tier, fanIn: (ownGet(graph.usedBy, info.path) ?? []).length });
@@ -193,7 +200,16 @@ export function matchAreaFiles(graph: GraphIR, topic: string): FileInfo[] {
   for (const info of Object.values(graph.files)) {
     const sc = scoreMultiTokenFile(info, tokens, joined, bigrams, shortToks);
     const hasSpacedExactDef = spacedChunks.some((ch) => fileMatchesQuery(info, ch).rank === 0);
-    if (sc.hits >= minHits || hasSpacedExactDef) {
+    // Single 3+-token identifiers (e.g. `rebuild_model_fields`) must co-occur in a symbol/path or match all tokens (#115).
+    const coOccurs =
+      hasSpaces ||
+      totalToks < 3 ||
+      sc.hits >= totalToks ||
+      sc.joinedDef ||
+      sc.bigramDefHits >= 1 ||
+      sc.maxSymTokenHits >= 2 ||
+      sc.pathHits >= 2;
+    if ((sc.hits >= minHits && coOccurs) || hasSpacedExactDef) {
       multi.push({ info, isTest: isTestFile(graph, info.path), ...sc, fanIn: (ownGet(graph.usedBy, info.path) ?? []).length });
     }
   }
@@ -239,7 +255,12 @@ function renderCompactAreaCard(graph: GraphIR, info: FileInfo, nq: string, token
   };
   if (nq || tokens.length >= 2) {
     for (const t of info.types) {
-      if (matchesQueryOrTokens(t.name, nq, tokens)) addSym(`t:${t.name}`, `  L${t.line} ${t.kind} ${t.name}`);
+      if (!matchesQueryOrTokens(t.name, nq, tokens)) continue;
+      const fields = t.isDataModel
+        ? info.typeStoredProps.filter((p) => p.ownerType === t.name && p.ownerLine === t.line).slice(0, 4).map((p) => p.name)
+        : [];
+      const fStr = fields.length > 0 ? ` (${fields.join(", ")})` : "";
+      addSym(`t:${t.name}`, `  L${t.line} ${t.kind} ${t.name}${fStr}`);
     }
     // Include matched public/top-level functions first, then matched private methods & localStates (#69).
     const orderedFns = [...info.functions].sort((a, b) => Number(!(a.topLevel || a.access === "public")) - Number(!(b.topLevel || b.access === "public")) || a.line - b.line);

@@ -103,8 +103,8 @@ def is_any_ann(ann: ast.AST | None) -> bool:
     return (isinstance(ann, ast.Name) and ann.id == "Any") or (isinstance(ann, ast.Attribute) and ann.attr == "Any")
 
 
-def is_untyped_dict(ann: ast.AST | None, _depth: int = 0) -> bool:
-    """Detect untyped dict/Any annotations, safely handling forward-ref strings and deep unions."""
+def is_untyped_dict(ann: ast.AST | None, _depth: int = 0, _in_dict: bool = False) -> bool:
+    """Detect untyped dict/Mapping annotations (and Any inside dict/Mapping values), safely handling forward-ref strings and deep unions."""
     if ann is None or _depth > 64:
         return False
     if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
@@ -113,24 +113,24 @@ def is_untyped_dict(ann: ast.AST | None, _depth: int = 0) -> bool:
         except (SyntaxError, ValueError, RecursionError):
             return False
     if isinstance(ann, ast.Name):
-        return ann.id in ("dict", "Dict", "Any")
+        return ann.id in ("dict", "Dict") or (_in_dict and ann.id == "Any")
     if isinstance(ann, ast.Attribute):
-        return ann.attr in ("Dict", "Any")
+        return ann.attr == "Dict" or (_in_dict and ann.attr == "Any")
     if isinstance(ann, ast.Subscript):
         base = dotted_name(ann.value).split(".")[-1]
         sl = ann.slice.value if hasattr(ast, "Index") and isinstance(ann.slice, ast.Index) else ann.slice
         if base in ("dict", "Dict", "Mapping", "MutableMapping"):
             if isinstance(sl, ast.Tuple) and len(sl.elts) == 2:
-                return is_untyped_dict(sl.elts[1], _depth + 1)
-            return is_untyped_dict(sl, _depth + 1)
+                return is_untyped_dict(sl.elts[1], _depth + 1, True)
+            return is_untyped_dict(sl, _depth + 1, True)
         if base == "Annotated":
             elts = sl.elts if isinstance(sl, ast.Tuple) else [sl]
-            return bool(elts) and is_untyped_dict(elts[0], _depth + 1)
+            return bool(elts) and is_untyped_dict(elts[0], _depth + 1, _in_dict)
         if base in ("Optional", "Union", "list", "List", "Sequence", "Iterable", "tuple", "Tuple"):
             elts = sl.elts if isinstance(sl, ast.Tuple) else [sl]
-            return any(is_untyped_dict(e, _depth + 1) for e in elts)
+            return any(is_untyped_dict(e, _depth + 1, _in_dict) for e in elts)
     if isinstance(ann, ast.BinOp) and isinstance(ann.op, ast.BitOr):
-        return is_untyped_dict(ann.left, _depth + 1) or is_untyped_dict(ann.right, _depth + 1)
+        return is_untyped_dict(ann.left, _depth + 1, _in_dict) or is_untyped_dict(ann.right, _depth + 1, _in_dict)
     return False
 
 

@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
 
-import { classifyLayer } from "../../../core/contract.ts";
+import { classifyLayer, strippedLayersForContract } from "../../../core/contract.ts";
 import { isTestFilePath } from "../../../core/glob.ts";
 import { cmpStr } from "../../../core/graph.ts";
 import { emptyFileInfo, type CallEdge, type DependencyEdge, type DoorNode, type EffectTag, type FileInfo, type JsonObject, type PrivateImportFact } from "../../../core/ir.ts";
@@ -297,18 +297,20 @@ function assembleTsBatchResult(
   const allStateDecls: CachedStateDecl[] = [];
   const allStateAccesses: CachedStateAccess[] = [];
 
+  const stripTargetLayers = keepStripped ? strippedLayersForContract(contract) : null;
   for (const rel of [...relFiles].sort(cmpStr)) {
     const ent = entries.get(rel);
     if (!ent) continue;
+    const layer = classifyLayer(rel, contract);
     let stripped: string | undefined;
-    if (keepStripped && !ent.info.parseError) {
+    if (keepStripped && !ent.info.parseError && (!stripTargetLayers || (layer !== null && stripTargetLayers.has(layer)))) {
       try {
         stripped = stripTsCommentsAndStrings(fs.readFileSync(env.relToAbs.get(rel)!, "utf-8"), rel);
       } catch {
         // allow-swallow unreadable file keeps empty stripped text
       }
     }
-    const baseInfo: FileInfo = { ...ent.info, layer: classifyLayer(rel, contract), ...(stripped !== undefined ? { stripped } : {}) };
+    const baseInfo: FileInfo = { ...ent.info, layer, ...(stripped !== undefined ? { stripped } : {}) };
     files[rel] = baseInfo;
     if (!baseInfo.parseError) {
       for (const d of ent.doors) doors.push(d);

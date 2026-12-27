@@ -229,6 +229,19 @@ class _FileParser:
         all_args = [*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs]
         if owner is not None and all_args and all_args[0].arg in ("self", "cls"):
             all_args = all_args[1:]
+        el = getattr(fn, "end_lineno", fn.lineno) or fn.lineno
+        floc = max(1, el - fn.lineno + 1)
+        if self.is_test:
+            self.funcs.append({
+                "name": fn.name, "owner": owner, "ownerPublic": owner_pub, "topLevel": top_level, "access": access,
+                "kind": "method" if owner else "function", "sig": "()", "paramTypes": [], "returnType": "unknown",
+                "doc": "", "line": fn.lineno, "endLine": el, "loc": floc, "effectiveLoc": floc,
+                "bodyLoc": max(1, floc - 1), "bodyStmts": 0, "paramCount": len(all_args),
+                "maxNesting": 0, "gpuJit": False, "untypedDictSlots": [],
+                "tokenShingles": [], "calls": [], "effects": [],
+            })
+            self._scan_body_hygiene(fn.body, f"{owner}.{fn.name}" if owner else fn.name, False)
+            return
         ptypes: list[str] = []
         pstrs: list[str] = []
         untyped: list[str] = []
@@ -244,20 +257,15 @@ class _FileParser:
         tp = format_type_params(fn)
         full_sig = f"{tp}({', '.join(pstrs)}) -> {ret}"
         short_sig = full_sig[:257] + "..." if len(full_sig) > 260 else full_sig
-        el = getattr(fn, "end_lineno", fn.lineno) or fn.lineno
-        floc = max(1, el - fn.lineno + 1)
         dec_names = {dotted_name(d.func if isinstance(d, ast.Call) else d).split(".")[-1] for d in fn.decorator_list}
-        if self.is_test:
-            calls, effects, mnest = [], [], 0
-        else:
-            self._collect_fn_doors(fn)
-            for sub in ast.walk(fn):
-                if sub is not fn and isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)) and sub.decorator_list:
-                    self._collect_fn_doors(sub)
-            calls, effects = detect_fn_effects(fn)
-            mnest = max_nesting(fn)
+        self._collect_fn_doors(fn)
+        for sub in ast.walk(fn):
+            if sub is not fn and isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)) and sub.decorator_list:
+                self._collect_fn_doors(sub)
+        calls, effects = detect_fn_effects(fn)
+        mnest = max_nesting(fn)
         bstmts = body_stmts(fn.body)
-        shingles = [] if (self.is_test or bstmts < 3) else compute_shingles(self.norm_toks, fn.lineno, el, tok_lines=self.tok_lines)
+        shingles = [] if bstmts < 3 else compute_shingles(self.norm_toks, fn.lineno, el, tok_lines=self.tok_lines)
         self.funcs.append({
             "name": fn.name, "owner": owner, "ownerPublic": owner_pub, "topLevel": top_level, "access": access,
             "kind": "method" if owner else "function", "sig": short_sig, "paramTypes": ptypes, "returnType": ret,
@@ -473,11 +481,12 @@ def parse_py_file(src: str, rel_path: str, keep_stripped: bool) -> dict[str, Any
                 if al in parser.all_exports:
                     parser.pub_decls.append({"kind": "reexport", "name": al, "sig": f"from {mod} import {orig} as {al}", "access": "public", "enclosingNonPublic": False, "line": int(imp.get("line", 1))})
 
-    fn_sigs, call_sites = collect_fn_sigs_and_calls(tree)
     if is_test:
+        fn_sigs, call_sites = {}, []
         local_states, state_candidates = [], []
         priv_imps, sys_path, user_paths, miss_ctx, unclosed = [], [], [], [], []
     else:
+        fn_sigs, call_sites = collect_fn_sigs_and_calls(tree)
         local_states, state_candidates = collect_local_states(tree, rel_path, parser.mod_state_names)
         priv_imps, sys_path, user_paths, miss_ctx, unclosed = collect_hygiene(tree)
     py_calls, py_state_refs = collect_py_dataflow(tree, parser.imports, is_test=is_test)

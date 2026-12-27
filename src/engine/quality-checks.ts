@@ -25,6 +25,7 @@ export function checkDataBoundaries(
   exSw: ReadonlyMap<string, number>,
   exSwUsed: Set<number>,
   addV: (rule: string, detail: string) => void,
+  isTestOnlyFile?: (rel: string) => boolean,
 ): void {
   const db = contract.data_boundaries;
   if ("data_boundaries" in contract && !isPlainObject(db)) {
@@ -63,12 +64,13 @@ export function checkDataBoundaries(
   const mlHint = modelLayers.length > 0 ? ` from [${modelLayers.join(", ")}]` : "";
 
   for (const rel of Object.keys(graph.files).sort(cmpStr)) {
+    if (isTestOnlyFile?.(rel)) continue;
     const info = graph.files[rel]!;
     const fl = info.layer ?? "UNASSIGNED";
     for (const t of info.types) {
       if (!t.topLevel || t.local || !t.isDataModel || t.access !== "public") continue;
       if (modelSet.size > 0 && !modelSet.has(fl)) {
-        addV("model_outside_layer", `${rel}:${t.line} (${fl}) declares data model '${t.name}' outside model_layers [${modelLayers.join(", ")}] | FIX: Move '${t.name}' into [${modelLayers.join(", ")}].`);
+        addV("model_outside_layer", `${rel}:${t.line} (${fl}) declares data model '${t.name}' outside model_layers [${modelLayers.join(", ")}] | FIX: Move shared model '${t.name}' into [${modelLayers.join(", ")}], or make it file-private ('_${t.name}' in Python / non-exported in TS) if strictly internal.`);
       }
       if (reqFrozen && !t.isFrozenModel) {
         addV("mutable_model", `${rel}:${t.line} (${fl}) data model '${t.name}' is mutable | FIX: Mark fields readonly / frozen so dataflow cannot silently mutate it mid-flight.`);
@@ -76,16 +78,17 @@ export function checkDataBoundaries(
     }
     if (untypedSet.has(fl)) {
       const modelOwners = new Set(info.types.filter((t) => t.isDataModel && t.access === "public").map((t) => `${t.name}:${t.line}`));
+      const pyHint = info.language === "python" ? " (prefer modern `dict[str, T]` or a frozen dataclass)" : "";
       for (const fn of info.functions) {
         const isPub = fn.access === "public" && (fn.topLevel || fn.ownerPublic) && !(fn.name.startsWith("__") && fn.name.endsWith("__"));
         if (isPub && fn.untypedDictSlots.length > 0) {
           const lbl = fn.owner ? `${fn.owner}.${fn.name}` : fn.name;
-          addV("untyped_dict", `${rel}:${fn.line} (${fl}) public function '${lbl}' uses untyped dict/any in [${fn.untypedDictSlots.join(", ")}] | FIX: Use a typed data model${mlHint}.`);
+          addV("untyped_dict", `${rel}:${fn.line} (${fl}) public function '${lbl}' uses untyped dict/any in [${fn.untypedDictSlots.join(", ")}] | FIX: Use a typed data model${mlHint}${pyHint}.`);
         }
       }
       for (const p of info.typeStoredProps) {
         if (p.untypedDictField && p.ownerType && p.ownerLine !== null && modelOwners.has(`${p.ownerType}:${p.ownerLine}`)) {
-          addV("untyped_dict", `${rel}:${p.line} (${fl}) data model field '${p.ownerType}.${p.name}' uses untyped dict/any | FIX: Use a typed data model${mlHint}.`);
+          addV("untyped_dict", `${rel}:${p.line} (${fl}) data model field '${p.ownerType}.${p.name}' uses untyped dict/any | FIX: Use a typed data model${mlHint}${pyHint}.`);
         }
       }
       for (const au of info.untypedAnyUsages) {

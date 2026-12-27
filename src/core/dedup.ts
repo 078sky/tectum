@@ -162,10 +162,17 @@ export function detectShingleClones(
     }
     if (kUniq === 0) continue;
     const jacc = Math.min(kBag / (f1.total + f2.total - kBag), kUniq / (f1.bag.size + f2.bag.size - kUniq));
+    const maxLoc = Math.max(f1.loc, f2.loc);
+    const effJacc =
+      f1.name === "render" && f2.name === "render"
+        ? Math.max(0.85, minJaccard)
+        : maxLoc < 25
+          ? Math.max(0.8, minJaccard)
+          : minJaccard;
     const isStd =
-      Math.max(f1.loc, f2.loc) >= minLoc && Math.min(f1.bloc, f2.bloc) >= smallMinBloc &&
+      maxLoc >= minLoc && Math.min(f1.bloc, f2.bloc) >= smallMinBloc &&
       Math.min(f1.bstmts, f2.bstmts) >= 3 && Math.min(f1.bag.size, f2.bag.size) >= minShingles &&
-      kUniq >= smallMinShingles && jacc >= minJaccard;
+      kUniq >= smallMinShingles && jacc >= effJacc;
     const isSmallExact =
       Math.min(f1.bloc, f2.bloc) >= 12 && Math.min(f1.bstmts, f2.bstmts) >= 4 &&
       Math.min(f1.bag.size, f2.bag.size) >= Math.max(40, minShingles) && jacc >= Math.max(0.85, minJaccard);
@@ -208,6 +215,7 @@ const GENERIC_FIELD_NAMES = new Set([
   "id", "name", "title", "description", "type", "kind", "status", "state",
   "value", "label", "key", "data", "meta", "metadata", "enabled", "active",
   "created_at", "updated_at", "deleted_at", "timestamp",
+  "left", "right", "op", "operator", "operand", "expr", "node", "body", "args", "target",
 ]);
 
 interface TypeEntry {
@@ -441,8 +449,10 @@ function compareTypePair(
       const optB = dataShared.filter((k) => eb.optFields.get(k) === true).length / dataShared.length;
       partialVsReq = (optA >= 0.6 && optB <= 0.25) || (optB >= 0.6 && optA <= 0.25);
     }
-    const exactSame = fa.size === fb.size && shared.length === fa.size;
-    const generic3 = shared.length <= 3 && !exactSame && shared.every((k) => GENERIC_FIELD_NAMES.has(k));
+    const generic3 = shared.length <= 3 && shared.every((k) => GENERIC_FIELD_NAMES.has(k));
+    const localProps3 =
+      shared.length <= 3 && ea.access !== "public" && eb.access !== "public" &&
+      /(?:^|[A-Z_])Props$/.test(ea.simpleName) && /(?:^|[A-Z_])Props$/.test(eb.simpleName);
     const sameFileSmallProj =
       ea.file === eb.file && fa.size !== fb.size &&
       (shared.length === fa.size || shared.length === fb.size) && Math.min(fa.size, fb.size) < 6;
@@ -463,7 +473,7 @@ function compareTypePair(
         extraA.length >= minFields && extraB.length >= minFields &&
         ownSh.length > 0 && ownSh.length / (extraA.length + extraB.length - ownSh.length) >= minSimilarity;
     }
-    if (shared.length > 0 && !disjointTag && !partialVsReq && !generic3 && !sameFileSmallProj && !inheritedOnly && siblingOk) {
+    if (shared.length > 0 && !disjointTag && !partialVsReq && !generic3 && !localProps3 && !sameFileSmallProj && !inheritedOnly && siblingOk) {
       const nameJacc = shared.length / (fa.size + fb.size - shared.length);
       if (nameJacc >= minSimilarity) {
         const compat = shared.filter((k) => !(fa.get(k) && fb.get(k) && fa.get(k) !== fb.get(k))).length / shared.length;

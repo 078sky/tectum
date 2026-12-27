@@ -508,6 +508,96 @@ export function collectSourceFiles(repoRoot: string, contract: JsonObject): stri
   return [...found].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
+const UNSCANNED_SKIP_DIRS = new Set([
+  "node_modules", ".git", "dist", "build", "coverage", "vendor", "_vendor",
+  "third_party", "third-party", "3rdparty", "extern", "external",
+  "docs", "doc", "examples", "example", "benchmarks", "benchmark", "scripts",
+  "tests", "test", "__tests__", "venv", ".venv", "env", "__pycache__", "htmlcov", "site-packages",
+]);
+
+function dirContainsExtension(
+  rootReal: string,
+  rootAbs: string,
+  dirPath: string,
+  exts: ReadonlySet<string>,
+  excludes: readonly string[],
+  isGitIgnored: (rel: string, isDir: boolean) => boolean,
+  maxDepth: number,
+  visited = new Set<string>(),
+): boolean {
+  let real: string;
+  try {
+    real = fs.realpathSync(dirPath);
+    if (visited.has(real)) return false;
+    visited.add(real);
+  } catch {
+    // allow-swallow unreadable directory skipped
+    return false;
+  }
+  const relFromReal = path.relative(rootReal, real);
+  if (relFromReal && isRelativeEscape(relFromReal)) return false;
+  let ents: fs.Dirent[];
+  try {
+    ents = fs.readdirSync(dirPath, { withFileTypes: true });
+  } catch {
+    // allow-swallow unreadable directory skipped
+    return false;
+  }
+  for (const ent of ents) {
+    if (ent.name.startsWith(".") || ent.isSymbolicLink()) continue;
+    const full = path.join(dirPath, ent.name);
+    const rel = path.relative(rootAbs, full).replaceAll("\\", "/");
+    if (!rel || isRelativeEscape(rel)) continue;
+    if (ent.isFile() && exts.has(path.extname(ent.name)) && !excludes.some((ex) => matchGlob(rel, ex)) && !isGitIgnored(rel, false)) {
+      return true;
+    }
+    if (
+      ent.isDirectory() &&
+      maxDepth > 0 &&
+      !UNSCANNED_SKIP_DIRS.has(ent.name) &&
+      !excludes.some((ex) => isRecursiveDirExclude(ex, rel)) &&
+      !isGitIgnored(rel, true) &&
+      dirContainsExtension(rootReal, rootAbs, full, exts, excludes, isGitIgnored, maxDepth - 1, visited)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Detect top-level repo directories containing source files outside `scan_roots` / `test_roots` (non-blocking check notice). */
+export function findUnscannedSourceDirs(repoRoot: string, contract: JsonObject): string[] {
+  const roots = getContractRoots(contract, true).map((r) => r.replaceAll("\\", "/").replace(/^\.\/+/, "").replace(/\/+$/, ""));
+  if (roots.length === 0 || roots.includes(".") || roots.includes("")) return [];
+  const rawExts = contract.scan_extensions ?? DEFAULT_SCAN_EXTENSIONS;
+  const rawExcludes = contract.scan_excludes ?? DEFAULT_SCAN_EXCLUDES;
+  if (!Array.isArray(rawExts) || !Array.isArray(rawExcludes)) return [];
+  const exts = new Set(rawExts.filter((e): e is string => typeof e === "string" && e.trim().length > 0));
+  if (exts.size === 0) return [];
+  const excludes = rawExcludes.filter((ex): ex is string => typeof ex === "string" && ex.trim().length > 0);
+  const rootAbs = path.resolve(repoRoot);
+  const rootReal = fs.existsSync(rootAbs) ? fs.realpathSync(rootAbs) : rootAbs;
+  const isGitIgnored = createGitIgnoreMatcher(rootReal, rootAbs);
+  const coveredTop = new Set(roots.map((r) => r.split("/")[0] ?? "").filter(Boolean));
+  let ents: fs.Dirent[];
+  try {
+    ents = fs.readdirSync(rootAbs, { withFileTypes: true });
+  } catch {
+    // allow-swallow unreadable repo root skipped
+    return [];
+  }
+  const found: string[] = [];
+  for (const ent of ents) {
+    if (!ent.isDirectory() || ent.isSymbolicLink() || ent.name.startsWith(".")) continue;
+    if (UNSCANNED_SKIP_DIRS.has(ent.name) || coveredTop.has(ent.name)) continue;
+    if (excludes.some((ex) => isRecursiveDirExclude(ex, ent.name)) || isGitIgnored(ent.name, true)) continue;
+    if (dirContainsExtension(rootReal, rootAbs, path.join(rootAbs, ent.name), exts, excludes, isGitIgnored, 4)) {
+      found.push(ent.name);
+    }
+  }
+  return found.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
 function stripNonCommentStrings(src: string): string {
   const out: string[] = [];
   let i = 0;

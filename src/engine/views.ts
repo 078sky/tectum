@@ -14,6 +14,9 @@ import {
   normQuery,
   ownGet,
   parseTargetQuery,
+  renderCompactDomainModels,
+  renderCompactLayerSummary,
+  renderCompactRulesSummary,
   renderSymbolImportersLines,
 } from "./views-query.ts";
 
@@ -42,29 +45,17 @@ function formatReturnSuffix(returnType: string): string {
   return returnType === "unknown" ? "" : ` -> ${returnType}`;
 }
 
-function layerSummary(graph: GraphIR): string[] {
-  const counts = new Map<string, { files: number; loc: number }>();
-  for (const info of Object.values(graph.files)) {
-    const lid = info.layer ?? "UNASSIGNED";
-    const cur = counts.get(lid) ?? { files: 0, loc: 0 };
-    cur.files += 1;
-    cur.loc += info.loc;
-    counts.set(lid, cur);
-  }
-  return [...counts.entries()]
-    .sort((a, b) => cmpStr(a[0], b[0]))
-    .map(([lid, c]) => `  - ${lid}: ${c.files} file(s), ${c.loc} LOC`);
-}
-
 export function renderCompact(graph: GraphIR, contract: JsonObject): string {
   const prodFiles = Object.values(graph.files).filter((f) => !isTestFile(graph, f.path));
   const multiWriters = graph.states.filter((s) => new Set(s.writers.map((w) => w.file)).size > 1);
   const loopIo = graph.callEdges.filter((e) => isProdLoopIoEdge(graph, e));
   const lines: string[] = [
     `# Tectum Map (${Object.keys(graph.files).length} files, ${graph.edges.length} edges, ${graph.doors.length} doors, ${graph.states.length} states)`,
+    ...renderCompactRulesSummary(contract),
     "",
     "## Layers",
-    ...layerSummary(graph),
+    ...renderCompactLayerSummary(graph),
+    ...renderCompactDomainModels(graph, contract),
   ];
 
   const caps = contract.capabilities;
@@ -449,10 +440,12 @@ export function renderFlow(graph: GraphIR, target?: string): string {
       "incoming callers",
       incomingFmt.weights,
     );
+    const defLines = collectMatchingDefinitions(graph, q, filePart, symPart);
+    const hasProdDef = defLines.some((ln) => ln.startsWith("  - ") && !ln.includes(" [test] "));
     let directCount = 0;
     if (doors.length === 0) {
       const directCalls = graph.callEdges
-        .filter((c) => matchesEdgeEnd(c.fromFile, c.fromFn))
+        .filter((c) => matchesEdgeEnd(c.fromFile, c.fromFn) && (!hasProdDef || !isTestFile(graph, c.fromFile)))
         .sort(
           (a, b) =>
             Number(isTestFile(graph, a.fromFile)) - Number(isTestFile(graph, b.fromFile)) ||
@@ -496,7 +489,7 @@ export function renderFlow(graph: GraphIR, target?: string): string {
         ownerFmt.weights,
       );
     }
-    lines.push(...collectMatchingDefinitions(graph, q, filePart, symPart));
+    lines.push(...defLines);
     lines.push(...collectMatchingSubtypes(graph, q, filePart, symPart));
     const symImp = renderSymbolImportersLines(graph, q, filePart, symPart, { maxSymbols: 10, maxImporters: 10, charBudget: FLOW_IMPORTERS_BUDGET });
     lines.push(

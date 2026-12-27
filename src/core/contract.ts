@@ -15,6 +15,7 @@ export {
   DEFAULT_SCAN_EXTENSIONS,
   DEFAULT_SCAN_ROOTS,
   type ExternalSymlinkHit,
+  findUnscannedSourceDirs,
   realpathClosest,
   safeRepoBase,
   scanExtraCoupledFiles,
@@ -333,4 +334,19 @@ export function validateContractTop(
     }
   }
   return { layerAllow, layerRank, isolatedGlobs, exceptionLists, allowedCycles };
+}
+
+/** Return the set of layers requiring stripped text for regex `effects.pattern` rules, or `null` if all files are needed. */
+export function strippedLayersForContract(contract: JsonObject): ReadonlySet<string> | null {
+  if (!Array.isArray(contract.effects)) return null;
+  const patternRules = contract.effects.filter((e): e is JsonObject => isPlainObject(e) && typeof e.pattern === "string" && e.pattern.length > 0);
+  if (patternRules.length === 0) return null;
+  const layers = new Set<string>();
+  for (const r of patternRules) {
+    if (!Array.isArray(r.forbidden_layers) || r.forbidden_layers.length === 0) return null;
+    for (const lid of r.forbidden_layers) {
+      if (typeof lid === "string") layers.add(lid);
+    }
+  }
+  return layers.size > 0 ? layers : null;
 }

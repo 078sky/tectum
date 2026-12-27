@@ -9,6 +9,7 @@ import {
   collectExternalSymlinks,
   DEFAULT_SCAN_EXTENSIONS,
   DEFAULT_SCAN_ROOTS,
+  findUnscannedSourceDirs,
   isPlainObject,
   safeRepoBase,
   symlinkTargetRel,
@@ -418,7 +419,7 @@ export function evaluateContract(
   checkManifestRules(repoRoot, contract, addV);
   checkHygieneAndFunctionCaps(graph, contract, addV, isTestOnlyFile);
   checkStructuralHygiene(graph, contract, addV, isTestOnlyFile);
-  checkDataBoundaries(graph, contract, ex.exSwMap, ex.exSwUsed, addV);
+  checkDataBoundaries(graph, contract, ex.exSwMap, ex.exSwUsed, addV, isTestOnlyFile);
   checkDedupRules(
     graph, contract, layerRank,
     { typeDups: ex.exTdupMap, typeDupsUsed: ex.exTdupUsed, funcClones: ex.exFcloneMap, funcClonesUsed: ex.exFcloneUsed, dupConsts: ex.exDconstMap, dupConstsUsed: ex.exDconstUsed },
@@ -453,6 +454,7 @@ export function evaluateContract(
   if (!baselineApplied && truncatedSccs.length > 0) {
     reconcileTruncatedSccs(graph, truncatedSccs, undefined, (rule, detail) => violations.push({ rule, detail }));
   }
+  const unscannedSourceDirs = findUnscannedSourceDirs(repoRoot, contract);
 
   return {
     ok: finalViolations.length === 0,
@@ -463,6 +465,7 @@ export function evaluateContract(
     allowedCycles: ex.allowedCycleUsed.size,
     ...(baselinedCount > 0 ? { baselinedViolations: baselinedCount } : {}),
     ...(truncatedSccs.length > 0 ? { truncatedSccs } : {}),
+    ...(unscannedSourceDirs.length > 0 ? { unscannedSourceDirs } : {}),
     debtCounts: {
       layer_edges: ex.exLayerUsed.size, cycles: ex.exCycleUsed.size, effects: ex.exEffectUsed.size,
       naming: ex.exNamingUsed.size, type_duplicates: ex.exTdupUsed.size, function_clones: ex.exFcloneUsed.size,

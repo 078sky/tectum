@@ -4,6 +4,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
+import { isTestFilePath } from "../core/glob.ts";
 import type { JsonObject } from "../core/ir.ts";
 
 export type TectumLang = "typescript" | "python";
@@ -53,6 +54,29 @@ const TS_ONLY_EXTS = new Set([".ts", ".tsx", ".mts", ".cts"]);
 const JS_ONLY_EXTS = new Set([".js", ".jsx", ".mjs", ".cjs"]);
 const TS_JS_ALL_EXTS = new Set([...TS_ONLY_EXTS, ...JS_ONLY_EXTS]);
 const PY_EXTS = new Set([".py"]);
+
+function dirHasTestFile(
+  dir: string,
+  relPrefix: string,
+  exts: ReadonlySet<string>,
+  maxDepth = DEFAULT_DETECT_DEPTH,
+): boolean {
+  if (maxDepth < 0 || !fs.existsSync(dir)) return false;
+  let ents: fs.Dirent[];
+  try {
+    ents = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    // allow-swallow unreadable directory skipped during test-file detection
+    return false;
+  }
+  for (const e of ents) {
+    if (SKIP_SCAN_DIRS.has(e.name)) continue;
+    const childRel = relPrefix ? `${relPrefix}/${e.name}` : e.name;
+    if (e.isFile() && !e.name.endsWith(".d.ts") && exts.has(path.extname(e.name)) && isTestFilePath(childRel)) return true;
+    if (e.isDirectory() && !e.name.startsWith(".") && maxDepth > 0 && dirHasTestFile(path.join(dir, e.name), childRel, exts, maxDepth - 1)) return true;
+  }
+  return false;
+}
 
 function detectRootPythonPackages(repoRoot: string, includeNamespace = false): string[] {
   let ents: fs.Dirent[];
@@ -447,6 +471,11 @@ export function initProject(
   const scanRoots = rawSrc ? [rawSrc] : (detectedRoots.includes(".") ? ["."] : detectedRoots);
   const includeTests = opts.includeTests !== false && !scanRoots.includes(".");
   const testRoots = includeTests ? detectTestRoots(repoRoot, languages).filter((r) => !scanRoots.includes(r)) : [];
+  const allLangExts = new Set([...(languages.includes("typescript") ? TS_JS_ALL_EXTS : []), ...(languages.includes("python") ? PY_EXTS : [])]);
+  const hasExistingTests = opts.includeTests !== false && (
+    testRoots.length > 0 ||
+    scanRoots.some((r) => dirHasTestFile(r === "." ? repoRoot : path.join(repoRoot, r), r === "." ? "" : r, allLangExts))
+  );
   const scanExtensions = [
     ...(languages.includes("typescript") ? detectTsScanExtensions(repoRoot, [...scanRoots, ...testRoots]) : []),
     ...(languages.includes("python") ? [".py"] : []),
@@ -467,7 +496,7 @@ export function initProject(
     created.push(rel);
   };
 
-  writeIf(".tectum/contract.json", `${JSON.stringify(defaultContractForLanguages(languages, scanRoots, { strict: opts.strict === true, scanExtensions, testRoots, includeTests: opts.includeTests !== false }), null, 2)}\n`);
+  writeIf(".tectum/contract.json", `${JSON.stringify(defaultContractForLanguages(languages, scanRoots, { strict: opts.strict === true, scanExtensions, testRoots, includeTests: hasExistingTests }), null, 2)}\n`);
   writeIf(".tectum/.gitignore", ".cache/\n");
   writeIf(".githooks/pre-commit", hookScript("pre-commit"), true);
   writeIf(".githooks/pre-applypatch", hookScript("pre-commit"), true);
@@ -481,7 +510,7 @@ export function initProject(
       "",
       "1. **Orient via Map Instead of Blind Sweeps:** When the prompt, error, or stack trace already names exact file(s) or `file:line` targets, open them directly on Turn 1 (run `tectum flow <target>` or `tectum area <topic>` in parallel only when you need callers/impact or surrounding module structure — do not spend a solo turn waiting on `tectum` before opening named files). For genuinely unfamiliar areas, multi-file features, or refactors where target files are unknown, run `tectum area <topic...>` (pass focused identifiers as separate args, e.g. `tectum area Foo Bar`, rather than one long sentence) or `tectum flow <target...>` (plus `tectum compact` once if unfamiliar; use `npx tectum` if installed locally) instead of broad `grep`/`rg`/`find`/`git ls-files` sweeps, and open the ranked targets returned by the map. Never semicolon-chain `tectum` with `cat` in the same command.",
       "2. **Single Source of Truth:** Check existing models, helpers, and state owners from the map before adding new types, constants, or stores.",
-      "3. **Zero Regressions:** Run `tectum check` and tests before committing. Never bypass hooks or weaken `.tectum/contract.json` or `.tectum/baseline.json`.",
+      "3. **Zero Regressions:** Run `tectum check` (and existing test suites if present) after completing edits — avoid redundant pre-edit checks. Never bypass hooks or weaken `.tectum/contract.json` or `.tectum/baseline.json`.",
       "",
     ].join("\n"),
   );

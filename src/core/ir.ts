@@ -299,6 +299,7 @@ export interface GateResult {
   readonly allowedCycles: number;
   readonly baselinedViolations?: number;
   readonly truncatedSccs?: readonly TruncatedScc[];
+  readonly unscannedSourceDirs?: readonly string[];
   readonly debtCounts: Readonly<Record<string, number>>;
   readonly violations: readonly Violation[];
 }

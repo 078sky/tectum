@@ -13,6 +13,7 @@ import {
   realpathClosest,
   safeRepoBase,
   scanExtraCoupledFiles,
+  strippedLayersForContract,
   symlinkTargetRel,
   walkRepoFilesSafe,
 } from "../core/contract.ts";
@@ -284,6 +285,7 @@ function tryLoadCachedGraph(
   cacheFile: string,
   fp: string,
   rootAbs: string,
+  contract: JsonObject,
   keepStripped: boolean,
   extMap: ReadonlyMap<string, LanguageExtractor>,
 ): GraphIR | null {
@@ -296,8 +298,12 @@ function tryLoadCachedGraph(
     const refreshed: GraphIR = { ...cached.graph, repoRoot: rootAbs };
     if (!keepStripped) return refreshed;
     const strippedMap: Record<string, string> = {};
+    const targetLayers = strippedLayersForContract(contract);
     const byEx = new Map<LanguageExtractor, string[]>();
     for (const rel of Object.keys(refreshed.files)) {
+      const fi = ownGet(refreshed.files, rel);
+      if (!fi || fi.parseError) continue;
+      if (targetLayers && (!fi.layer || !targetLayers.has(fi.layer))) continue;
       const ex = extMap.get(path.extname(rel));
       if (!ex) continue;
       const lst = byEx.get(ex) ?? [];
@@ -340,7 +346,7 @@ export function buildRepoGraph(
   const fp = useCache ? computeCacheFingerprint(rootAbs, relFiles, contract, activeExtractors) : "";
 
   if (useCache) {
-    const cachedGraph = tryLoadCachedGraph(cacheFile, fp, rootAbs, keepStripped, extMap);
+    const cachedGraph = tryLoadCachedGraph(cacheFile, fp, rootAbs, contract, keepStripped, extMap);
     if (cachedGraph) return cachedGraph;
   }
 

@@ -57,8 +57,8 @@ def _parse_chunk(args: tuple[str, list[str], bool]) -> dict[str, Any]:
 
 
 def _handle_batch(root_real: Path, files: list[str], keep_stripped: bool) -> dict[str, Any]:
-    workers = min(os.cpu_count() or 1, 4)
-    if len(files) >= 120 and workers > 1 and "fork" in multiprocessing.get_all_start_methods():
+    workers = min(os.cpu_count() or 1, 8)
+    if len(files) >= 80 and workers > 1 and "fork" in multiprocessing.get_all_start_methods():
         root_str = str(root_real)
         chunks = [(root_str, files[i::workers], keep_stripped) for i in range(workers)]
         out: dict[str, Any] = {}
@@ -77,18 +77,18 @@ def main() -> None:
     req = json.loads(sys.stdin.read())
     mode = req.get("mode", "batch")
     if mode == "strip":
-        print(json.dumps({"stripped": strip_py(req["src"])[0]}))
+        print(json.dumps({"stripped": strip_py(req["src"])[0]}, separators=(",", ":")))
         return
     if mode == "strip_batch":
         root_real = Path(req["repo_root"]).resolve()
-        print(json.dumps({"stripped": _handle_strip_batch(root_real, req.get("files", []))}))
+        print(json.dumps({"stripped": _handle_strip_batch(root_real, req.get("files", []))}, separators=(",", ":")))
         return
     if mode == "single":
-        print(json.dumps(parse_py_file(req["src"], req["rel_path"], True)))
+        print(json.dumps(parse_py_file(req["src"], req["rel_path"], True), separators=(",", ":")))
         return
     root_real = Path(req["repo_root"]).resolve()
     keep = bool(req.get("keep_stripped", False))
-    print(json.dumps({"files": _handle_batch(root_real, req.get("files", []), keep)}))
+    print(json.dumps({"files": _handle_batch(root_real, req.get("files", []), keep)}, separators=(",", ":")))
 
 
 if __name__ == "__main__":

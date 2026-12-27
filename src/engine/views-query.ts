@@ -4,7 +4,7 @@ import path from "node:path";
 
 import { isTestFilePath, splitIdentifierWords } from "../core/glob.ts";
 import { cmpStr } from "../core/graph.ts";
-import type { CallEdge, EffectTag, FileInfo, GraphIR } from "../core/ir.ts";
+import type { CallEdge, EffectTag, FileInfo, GraphIR, JsonObject } from "../core/ir.ts";
 
 const IO_EFFECTS: ReadonlySet<EffectTag> = new Set(["db_read", "db_write", "http", "fs_read", "fs_write", "exec"]);
 const IDENT_SYM_RE = /^[\p{ID_Start}_$][\p{ID_Continue}$.]*$/u;
@@ -456,4 +456,82 @@ export function renderAreaFallbackImporters(
     return ownerKeys.has(`${k.slice(0, sep)}::${normQuery(k.slice(sep + 2))}`);
   });
   return formatSymbolImporterEntries(graph, scopedHits, "", opts);
+}
+
+/** Compact per-layer summary with file-tree previews on small/medium modular repos (`prodFiles <= 45`). */
+export function renderCompactLayerSummary(graph: GraphIR): string[] {
+  const byLayer = new Map<string, FileInfo[]>();
+  let prodTotal = 0;
+  for (const info of Object.values(graph.files)) {
+    const lid = info.layer ?? "UNASSIGNED";
+    const list = byLayer.get(lid) ?? [];
+    list.push(info);
+    byLayer.set(lid, list);
+    if (!isTestFile(graph, info.path)) prodTotal += 1;
+  }
+  const showFiles = prodTotal > 0 && prodTotal <= 45;
+  return [...byLayer.entries()]
+    .sort((a, b) => cmpStr(a[0], b[0]))
+    .map(([lid, list]) => {
+      const loc = list.reduce((acc, f) => acc + f.loc, 0);
+      if (!showFiles || lid === "L_Tests") return `  - ${lid}: ${list.length} file(s), ${loc} LOC`;
+      const ordered = [...list].sort((a, b) => b.loc - a.loc || cmpStr(a.path, b.path));
+      const preview = ordered.slice(0, 6).map((f) => `${f.path} (${f.loc}L)`).join(", ");
+      const more = ordered.length > 6 ? `, +${ordered.length - 6} more` : "";
+      return `  - ${lid}: ${list.length} file(s), ${loc} LOC [${preview}${more}]`;
+    });
+}
+
+/** One-line active contract rules summary for `tectum compact` so agents know layer/model/LOC rules on Turn 1. */
+export function renderCompactRulesSummary(contract: JsonObject): string[] {
+  const parts: string[] = [];
+  if (Array.isArray(contract.layers)) {
+    const prodLayers = contract.layers
+      .filter((l): l is JsonObject => Boolean(l && typeof l === "object" && !Array.isArray(l) && typeof (l as JsonObject).id === "string" && (l as JsonObject).id !== "L_Tests"))
+      .sort((a, b) => Number(a.rank ?? 0) - Number(b.rank ?? 0) || cmpStr(String(a.id), String(b.id)))
+      .map((l) => String(l.id));
+    if (prodLayers.length > 0) parts.push(`layers: ${prodLayers.join(" -> ")}`);
+  }
+  const db = contract.data_boundaries;
+  if (db && typeof db === "object" && !Array.isArray(db)) {
+    const ml = Array.isArray((db as JsonObject).model_layers) ? ((db as JsonObject).model_layers as unknown[]).filter((x): x is string => typeof x === "string") : [];
+    if (ml.length > 0) parts.push(`models: [${ml.join(",")}]${(db as JsonObject).require_frozen_models === true ? " (frozen)" : ""}`);
+  }
+  const hh = contract.hygiene;
+  if (hh && typeof hh === "object" && !Array.isArray(hh)) {
+    const caps: string[] = [];
+    if (typeof (hh as JsonObject).max_file_loc === "number") caps.push(`file<=${(hh as JsonObject).max_file_loc}L`);
+    if (typeof (hh as JsonObject).max_function_loc === "number") caps.push(`fn<=${(hh as JsonObject).max_function_loc}L`);
+    if (typeof (hh as JsonObject).max_dir_files === "number") caps.push(`dir<=${(hh as JsonObject).max_dir_files}f`);
+    if (caps.length > 0) parts.push(`limits: ${caps.join(", ")}`);
+  }
+  return parts.length > 0 ? ["", "## Active Rules", `  - ${parts.join(" | ")}`] : [];
+}
+
+/** Budgeted one-line field schema summary of key domain models in `tectum compact` to avoid redundant model-file reads. */
+export function renderCompactDomainModels(graph: GraphIR, contract: JsonObject, charBudget = 750): string[] {
+  const db = contract.data_boundaries;
+  const ml = db && typeof db === "object" && !Array.isArray(db) && Array.isArray((db as JsonObject).model_layers)
+    ? new Set(((db as JsonObject).model_layers as unknown[]).filter((x): x is string => typeof x === "string"))
+    : new Set<string>();
+  const prodFiles = Object.values(graph.files).filter((f) => !isTestFile(graph, f.path));
+  if (prodFiles.length === 0 || prodFiles.length > 60) return [];
+  const items: { readonly prio: number; readonly file: string; readonly line: number; readonly text: string }[] = [];
+  for (const info of prodFiles) {
+    const inMl = Boolean(info.layer && ml.has(info.layer));
+    for (const t of info.types) {
+      if (!t.topLevel || t.local || t.access !== "public" || (!t.isDataModel && !inMl)) continue;
+      const fields = info.typeStoredProps
+        .filter((p) => p.ownerType === t.name && p.ownerLine === t.line)
+        .slice(0, 6)
+        .map((p) => (p.type === "<inferred>" ? p.name : `${p.name}: ${p.type}`));
+      const fStr = fields.length > 0 ? ` (${fields.join(", ")})` : "";
+      items.push({ prio: inMl ? 0 : 1, file: info.path, line: t.line, text: `  - ${info.path}:${t.line} ${t.name}${fStr}` });
+    }
+  }
+  if (items.length === 0) return [];
+  items.sort((a, b) => a.prio - b.prio || cmpStr(a.file, b.file) || a.line - b.line);
+  const out: string[] = [];
+  appendBudgetedSection(out, `## Domain Models (${items.length})`, items.map((x) => x.text), 12, charBudget, "models");
+  return out;
 }
