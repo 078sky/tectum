@@ -7,7 +7,7 @@ import { DEFAULT_SCAN_ROOTS, isPlainObject, isStrictInt, knownLayerIds } from ".
 import { detectDuplicateConstants, detectShingleClones, detectStructuralTypeDuplicates } from "../core/dedup.ts";
 import { isTestFilePath, matchGlob } from "../core/glob.ts";
 import { cmpStr } from "../core/graph.ts";
-import type { GraphIR, JsonObject } from "../core/ir.ts";
+import type { DependencyEdge, GraphIR, JsonObject } from "../core/ir.ts";
 import { checkBrokenCalls } from "./broken-calls.ts";
 
 export interface DedupExceptionMaps {
@@ -351,6 +351,111 @@ export function checkStructuralHygiene(
       ? contract.scan_roots.filter((r): r is string => typeof r === "string" && r.trim().length > 0)
       : [...DEFAULT_SCAN_ROOTS];
     checkBrokenCalls(graph, addV, scanRoots);
+  }
+}
+
+export function checkOrphanModules(
+  graph: GraphIR,
+  edges: readonly DependencyEdge[],
+  contract: JsonObject,
+  exOrphan: ReadonlyMap<string, number>,
+  exOrphanUsed: Set<number>,
+  addV: (rule: string, detail: string) => void,
+  isTestOnlyFile?: (rel: string) => boolean,
+): void {
+  const hh = contract.hygiene;
+  if (!isPlainObject(hh) || !("forbid_orphan_modules_layers" in hh)) return;
+  const knownLayers = knownLayerIds(contract);
+  const rawOrphan = hh.forbid_orphan_modules_layers;
+  if (!Array.isArray(rawOrphan) || rawOrphan.some((x) => typeof x !== "string" || !knownLayers.has(x))) {
+    addV("hygiene", "hygiene.forbid_orphan_modules_layers must be a list of known layer IDs (fail-closed)");
+    return;
+  }
+  if (rawOrphan.length === 0) return;
+
+  const orphanLayers = new Set<string>(rawOrphan as string[]);
+  const isTestOnly = (rel: string): boolean => (isTestOnlyFile ? isTestOnlyFile(rel) : isTestFilePath(rel));
+  const entryDoors = Array.isArray(contract.entry_doors)
+    ? contract.entry_doors.filter((g): g is string => typeof g === "string" && g.trim().length > 0)
+    : [];
+  const doorFiles = new Set<string>(graph.doors.map((d) => d.file));
+  const allFiles = Object.keys(graph.files).sort(cmpStr);
+
+  const prodAdj = new Map<string, string[]>();
+  const reachable = new Set<string>();
+  const queue: string[] = [];
+  const enqueue = (rel: string): void => {
+    if (!reachable.has(rel)) {
+      reachable.add(rel);
+      queue.push(rel);
+    }
+  };
+
+  for (const e of edges) {
+    if (!Object.hasOwn(graph.files, e.to) || isTestOnly(e.to)) continue;
+    if (Object.hasOwn(graph.files, e.from)) {
+      if (isTestOnly(e.from)) continue;
+      let next = prodAdj.get(e.from);
+      if (!next) {
+        next = [];
+        prodAdj.set(e.from, next);
+      }
+      next.push(e.to);
+    } else if (e.symbols.includes("<dir-symlink>") && e.fromLayer !== null && !orphanLayers.has(e.fromLayer)) {
+      const dirProbe = e.from ? `${e.from}/__dir__` : "__dir__";
+      if (!isTestOnly(dirProbe)) enqueue(e.to);
+    }
+  }
+
+  for (const rel of allFiles) {
+    if (isTestOnly(rel)) continue;
+    const info = graph.files[rel]!;
+    if (
+      (info.layer !== null && !orphanLayers.has(info.layer)) ||
+      doorFiles.has(rel) ||
+      info.doors.length > 0 ||
+      entryDoors.some((g) => matchGlob(rel, g))
+    ) {
+      enqueue(rel);
+    }
+  }
+
+  for (let head = 0; head < queue.length; head += 1) {
+    const cur = queue[head]!;
+    if (cur.endsWith(".py")) {
+      let dir = path.posix.dirname(cur);
+      while (dir && dir !== ".") {
+        const initRel = `${dir}/__init__.py`;
+        if (Object.hasOwn(graph.files, initRel) && !isTestOnly(initRel)) enqueue(initRel);
+        const parent = path.posix.dirname(dir);
+        if (parent === dir) break;
+        dir = parent;
+      }
+    }
+    const nexts = prodAdj.get(cur);
+    if (nexts) {
+      for (const nxt of nexts) enqueue(nxt);
+    }
+  }
+
+  for (const rel of allFiles) {
+    if (isTestOnly(rel) || path.posix.basename(rel) === "__init__.py") continue;
+    const info = graph.files[rel]!;
+    if (!info.layer || !orphanLayers.has(info.layer) || reachable.has(rel)) continue;
+    const exIdx = exOrphan.get(rel);
+    if (exIdx !== undefined) {
+      exOrphanUsed.add(exIdx);
+      continue;
+    }
+    const importers = Object.hasOwn(graph.usedBy, rel) ? graph.usedBy[rel]! : [];
+    const testImporters = importers.filter((imp) => isTestOnly(imp));
+    const fixNote = testImporters.length > 0
+      ? `Wire '${rel}' into production code (currently imported only by tests: ${testImporters.slice(0, 3).join(", ")}), mark it in entry_doors, or delete it.`
+      : `Wire '${rel}' into production code, mark it in entry_doors if dynamically loaded, or delete the unused module.`;
+    addV(
+      "orphan_module",
+      `${rel} (${info.layer}) is unreachable from any production entrypoint or non-checked layer | FIX: ${fixNote}`,
+    );
   }
 }
 

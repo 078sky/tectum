@@ -25,7 +25,7 @@ All schema validation is **fail-closed**: invalid types, unknown exception categ
 | `max_cycles_per_scc` | `integer > 0` | `256` | Validated by gate | Elementary-cycle enumeration cap per SCC before failing closed (`cycle`). |
 | `effects` | `EffectRule[]` | `[]` | No deletions or mutations; `forbidden_layers` non-shrinking | Bans specific imports or source regex patterns inside pure layers. |
 | `capabilities` | `Record<string, CapabilitySpec>` | `{}` | No deletions; `single_owner` & `owner_layer` locked | Declares architectural capability ownership IDs used by `@capability: <id>` tags. |
-| `entry_doors` | `string[]` | `[]` | Non-shrinking | File globs that must each carry a valid `@capability: <id>` tag (`capability_missing`). A glob matching 0 files fails `entry_door_zero_match`. |
+| `entry_doors` | `string[]` | `[]` | Non-shrinking (also non-growing once `hygiene.forbid_orphan_modules_layers` is active) | File globs that must each carry a valid `@capability: <id>` tag (`capability_missing`) and act as reachability roots for `forbid_orphan_modules_layers`. A glob matching 0 files fails `entry_door_zero_match`. |
 | `naming` | `NamingConfig` | `{}` | Lists/flags monotonic; `capability_id_regex` immutable | File, directory, function, docstring, capability-ID, and physical-unit naming rules. |
 | `public_api_boundary` | `PublicApiBoundary` | — | `module_root` immutable; types non-shrinking; globs non-growing | Restricts which files under a module root may expose public symbols and what types appear in their signatures. |
 | `extra_public_api_boundaries` | `PublicApiBoundary[]` | `[]` | Same per `module_root`; no deletions | Additional `public_api_boundary` entries for multi-package repos (unique `module_root` per entry). |
@@ -201,6 +201,7 @@ Array of regex guardrails over arbitrary repo files:
 | `forbid_empty_layers` | `boolean` | `false` | `layer_zero_match` | Fails if any declared layer matches 0 scanned files. |
 | `forbid_missing_literal_layer_globs` | `boolean` | `false` | `layer_glob_zero_match` | Fails if any non-wildcard literal glob in `layers[].globs` matches 0 files. |
 | `forbid_stored_static_var_layers` | `string[]` | `[]` | `stored_static_var` | Layer IDs forbidding mutable static/file-scope stored properties. |
+| `forbid_orphan_modules_layers` | `string[]` | `[]` | `orphan_module` | Layer IDs requiring every production module to be transitively reachable (via production imports/symlinks, excluding test-only files) from a non-checked layer, `entry_doors` match, or detected door in `graph.doors` (skips Python `__init__.py`). |
 
 ---
 
@@ -235,6 +236,7 @@ Each key holds an array of grandfathered exception objects. Unknown categories f
 | `function_clones` | `{ "file_a": "src/a.ts", "func_a": "fnA", "file_b": "src/b.ts", "func_b": "fnB" }` |
 | `duplicate_constants` | `{ "name": "MAX_RETRIES", "file": "src/b.ts" }` |
 | `single_writer` | `{ "name": "cacheStore", "file": "src/store.ts" }` (`"state"` is accepted as an alias for `"name"`) |
+| `orphan_modules` | `{ "file": "src/legacy.ts" }` (grandfathered unreachable module under `hygiene.forbid_orphan_modules_layers`) |
 
 ---
 
@@ -469,7 +471,8 @@ Whenever `.tectum/contract.json` changes in a commit, merge, push, or CI diff (`
     "forbid_sys_path_mutation": true,
     "forbid_hardcoded_user_paths": true,
     "forbid_broken_calls": true,
-    "forbid_empty_layers": true
+    "forbid_empty_layers": true,
+    "forbid_orphan_modules_layers": ["L0_Models", "L0_Core", "L1_Adapters"]
   },
   "hooks": {
     "protected_branches": ["main", "master"],
@@ -489,7 +492,8 @@ Whenever `.tectum/contract.json` changes in a commit, merge, push, or CI diff (`
     "type_duplicates": [],
     "function_clones": [],
     "duplicate_constants": [],
-    "single_writer": []
+    "single_writer": [],
+    "orphan_modules": []
   }
 }
 ```

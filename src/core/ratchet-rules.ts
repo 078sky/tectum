@@ -46,7 +46,7 @@ export const SECTION_SPECS: Readonly<Record<string, SectionSpec>> = {
   },
   hygiene: {
     nonShrink: [],
-    layerNonShrink: ["forbid_stored_static_var_layers", "forbid_inline_imports_layers"],
+    layerNonShrink: ["forbid_stored_static_var_layers", "forbid_inline_imports_layers", "forbid_orphan_modules_layers"],
     nonGrow: [],
     flags: [
       "forbid_empty_layers", "forbid_missing_literal_layer_globs", "forbid_silent_except",
@@ -114,6 +114,7 @@ function excKey(kind: string, entry: unknown): string {
   if (kind === "duplicate_constants" || kind === "single_writer") {
     return `${strictStr(entry.name ?? entry.state ?? "")}\0${strictStr(entry.file ?? "")}`;
   }
+  if (kind === "orphan_modules") return strictStr(entry.file ?? "");
   return sortedJson(entry);
 }
 
