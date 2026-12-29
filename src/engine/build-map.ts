@@ -1,15 +1,16 @@
 // @capability: engine.map
 /** Live unified GraphIR builder orchestrating language extractors, coupled wires, and optional disk cache. */
 
+import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 
 import {
   collectDirSymlinks,
   collectSourceFiles,
   isPlainObject,
+  readTectumVersion,
   realpathClosest,
   safeRepoBase,
   scanExtraCoupledFiles,
@@ -46,20 +47,27 @@ function setOwn<T>(obj: Record<string, T>, key: string, value: T): void {
   }
 }
 
-function readTectumVersion(): string {
-  const here = path.dirname(fileURLToPath(import.meta.url));
-  for (const rel of ["../../../package.json", "../../package.json"]) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(path.resolve(here, rel), "utf-8")) as { name?: string; version?: string };
-      if ((parsed.name === "@078sky/tectum" || parsed.name === "tectum") && typeof parsed.version === "string") return parsed.version;
-    } catch {
-      // allow-swallow probe next candidate path
-    }
-  }
-  return "0.1.1";
-}
-
 const TECTUM_VERSION = readTectumVersion();
+
+function listGitTrackedFiles(repoRoot: string): ReadonlySet<string> | undefined {
+  try {
+    const out = execFileSync("git", ["ls-files", "-z"], {
+      cwd: repoRoot,
+      encoding: "utf-8",
+      timeout: 3000,
+      maxBuffer: 32 * 1024 * 1024,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const tracked = new Set<string>();
+    for (const entry of out.split("\0")) {
+      if (entry) tracked.add(entry.replaceAll("\\", "/"));
+    }
+    return tracked;
+  } catch {
+    // allow-swallow non-git directory falls back to .gitignore-only filtering
+    return undefined;
+  }
+}
 
 function hashFileContent(h: crypto.Hash, label: string, absPath: string): void {
   try {
@@ -333,11 +341,14 @@ export function buildRepoGraph(
   opts: {
     readonly useCache?: boolean;
     readonly keepStripped?: boolean;
+    readonly respectGitIgnore?: boolean;
     readonly extractors?: readonly LanguageExtractor[];
   } = {},
 ): GraphIR {
   const rootAbs = path.resolve(repoRoot);
-  const relFiles = collectSourceFiles(rootAbs, contract);
+  const respectGitIgnore = opts.respectGitIgnore ?? true;
+  const trackedFiles = respectGitIgnore ? listGitTrackedFiles(rootAbs) : undefined;
+  const relFiles = collectSourceFiles(rootAbs, contract, { respectGitIgnore, ...(trackedFiles ? { trackedFiles } : {}) });
   const useCache = opts.useCache ?? false;
   const keepStripped = opts.keepStripped ?? false;
   const activeExtractors = opts.extractors ? [...opts.extractors] : extractorsForContract(contract);

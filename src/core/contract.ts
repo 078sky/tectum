@@ -3,7 +3,9 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
+import { isRelativeEscape, safeRepoBase, walkRepoFilesSafe } from "./contract-fs.ts";
 import { globHasTraversal, matchGlob } from "./glob.ts";
 import type { JsonObject } from "./ir.ts";
 
@@ -18,7 +20,6 @@ export {
   findUnscannedSourceDirs,
   realpathClosest,
   safeRepoBase,
-  scanExtraCoupledFiles,
   symlinkTargetRel,
   walkRepoFilesSafe,
 } from "./contract-fs.ts";
@@ -349,4 +350,110 @@ export function strippedLayersForContract(contract: JsonObject): ReadonlySet<str
     }
   }
   return layers.size > 0 ? layers : null;
+}
+
+const GENERIC_COUPLED_RE = /(?:^|\s)(?:#|\/\/)\s*COUPLED:\s*(.*)$/;
+
+/** Read the installed `@078sky/tectum` package version from package.json with a deterministic fallback. */
+export function readTectumVersion(): string {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  for (const rel of ["../../../package.json", "../../package.json"]) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(path.resolve(here, rel), "utf-8")) as { name?: string; version?: string };
+      if ((parsed.name === "@078sky/tectum" || parsed.name === "tectum") && typeof parsed.version === "string") return parsed.version;
+    } catch {
+      // allow-swallow probe next candidate path
+    }
+  }
+  return "0.1.2";
+}
+
+function stripNonCommentStrings(src: string): string {
+  const out: string[] = [];
+  let i = 0;
+  while (i < src.length) {
+    const ch = src[i]!;
+    const nx = src[i + 1] ?? "";
+    if (ch === "#" || (ch === "/" && nx === "/")) {
+      const nl = src.indexOf("\n", i);
+      const end = nl === -1 ? src.length : nl;
+      out.push(src.slice(i, end));
+      i = end;
+      continue;
+    }
+    if ((ch === '"' || ch === "'") && nx === ch && (src[i + 2] ?? "") === ch) {
+      const q3 = ch.repeat(3);
+      out.push("   ");
+      i += 3;
+      while (i < src.length && src.slice(i, i + 3) !== q3) {
+        if (src[i] === "\\" && i + 1 < src.length) { out.push(src[i + 1] === "\n" ? " \n" : "  "); i += 2; continue; }
+        out.push(src[i] === "\n" ? "\n" : " ");
+        i += 1;
+      }
+      if (src.slice(i, i + 3) === q3) { out.push("   "); i += 3; }
+      continue;
+    }
+    if (ch === '"' || ch === "`" || (ch === "'" && (i === 0 || !/[A-Za-z0-9_]/.test(src[i - 1]!)))) {
+      out.push(" ");
+      i += 1;
+      while (i < src.length) {
+        const c = src[i]!;
+        if (c === "\\" && i + 1 < src.length) { out.push(src[i + 1] === "\n" ? " \n" : "  "); i += 2; continue; }
+        if (c === "\n" && ch !== "`") { out.push("\n"); i += 1; break; }
+        out.push(c === "\n" ? "\n" : " ");
+        i += 1;
+        if (c === ch) break;
+      }
+      continue;
+    }
+    out.push(ch);
+    i += 1;
+  }
+  return out.join("");
+}
+
+export function scanExtraCoupledFiles(repoRoot: string, contract: JsonObject): { readonly file: string; readonly line: number; readonly id: string }[] {
+  const rawExtra = contract.coupled_extra_globs ?? [];
+  if (!Array.isArray(rawExtra)) return [];
+  const rootAbs = path.resolve(repoRoot);
+  const rootReal = fs.existsSync(rootAbs) ? fs.realpathSync(rootAbs) : rootAbs;
+  const seen = new Set<string>();
+  const hits: { readonly file: string; readonly line: number; readonly id: string }[] = [];
+
+  for (const g of rawExtra) {
+    if (typeof g !== "string" || !g.trim() || g.startsWith("/") || g.startsWith("\\") || path.isAbsolute(g) || globHasTraversal(g)) {
+      continue;
+    }
+    const normG = g.replaceAll("\\", "/");
+    const wildIdx = normG.search(/[*?[\]]/);
+    let prefix = "";
+    if (wildIdx === -1) {
+      prefix = normG.replace(/\/+$/, "");
+    } else {
+      const before = normG.slice(0, wildIdx);
+      const lastSlash = before.lastIndexOf("/");
+      prefix = lastSlash === -1 ? "" : before.slice(0, lastSlash);
+    }
+    const base = prefix ? safeRepoBase(rootAbs, prefix) : rootAbs;
+    if (!base || !fs.existsSync(base)) continue;
+    const st = fs.statSync(base);
+    const cands: string[] = [];
+    if (st.isFile()) cands.push(base);
+    else if (st.isDirectory()) walkRepoFilesSafe(rootReal, base, cands);
+    for (const p of cands) {
+      if (seen.has(p)) continue;
+      const rel = path.relative(rootAbs, p).replaceAll("\\", "/");
+      if (!rel || isRelativeEscape(rel) || !matchGlob(rel, g)) continue;
+      seen.add(p);
+      const lines = stripNonCommentStrings(fs.readFileSync(p, "utf-8")).split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const m = GENERIC_COUPLED_RE.exec(lines[i] ?? "");
+        if (m) {
+          const cid = (m[1] ?? "").trim().split(/\s+/)[0] ?? "";
+          hits.push({ file: rel, line: i + 1, id: cid });
+        }
+      }
+    }
+  }
+  return hits;
 }

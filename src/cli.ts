@@ -7,7 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
-import { DEFAULT_CONTRACT_REL, findRepoRoot, getHooksConfig, loadContract } from "./core/contract.ts";
+import { DEFAULT_CONTRACT_REL, findRepoRoot, getHooksConfig, loadContract, readTectumVersion } from "./core/contract.ts";
 import { globHasTraversal } from "./core/glob.ts";
 import type { JsonObject } from "./core/ir.ts";
 import { buildBaselinePayload, DEFAULT_BASELINE_REL } from "./core/ratchet.ts";
@@ -31,12 +31,13 @@ const CLI_HELP = [
   "",
   "Commands:",
   "  init         Scaffold .tectum/contract.json, .githooks/*, .agents/hooks.json, AGENTS.md",
-  "               Options: --lang <typescript|python|both> --src-root <path> --strict --install-hooks --force --root <dir>",
+  "               Options: --lang <typescript|python|both> --src-root <path> --no-tests --no-baseline --strict --install-hooks --force --root <dir>",
   "  compact      Render compact architecture & hub map (alias: map)",
   "  area <topic> Render focused area card (matching files, exports, callers)",
   "  flow [q]     Render dataflow map (entry doors, typed call pipelines, loop-I/O, state R/W)",
   "  catalog      Render capability & symbol catalog summary",
   "  check        Evaluate .tectum/contract.json deterministically (exit 0 iff 0 violations)",
+  "               Options: --no-baseline",
   "               Shared options: --root <dir> --contract <file> --no-cache --json",
   "  git-guard    Git/CI guard: <pre-commit|pre-merge-commit|pre-push|verify-range|ci-diff|stamp-write|stamp-status>",
   "  agent-guard  PreToolUse hook guard (reads JSON from stdin; --format <auto|claude|cursor>)",
@@ -68,20 +69,6 @@ const AGENT_GUARD_HELP = [
 
 function hasHelpFlag(args: readonly string[]): boolean {
   return args.includes("-h") || args.includes("--help");
-}
-
-function readPackageVersion(): string {
-  const here = path.dirname(fileURLToPath(import.meta.url));
-  for (const rel of ["../../package.json", "../package.json"]) {
-    const p = path.resolve(here, rel);
-    try {
-      const parsed = JSON.parse(fs.readFileSync(p, "utf-8")) as { name?: string; version?: string };
-      if ((parsed.name === "@078sky/tectum" || parsed.name === "tectum") && typeof parsed.version === "string") return parsed.version;
-    } catch {
-      // allow-swallow probe next candidate path
-    }
-  }
-  return "0.1.1";
 }
 
 function resolveGitRepoRoot(rootOpt?: string): { readonly root: string | null; readonly err: string | null } {
@@ -154,8 +141,16 @@ function runGitGuardCli(rawArgs: readonly string[]): number {
     return 0;
   }
   if (sub === "verify-range" || sub === "ci-diff") {
-    const baseSha = typeof v.base === "string" ? v.base : null;
-    const headSha = typeof v.head === "string" ? v.head : "HEAD";
+    if (typeof v.base === "string" && !v.base.trim()) {
+      console.error("[tectum-guard] --base must be a non-empty git ref/SHA (fail-closed)");
+      return 2;
+    }
+    if (typeof v.head === "string" && !v.head.trim()) {
+      console.error("[tectum-guard] --head must be a non-empty git ref/SHA (fail-closed)");
+      return 2;
+    }
+    const baseSha = typeof v.base === "string" ? v.base.trim() : null;
+    const headSha = typeof v.head === "string" ? v.head.trim() : "HEAD";
     const errs = verifyCommitRange(repoRoot, baseSha, headSha);
     if (errs.length > 0) { for (const e of errs) console.error(`[tectum-guard] ${e}`); return 1; }
     return 0;
@@ -496,7 +491,7 @@ export function runCli(argv: readonly string[]): number {
   const cmd = argv[0];
   const rest = argv.slice(1);
   if (cmd === "-v" || cmd === "--version") {
-    console.log(`tectum ${readPackageVersion()}`);
+    console.log(`tectum ${readTectumVersion()}`);
     return 0;
   }
   if (!cmd || cmd === "-h" || cmd === "--help") {

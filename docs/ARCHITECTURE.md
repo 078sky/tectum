@@ -5,15 +5,15 @@ Tectum enforces a strict 5-tier (6-layer) DAG on itself via [`.tectum/contract.j
 ```text
 L4_CLI          src/cli.ts, src/index.ts
                   │
-                  ├──► L3_Guards     src/guards/{agent-guard,git-guard,git-guard-diff,stamp-store}.ts
+                  ├──► L3_Guards     src/guards/{agent-guard,agent-guard-git,git-guard,git-guard-diff,stamp-store}.ts
                   ├──► L3_Templates  src/templates/scaffold.ts
                   ▼
-L2_Engine       src/engine/{build-map,cache-schema,gate,gate-checks,naming-checks,quality-checks,broken-calls,py-reexports,views,views-area}.ts
+L2_Engine       src/engine/{build-map,cache-schema,baseline-reconcile,gate,gate-checks,naming-checks,quality-checks,broken-calls,py-reexports,views,views-area,views-query}.ts
                   │
                   ▼
 L1_Extractors   src/extractors/{protocol,registry}.ts
                 src/extractors/languages/*   (isolated_siblings!)
-                  ├── typescript/{index,program,symbols,dataflow,hygiene,comments,ast-utils}.ts
+                  ├── typescript/{index,program,symbols,dataflow,hygiene,comments,ast-utils,cjs-exports,effects,ts-cache,ts-lightweight}.ts
                   └── python/{index,dataflow}.ts + stdlib AST bridge:
                       {ast-bridge,_py_parser,_py_types,_py_calls,_py_dataflow,_py_hygiene,_py_strip}.py
                   │
@@ -27,8 +27,8 @@ L0_Core         src/core/{ir,glob,graph,dedup,contract,contract-fs,ratchet,ratch
 ## Key Invariants
 
 - **Zero external dependencies in `L0_Core`:** Unified `GraphIR` types, POSIX glob matching, iterative Tarjan SCC + Johnson cycle enumeration, shingle/type/constant dedup, fail-closed contract loading and safe symlink-aware FS walking (`contract.ts`, `contract-fs.ts`), and the modular anti-weakening ratchet (`ratchet.ts`, `ratchet-layers.ts`, `ratchet-rules.ts`) all run in pure TypeScript with `0` third-party dependencies.
-- **Isolated Language Adapters (`isolated_siblings`):** `src/extractors/languages/typescript/` (TypeScript Compiler API) and `src/extractors/languages/python/` (chunked-batch `python3` stdlib `ast` bridge) cannot import each other; both emit the unified `GraphIR` schema.
-- **Modular Engine & Guards:** Contract evaluation (`gate.ts`, `gate-checks.ts`, `naming-checks.ts`, `quality-checks.ts`, `broken-calls.ts`), budgeted map views (`views.ts`, `views-area.ts`), and git/agent guards (`git-guard.ts`, `git-guard-diff.ts`, `stamp-store.ts`, `agent-guard.ts`) are split along cohesive responsibilities to keep every module readable under `max_file_loc: 700`, `max_function_loc: 150`, and `max_dir_files: 15`.
+- **Isolated Language Adapters (`isolated_siblings`):** `src/extractors/languages/typescript/` (TypeScript Compiler API + sharded incremental AST cache) and `src/extractors/languages/python/` (chunked-batch `python3` stdlib `ast` bridge) cannot import each other; both emit the unified `GraphIR` schema.
+- **Modular Engine & Guards:** Contract evaluation (`gate.ts`, `gate-checks.ts`, `naming-checks.ts`, `quality-checks.ts`, `broken-calls.ts`, `baseline-reconcile.ts`), budgeted map views (`views.ts`, `views-area.ts`, `views-query.ts`), and git/agent guards (`git-guard.ts`, `git-guard-diff.ts`, `stamp-store.ts`, `agent-guard.ts`, `agent-guard-git.ts`) are split along cohesive responsibilities to keep every module readable under `max_file_loc: 700`, `max_function_loc: 150`, and `max_dir_files: 15`.
 - **Programmatic Extensibility:** `buildRepoGraph()` and `evaluateContract()` accept an optional `extractors?: readonly LanguageExtractor[]` parameter so external callers can plug in custom extractors without modifying the built-in registry.
 - **Optional Lean 4 Formal-Verification Prototype:** [`experiments/lean4-ratchet/`](../experiments/lean4-ratchet/README.md) contains a standalone 0-`sorry` Lean 4 model of 5 core ratchet monotonicity properties plus a local differential oracle (`tests/ratchet-drt.test.ts` runs 1,000 randomized contract diffs when Lean is built locally and skips cleanly in default CI).
 

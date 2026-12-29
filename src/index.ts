@@ -58,10 +58,14 @@ export {
   type Violation,
 } from "./core/ir.ts";
 export {
+  buildBaselinePayload,
   checkAppendOnlyLedger,
+  checkBaselineRatchet,
   checkContractRatchet,
   checkIsolatedFileCommit,
   checkMergeLedgerPreservation,
+  DEFAULT_BASELINE_REL,
+  parseBaselineJson,
 } from "./core/ratchet.ts";
 export { buildRepoGraph } from "./engine/build-map.ts";
 export { evaluateContract } from "./engine/gate.ts";

@@ -47,6 +47,7 @@ export { runGit, verifyCommitRange };
 
 const GOVERNANCE_GLOBS = [".tectum/**", ".githooks/**", ".agents/**", ".claude/**", ".cursor/**", ".github/**"] as const;
 const CONFIG_RESOLUTION_GLOBS = [
+  ".gitignore", "**/.gitignore",
   "tsconfig.json", "tsconfig.*.json", "**/tsconfig.json", "**/tsconfig.*.json",
   "jsconfig.json", "package.json", "**/package.json",
 ] as const;
@@ -180,7 +181,7 @@ export function stampWrite(
   }
 }
 
-function runArchGate(repo: string, requireContract = false): string[] {
+function runArchGate(repo: string, requireContract = false, respectGitIgnore = true): string[] {
   const cpath = path.join(repo, DEFAULT_CONTRACT_REL);
   if (!fs.existsSync(cpath)) return requireContract ? [`arch_gate [contract]: ${DEFAULT_CONTRACT_REL} missing after materialization (fail-closed)`] : [];
   let contract: JsonObject;
@@ -189,7 +190,7 @@ function runArchGate(repo: string, requireContract = false): string[] {
   } catch (exc) {
     return [`arch_gate [contract]: failed to load ${DEFAULT_CONTRACT_REL} (fail-closed): ${String(exc)}`];
   }
-  const res = evaluateContract(repo, contract, { useCache: false });
+  const res = evaluateContract(repo, contract, { useCache: false, respectGitIgnore });
   return res.ok ? [] : res.violations.slice(0, 20).map((v) => `arch_gate [${v.rule}]: ${v.detail}`);
 }
 
@@ -208,7 +209,7 @@ function runArchGateOnTreeOrCommit(repo: string, treeish: string): string[] {
     if (rt.status !== 0) return [`arch_gate: failed to read-tree ${treeish.slice(0, 7)} (fail-closed): ${rt.stderr.trim()}`];
     const co = runGit(repo, [`--git-dir=${gitDir}`, `--work-tree=${exDir}`, "checkout-index", "-a", "-f"], false, env);
     if (co.status !== 0) return [`arch_gate: failed to checkout-index ${treeish.slice(0, 7)} (fail-closed): ${co.stderr.trim()}`];
-    return runArchGate(subPrefix ? path.join(exDir, subPrefix) : exDir, true);
+    return runArchGate(subPrefix ? path.join(exDir, subPrefix) : exDir, true, false);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

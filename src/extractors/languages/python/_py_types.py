@@ -99,10 +99,6 @@ def is_type_checking_guard(test: ast.expr, tc_names: set[str], typing_aliases: s
     return False
 
 
-def is_any_ann(ann: ast.AST | None) -> bool:
-    return (isinstance(ann, ast.Name) and ann.id == "Any") or (isinstance(ann, ast.Attribute) and ann.attr == "Any")
-
-
 def is_untyped_dict(ann: ast.AST | None, _depth: int = 0, _in_dict: bool = False) -> bool:
     """Detect untyped dict/Mapping annotations (and Any inside dict/Mapping values), safely handling forward-ref strings and deep unions."""
     if ann is None or _depth > 64:

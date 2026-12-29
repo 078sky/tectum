@@ -4,7 +4,7 @@
 import path from "node:path";
 
 import { DEFAULT_CAP_ID_REGEX, isPlainObject } from "../core/contract.ts";
-import { globHasTraversal, matchGlob, normalizeScalarType, normGlobKey, splitIdentifierWords } from "../core/glob.ts";
+import { globHasTraversal, isTestFilePath, matchGlob, normalizeScalarType, normGlobKey, splitIdentifierWords } from "../core/glob.ts";
 import { cmpStr } from "../core/graph.ts";
 import type { GraphIR, JsonObject } from "../core/ir.ts";
 
@@ -98,6 +98,7 @@ export function checkNamingAndCapabilities(
   exNamingMap: ReadonlyMap<string, number>,
   exNamingUsed: Set<number>,
   addV: (rule: string, detail: string) => void,
+  isTestOnlyFile?: (rel: string) => boolean,
 ): void {
   const rawNaming = "naming" in contract ? contract.naming : {};
   let naming: JsonObject = {};
@@ -143,40 +144,43 @@ export function checkNamingAndCapabilities(
 
   for (const rel of Object.keys(graph.files).sort(cmpStr)) {
     const info = graph.files[rel]!;
-    const base = path.posix.basename(rel);
-    const stem = path.posix.basename(base, path.posix.extname(base));
-    const parentDir = path.posix.dirname(rel);
-    if (bannedStems.has(stem) || bannedSufs.some((s) => s.length > 0 && stem.endsWith(s))) {
-      if (!matchNamingExc(exNamingMap, exNamingUsed, "banned_file_stem", rel)) {
-        addV("naming", `${rel} uses banned generic file stem/suffix '${stem}' | FIX: Rename file after its concrete domain responsibility.`);
+    const testOnly = isTestOnlyFile ? isTestOnlyFile(rel) : isTestFilePath(rel);
+    if (!testOnly) {
+      const base = path.posix.basename(rel);
+      const stem = path.posix.basename(base, path.posix.extname(base));
+      const parentDir = path.posix.dirname(rel);
+      if (bannedStems.has(stem) || bannedSufs.some((s) => s.length > 0 && stem.endsWith(s))) {
+        if (!matchNamingExc(exNamingMap, exNamingUsed, "banned_file_stem", rel)) {
+          addV("naming", `${rel} uses banned generic file stem/suffix '${stem}' | FIX: Rename file after its concrete domain responsibility.`);
+        }
       }
-    }
-    for (const [nd, allowedSufs] of enforcedDirs) {
-      if (parentDir === nd || parentDir.startsWith(`${nd}/`)) {
-        if (!allowedSufs.some((s) => stem.endsWith(s))) {
-          if (!matchNamingExc(exNamingMap, exNamingUsed, "dir_suffix", rel)) {
-            addV("naming", `${rel} stem '${stem}' under '${nd}' must end with one of ${JSON.stringify(allowedSufs)}`);
+      for (const [nd, allowedSufs] of enforcedDirs) {
+        if (parentDir === nd || parentDir.startsWith(`${nd}/`)) {
+          if (!allowedSufs.some((s) => stem.endsWith(s))) {
+            if (!matchNamingExc(exNamingMap, exNamingUsed, "dir_suffix", rel)) {
+              addV("naming", `${rel} stem '${stem}' under '${nd}' must end with one of ${JSON.stringify(allowedSufs)}`);
+            }
           }
+          break;
         }
-        break;
       }
-    }
-    if (unitRule?.dirs.some((d) => rel.startsWith(d))) {
-      for (const prop of info.typeStoredProps) {
-        const effTy = prop.type;
-        if (prop.inLocalType || !effTy || effTy === "<inferred>" || !unitRule.types.has(normalizeScalarType(effTy))) continue;
-        const pname = prop.name;
-        const pwords = splitIdentifierWords(pname).map((w) => w.toLowerCase());
-        const lastW = pwords[pwords.length - 1] ?? "";
-        if (unitRule.sufsLow.has(pname.toLowerCase()) || unitRule.sufs.some((s) => pname.endsWith(s)) || unitRule.sufsLow.has(lastW)) {
-          continue;
-        }
-        const matchesStem = unitRule.stems.some(
-          (sw) => pwords.length >= sw.length && sw.every((w, i) => pwords[pwords.length - sw.length + i] === w),
-        );
-        if (unitRule.exact.has(pname.toLowerCase()) || matchesStem) {
-          if (!matchNamingExc(exNamingMap, exNamingUsed, "physical_unit_suffix", rel, pname)) {
-            addV("naming", `${rel}:${prop.line} physical/budget field '${pname}: ${effTy}' must end with an explicit unit suffix (${unitRule.sufs.slice(0, 8).join(", ")})`);
+      if (unitRule?.dirs.some((d) => rel.startsWith(d))) {
+        for (const prop of info.typeStoredProps) {
+          const effTy = prop.type;
+          if (prop.inLocalType || !effTy || effTy === "<inferred>" || !unitRule.types.has(normalizeScalarType(effTy))) continue;
+          const pname = prop.name;
+          const pwords = splitIdentifierWords(pname).map((w) => w.toLowerCase());
+          const lastW = pwords[pwords.length - 1] ?? "";
+          if (unitRule.sufsLow.has(pname.toLowerCase()) || unitRule.sufs.some((s) => pname.endsWith(s)) || unitRule.sufsLow.has(lastW)) {
+            continue;
+          }
+          const matchesStem = unitRule.stems.some(
+            (sw) => pwords.length >= sw.length && sw.every((w, i) => pwords[pwords.length - sw.length + i] === w),
+          );
+          if (unitRule.exact.has(pname.toLowerCase()) || matchesStem) {
+            if (!matchNamingExc(exNamingMap, exNamingUsed, "physical_unit_suffix", rel, pname)) {
+              addV("naming", `${rel}:${prop.line} physical/budget field '${pname}: ${effTy}' must end with an explicit unit suffix (${unitRule.sufs.slice(0, 8).join(", ")})`);
+            }
           }
         }
       }
@@ -199,7 +203,7 @@ export function checkNamingAndCapabilities(
         addV("naming", `${rel}:${cp.line} invalid/empty COUPLED id '${cp.id}'`);
       }
     }
-    if (reqDocs) {
+    if (!testOnly && reqDocs) {
       for (const t of info.types) {
         if (t.topLevel && t.access === "public" && !t.doc && !(info.language === "python" && t.kind === "type")) {
           if (!matchNamingExc(exNamingMap, exNamingUsed, "missing_docstring", rel, t.name)) {
@@ -215,7 +219,7 @@ export function checkNamingAndCapabilities(
         }
       }
     }
-    if (bannedFnNames.size > 0 || bannedFnPrefs.length > 0) {
+    if (!testOnly && (bannedFnNames.size > 0 || bannedFnPrefs.length > 0)) {
       for (const fn of info.functions) {
         if (!(fn.topLevel && fn.access === "public")) continue;
         const low = fn.name.toLowerCase();
