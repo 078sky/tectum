@@ -24,7 +24,7 @@ import { buildRepoGraph } from "./build-map.ts";
 import { checkEffectRules, checkLayerCycles, checkLayerEdges, reconcileTruncatedSccs } from "./gate-checks.ts";
 import { checkNamingAndCapabilities } from "./naming-checks.ts";
 import { collectPythonStarReexportedDecls, isPythonNonTypeConstAlias } from "./py-reexports.ts";
-import { checkDataBoundaries, checkDedupRules, checkHygieneAndFunctionCaps, checkStructuralHygiene } from "./quality-checks.ts";
+import { checkDataBoundaries, checkDedupRules, checkHygieneAndFunctionCaps, checkOrphanModules, checkStructuralHygiene } from "./quality-checks.ts";
 
 function ownGet<T>(rec: Readonly<Record<string, T>>, key: string): T | undefined {
   return Object.hasOwn(rec, key) ? rec[key] : undefined;
@@ -352,6 +352,11 @@ function indexExceptions(
     if (typeof nm === "string" && typeof e.file === "string") exSwMap.set(`${nm}\0${e.file}`, i);
     else addV("contract_schema", `exceptions.single_writer[${i}] requires string 'name'/'state' and 'file' (fail-closed)`);
   });
+  const exOrphanList = exceptionLists.orphan_modules ?? [], exOrphanUsed = new Set<number>(), exOrphanMap = new Map<string, number>();
+  exOrphanList.forEach((e, i) => {
+    if (typeof e.file === "string" && e.file.trim().length > 0) exOrphanMap.set(e.file, i);
+    else addV("contract_schema", `exceptions.orphan_modules[${i}] requires string 'file' (fail-closed)`);
+  });
   return {
     exLayerList, exLayerUsed, exLayerMap,
     exCycleList, exCycleUsed, exCycleByKey,
@@ -362,6 +367,7 @@ function indexExceptions(
     exFcloneList, exFcloneUsed, exFcloneMap,
     exDconstList, exDconstUsed, exDconstMap,
     exSwList, exSwUsed, exSwMap,
+    exOrphanList, exOrphanUsed, exOrphanMap,
   };
 }
 
@@ -409,8 +415,9 @@ export function evaluateContract(
     if (info.layer === null) addV("unassigned_file", `${rel} matches no layer in contract.layers | FIX: Place under (${layerIdsStr}).`);
   }
   const symlinkEdges = collectSymlinkViolationsAndEdges(repoRoot, graph, contract, indexedRoots, addV);
+  const allEdges = [...graph.edges, ...symlinkEdges];
 
-  const { adjAll, adjVal } = checkLayerEdges([...graph.edges, ...symlinkEdges], layerAllow, isolatedGlobs, ex.exLayerMap, ex.exLayerUsed, addV);
+  const { adjAll, adjVal } = checkLayerEdges(allEdges, layerAllow, isolatedGlobs, ex.exLayerMap, ex.exLayerUsed, addV);
   checkEffectRules(graph, "effects" in contract ? contract.effects : [], new Set(layerAllow.keys()), ex.exEffectList, ex.exEffectMap, ex.exEffectUsed, addV);
   const truncatedSccs: TruncatedScc[] = [];
   checkLayerCycles(
@@ -425,6 +432,7 @@ export function evaluateContract(
   checkManifestRules(repoRoot, contract, addV);
   checkHygieneAndFunctionCaps(graph, contract, addV, isTestOnlyFile);
   checkStructuralHygiene(graph, contract, addV, isTestOnlyFile);
+  checkOrphanModules(graph, allEdges, contract, ex.exOrphanMap, ex.exOrphanUsed, addV, isTestOnlyFile);
   checkDataBoundaries(graph, contract, ex.exSwMap, ex.exSwUsed, addV, isTestOnlyFile);
   checkDedupRules(
     graph, contract, layerRank,
@@ -442,6 +450,7 @@ export function evaluateContract(
     ["exceptions.function_clones", ex.exFcloneList, ex.exFcloneUsed],
     ["exceptions.duplicate_constants", ex.exDconstList, ex.exDconstUsed],
     ["exceptions.single_writer", ex.exSwList, ex.exSwUsed],
+    ["exceptions.orphan_modules", ex.exOrphanList, ex.exOrphanUsed],
   ] as const) {
     lst.forEach((e, i) => {
       if (!used.has(i)) addV("stale_exception", `${label}[${i}] matches 0 violations — delete it: ${JSON.stringify(e)}`);
@@ -475,7 +484,7 @@ export function evaluateContract(
     debtCounts: {
       layer_edges: ex.exLayerUsed.size, cycles: ex.exCycleUsed.size, effects: ex.exEffectUsed.size,
       naming: ex.exNamingUsed.size, type_duplicates: ex.exTdupUsed.size, function_clones: ex.exFcloneUsed.size,
-      duplicate_constants: ex.exDconstUsed.size, single_writer: ex.exSwUsed.size,
+      duplicate_constants: ex.exDconstUsed.size, single_writer: ex.exSwUsed.size, orphan_modules: ex.exOrphanUsed.size,
     },
     violations: finalViolations,
   };

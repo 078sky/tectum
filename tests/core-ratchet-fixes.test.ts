@@ -210,7 +210,7 @@ test("ratchet globs: allows valid root catch-all globs (**, **/*.ts, **/*.py) on
   }
 });
 
-test("ratchet partitions: expands validParts across all 7 layer-scoped lists/maps and supports partitioning Tectum's L0_Core", () => {
+test("ratchet partitions: expands validParts across all 8 layer-scoped lists/maps and supports partitioning Tectum's L0_Core", () => {
   // Exact 19b934cf #3 bypass reproducer across all layer-scoped fields.
   const oldC = {
     layers: [{ id: "L0", rank: 0, globs: ["src/core/**"], allow: [] }],
@@ -223,6 +223,7 @@ test("ratchet partitions: expands validParts across all 7 layer-scoped lists/map
       layer_max_file_loc: { L0: 200 },
       forbid_stored_static_var_layers: ["L0"],
       forbid_inline_imports_layers: ["L0"],
+      forbid_orphan_modules_layers: ["L0"],
     },
   };
   const staleBypass = {
@@ -239,6 +240,7 @@ test("ratchet partitions: expands validParts across all 7 layer-scoped lists/map
       layer_max_file_loc: { L0: 200 },
       forbid_stored_static_var_layers: ["L0"],
       forbid_inline_imports_layers: ["L0"],
+      forbid_orphan_modules_layers: ["L0"],
     },
   };
   const errs = ratchet(oldC, staleBypass);
@@ -247,10 +249,11 @@ test("ratchet partitions: expands validParts across all 7 layer-scoped lists/map
   assert.ok(errs.some((e) => e.includes("data_boundaries['model_layers']") && e.includes("L0")));
   assert.ok(errs.some((e) => e.includes("hygiene['forbid_stored_static_var_layers']") && e.includes("L0_a")));
   assert.ok(errs.some((e) => e.includes("hygiene['forbid_inline_imports_layers']") && e.includes("L0_a")));
+  assert.ok(errs.some((e) => e.includes("hygiene['forbid_orphan_modules_layers']") && e.includes("L0_a")));
   assert.ok(errs.some((e) => e.includes("hygiene.layer_max_function_loc['L0_a']") && e.includes("50 -> 200")));
   assert.ok(errs.some((e) => e.includes("hygiene.layer_max_file_loc['L0_a']") && e.includes("200 -> undefined")));
 
-  // Cleanly migrated partition passes all 7 fields (including tightening model_layers to subset ["L0_a"]).
+  // Cleanly migrated partition passes all 8 fields (including tightening model_layers to subset ["L0_a"]).
   const cleanPart = {
     layers: [
       { id: "L0_a", rank: 0, globs: ["src/core/a/**"], allow: [] },
@@ -265,6 +268,7 @@ test("ratchet partitions: expands validParts across all 7 layer-scoped lists/map
       layer_max_file_loc: { L0_a: 200, L0_b: 180 },
       forbid_stored_static_var_layers: ["L0_a", "L0_b"],
       forbid_inline_imports_layers: ["L0_a", "L0_b"],
+      forbid_orphan_modules_layers: ["L0_a", "L0_b"],
     },
   };
   assert.deepEqual(ratchet(oldC, cleanPart), []);
@@ -294,6 +298,9 @@ test("ratchet partitions: expands validParts across all 7 layer-scoped lists/map
   }
   const hyg = tectumNext.hygiene as Record<string, unknown>;
   hyg.forbid_inline_imports_layers = (hyg.forbid_inline_imports_layers as string[]).flatMap((x) =>
+    x === "L0_Core" ? ["L0_Core_Base", "L0_Core_Logic"] : [x],
+  );
+  hyg.forbid_orphan_modules_layers = (hyg.forbid_orphan_modules_layers as string[]).flatMap((x) =>
     x === "L0_Core" ? ["L0_Core_Base", "L0_Core_Logic"] : [x],
   );
   assert.deepEqual(checkContractRatchet(tectumTxt, JSON.stringify(tectumNext)), []);

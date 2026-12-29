@@ -45,6 +45,7 @@ export const KNOWN_EXCEPTION_KINDS = new Set([
   "function_clones",
   "duplicate_constants",
   "single_writer",
+  "orphan_modules",
 ]);
 
 export interface HooksConfig {

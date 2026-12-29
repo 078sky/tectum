@@ -139,6 +139,17 @@ function checkHooksHygieneAndCaps(
   }
   const oldHh = isPlainObject(oldData.hygiene) ? oldData.hygiene : null;
   const newHh = isPlainObject(newData.hygiene) ? newData.hygiene : null;
+  if (oldHh && Array.isArray(oldHh.forbid_orphan_modules_layers) && oldHh.forbid_orphan_modules_layers.length > 0) {
+    errs.push(
+      ...checkListBound(
+        "'entry_doors'",
+        Array.isArray(oldData.entry_doors) ? oldData.entry_doors : [],
+        newData.entry_doors,
+        cpath,
+        true,
+      ),
+    );
+  }
   if (oldHh && newHh) {
     const oldCaps = isPlainObject(oldHh.legacy_function_loc_caps) ? oldHh.legacy_function_loc_caps : {};
     if (isPlainObject(newHh.legacy_function_loc_caps)) {

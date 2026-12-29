@@ -389,6 +389,7 @@ function defaultContractForLanguages(
       function_clones: [],
       duplicate_constants: [],
       single_writer: [],
+      orphan_modules: [],
     },
   };
 }
