@@ -240,6 +240,6 @@ npm ci
 npm run check   # typecheck (strict + unused) + biome lint + knip + py_compile + build + self-dogfood (0 violations) + tests
 ```
 
-Third-party dev linters (`@biomejs/biome`, `knip`) live **strictly in `devDependencies`** and CI — the published npm package (`dist/src/`, `README.md`, `LICENSE`, `~176 kB`) ships with a single runtime dependency (`typescript`) and zero linter bloat. The published CLI runs on `Node >= 20` (smoke-tested in CI); running the TypeScript test suite (`npm test` / `npm run check`) requires `Node >= 22.18` (Node 24 recommended; see `.nvmrc`).
+Third-party dev linters (`@biomejs/biome`, `knip`) live **strictly in `devDependencies`** and CI — the published npm package (`dist/src/`, `README.md`, `LICENSE`, `~226 kB`) ships with a single runtime dependency (`typescript`) and zero linter bloat. The published CLI runs on `Node >= 20` (smoke-tested in CI); running the TypeScript test suite (`npm test` / `npm run check`) requires `Node >= 22.18` (Node 24 recommended; see `.nvmrc`).
 
 **Documentation:** [Contract Reference (`docs/CONTRACT.md`)](https://github.com/078sky/tectum/blob/main/docs/CONTRACT.md) · [Architecture (`docs/ARCHITECTURE.md`)](https://github.com/078sky/tectum/blob/main/docs/ARCHITECTURE.md) · [Contributing (`CONTRIBUTING.md`)](https://github.com/078sky/tectum/blob/main/CONTRIBUTING.md) · [Agent Skill (`SKILL.md`)](https://github.com/078sky/tectum/blob/main/SKILL.md) · [Protocol (`docs/PROTOCOL.md`)](https://github.com/078sky/tectum/blob/main/docs/PROTOCOL.md)

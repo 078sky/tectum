@@ -505,7 +505,7 @@ function addPrefixCandidatePairs(keyLists: readonly (readonly string[])[], minSi
   for (let i = 0; i < keyLists.length; i++) {
     const ks = keyLists[i]!;
     if (ks.length === 0) continue;
-    const ordered = [...ks].sort((a, b) => (freq.get(a) ?? 0) - (freq.get(b) ?? 0));
+    const ordered = [...ks].sort((a, b) => (freq.get(a) ?? 0) - (freq.get(b) ?? 0) || cmpStr(a, b));
     const pLen = minSim <= 0 ? ordered.length : Math.min(ordered.length, Math.max(1, ordered.length - Math.ceil(minSim * ordered.length) + 1));
     for (let k = 0; k < pLen; k++) { const b = postings.get(ordered[k]!) ?? []; b.push(i); postings.set(ordered[k]!, b); }
   }

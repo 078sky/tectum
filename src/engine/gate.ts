@@ -368,12 +368,18 @@ function indexExceptions(
 export function evaluateContract(
   repoRoot: string,
   contract: JsonObject,
-  opts: { readonly useCache?: boolean; readonly useBaseline?: boolean; readonly extractors?: readonly LanguageExtractor[] } = {},
+  opts: {
+    readonly useCache?: boolean;
+    readonly useBaseline?: boolean;
+    readonly respectGitIgnore?: boolean;
+    readonly extractors?: readonly LanguageExtractor[];
+  } = {},
 ): GateResult {
   const needsStripped = Array.isArray(contract.effects) && contract.effects.some((e) => isPlainObject(e) && typeof e.pattern === "string" && e.pattern.length > 0);
   const graph = buildRepoGraph(repoRoot, contract, {
     useCache: opts.useCache ?? true,
     keepStripped: needsStripped,
+    ...(opts.respectGitIgnore !== undefined ? { respectGitIgnore: opts.respectGitIgnore } : {}),
     ...(opts.extractors ? { extractors: opts.extractors } : {}),
   });
   const violations: Violation[] = [];
@@ -414,7 +420,7 @@ export function evaluateContract(
     isTestOnlyFile,
     truncatedSccs,
   );
-  checkNamingAndCapabilities(graph, contract, ex.exNamingMap, ex.exNamingUsed, addV);
+  checkNamingAndCapabilities(graph, contract, ex.exNamingMap, ex.exNamingUsed, addV, isTestOnlyFile);
   checkPublicApiBoundaries(graph, contract, scanRoots, addV);
   checkManifestRules(repoRoot, contract, addV);
   checkHygieneAndFunctionCaps(graph, contract, addV, isTestOnlyFile);

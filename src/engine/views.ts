@@ -184,7 +184,12 @@ function isLikelyFileQuery(graph: GraphIR, q: string, filePart: string, symPart:
   return Object.keys(graph.files).some((p) => fileMatchesPart(graph, p, q));
 }
 
-function collectMatchingDefinitions(graph: GraphIR, q: string, filePart: string, symPart: string): string[] {
+function collectMatchingDefinitions(
+  graph: GraphIR,
+  q: string,
+  filePart: string,
+  symPart: string,
+): { readonly lines: string[]; readonly hasProdDef: boolean } {
   const defs: { readonly isTest: boolean; readonly exact: boolean; readonly kindOrder: number; readonly file: string; readonly lineNum: number; readonly line: string }[] = [];
   const seenFileScope = new Set<string>();
   const seenFnKeys = new Set<string>();
@@ -255,7 +260,7 @@ function collectMatchingDefinitions(graph: GraphIR, q: string, filePart: string,
     FLOW_DEFS_BUDGET,
     "definitions",
   );
-  return out;
+  return { lines: out, hasProdDef: defs.some((d) => !d.isTest) };
 }
 
 function collectMatchingSubtypes(graph: GraphIR, q: string, filePart: string, symPart: string): string[] {
@@ -440,8 +445,7 @@ export function renderFlow(graph: GraphIR, target?: string): string {
       "incoming callers",
       incomingFmt.weights,
     );
-    const defLines = collectMatchingDefinitions(graph, q, filePart, symPart);
-    const hasProdDef = defLines.some((ln) => ln.startsWith("  - ") && !ln.includes(" [test] "));
+    const { lines: defLines, hasProdDef } = collectMatchingDefinitions(graph, q, filePart, symPart);
     let directCount = 0;
     if (doors.length === 0) {
       const directCalls = graph.callEdges

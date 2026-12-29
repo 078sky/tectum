@@ -8,7 +8,7 @@ from typing import Any
 
 from _py_calls import collect_fn_sigs_and_calls
 from _py_dataflow import collect_local_states, collect_py_dataflow
-from _py_hygiene import body_stmts, collect_hygiene, detect_fn_effects, is_broad_handler, max_nesting, silent_body_label
+from _py_hygiene import body_stmts, collect_hygiene, detect_fn_effects, extract_dynamic_imports, is_broad_handler, max_nesting, silent_body_label
 from _py_strip import compute_shingles, count_loc, strip_bom, strip_py
 from _py_types import (
     MATCH_CLS,
@@ -29,7 +29,6 @@ from _py_types import (
     is_type_checking_guard,
     is_untyped_dict,
     unparse_node,
-    walk_shallow,
 )
 
 CAP_RE = re.compile(r"@capability:\s*([A-Za-z0-9._-]+)")
@@ -55,7 +54,10 @@ def make_empty_file_info(rel_path: str, loc: int, parse_error: str | None, keep_
     return info
 
 
-_TEST_PATH_RE = re.compile(r"(?:^|/)(?:__tests__|tests?|spec|specs)(?:/|$)|(?:^|/)test_[^/]+\.py$|_test\.py$", re.IGNORECASE)
+# COUPLED: test.path-match keep aligned with isTestFilePath in src/core/glob.ts
+_TEST_PATH_RE = re.compile(
+    r"(?:^|/)(?:__tests__|tests?|__mocks__|__fixtures__)/|(?:^|/)(?:test_[^/]+\.py|conftest\.py)$|(?:_test|_selftest)\.py$"
+)
 _PUBLIC_DUNDERS = frozenset({"__init__", "__call__", "__new__"})
 
 
@@ -139,19 +141,24 @@ class _FileParser:
         if bh and lbl and not any(h.lineno - 1 <= sl <= el for sl in self.swallow_lines):
             self.silent_ex.append({"line": h.lineno, "handler": bh, "body": lbl})
 
-    def _scan_dynamic_imports(self, st: ast.AST, cur_fn: str | None, type_only: bool) -> None:
-        for n in walk_shallow(st):
-            if isinstance(n, ast.Call):
-                dn = dotted_name(n.func)
-                if dn in ("importlib.import_module", "import_module", "__import__") and n.args and isinstance(n.args[0], ast.Constant) and isinstance(n.args[0].value, str):
-                    spec = n.args[0].value
-                    self.imports.append({
-                        "module": spec, "topModule": spec.split(".")[0], "asname": "",
-                        "names": [], "aliases": [], "level": 0, "typeOnly": type_only,
-                        "local": cur_fn is not None, "line": n.lineno,
-                    })
-                    if cur_fn is not None and not type_only:
-                        self.inline_imps.append({"line": n.lineno, "function": cur_fn, "module": spec})
+    def _scan_dynamic_imports(self, st: ast.AST | None, cur_fn: str | None, type_only: bool) -> None:
+        imps, inlines = extract_dynamic_imports(st, cur_fn, type_only)
+        self.imports.extend(imps)
+        self.inline_imps.extend(inlines)
+
+    def _scan_fn_header_imports(self, fn: ast.FunctionDef | ast.AsyncFunctionDef, cur_fn: str | None, type_only: bool) -> None:
+        for dec in fn.decorator_list:
+            self._scan_dynamic_imports(dec, cur_fn, type_only)
+        for dft in (*fn.args.defaults, *fn.args.kw_defaults):
+            self._scan_dynamic_imports(dft, cur_fn, type_only)
+
+    def _scan_cls_header_imports(self, cls: ast.ClassDef, cur_fn: str | None, type_only: bool) -> None:
+        for dec in cls.decorator_list:
+            self._scan_dynamic_imports(dec, cur_fn, type_only)
+        for base in cls.bases:
+            self._scan_dynamic_imports(base, cur_fn, type_only)
+        for kw in cls.keywords:
+            self._scan_dynamic_imports(kw.value, cur_fn, type_only)
 
     def _scan_body_hygiene(self, stmts: list[ast.stmt], cur_fn: str | None, type_only: bool = False, conditional: bool = False) -> None:
         for st in stmts:
@@ -161,6 +168,7 @@ class _FileParser:
                 if cur_fn is None and is_main_guard(st):
                     self.doors.append({"id": f"entrypoint:{self.rel_path}:__main__", "kind": "entrypoint", "file": self.rel_path, "symbol": "__main__", "line": st.lineno, "endLine": getattr(st, "end_lineno", st.lineno) or st.lineno})
                 tc_guard = cur_fn is None and is_type_checking_guard(st.test, self.tc_names, self.typing_aliases)
+                self._scan_dynamic_imports(st.test, cur_fn, type_only)
                 sub_cond = conditional or (cur_fn is None and not tc_guard)
                 self._scan_body_hygiene(st.body, cur_fn, type_only or tc_guard, sub_cond)
                 self._scan_body_hygiene(st.orelse, cur_fn, type_only, conditional or (cur_fn is None))
@@ -174,15 +182,28 @@ class _FileParser:
                 self._scan_body_hygiene(st.orelse, cur_fn, type_only, sub_cond)
                 self._scan_body_hygiene(st.finalbody, cur_fn, type_only, conditional)
             elif MATCH_CLS is not None and isinstance(st, MATCH_CLS):
+                self._scan_dynamic_imports(st.subject, cur_fn, type_only)
                 for mc in st.cases:
+                    self._scan_dynamic_imports(mc.guard, cur_fn, type_only)
                     self._scan_body_hygiene(mc.body, cur_fn, type_only, True)
-            elif isinstance(st, (ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith)):
+            elif isinstance(st, (ast.For, ast.AsyncFor)):
+                self._scan_dynamic_imports(st.iter, cur_fn, type_only)
                 self._scan_body_hygiene(st.body, cur_fn, type_only, conditional)
-                self._scan_body_hygiene(getattr(st, "orelse", []), cur_fn, type_only, conditional)
+                self._scan_body_hygiene(st.orelse, cur_fn, type_only, conditional)
+            elif isinstance(st, ast.While):
+                self._scan_dynamic_imports(st.test, cur_fn, type_only)
+                self._scan_body_hygiene(st.body, cur_fn, type_only, conditional)
+                self._scan_body_hygiene(st.orelse, cur_fn, type_only, conditional)
+            elif isinstance(st, (ast.With, ast.AsyncWith)):
+                for item in st.items:
+                    self._scan_dynamic_imports(item.context_expr, cur_fn, type_only)
+                self._scan_body_hygiene(st.body, cur_fn, type_only, conditional)
             elif isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                self._scan_fn_header_imports(st, cur_fn, type_only)
                 nested_fn = f"{cur_fn}.{st.name}" if cur_fn else st.name
                 self._scan_body_hygiene(st.body, nested_fn, type_only, False)
             elif isinstance(st, ast.ClassDef):
+                self._scan_cls_header_imports(st, cur_fn, type_only)
                 self._scan_body_hygiene(st.body, cur_fn, type_only, conditional)
             else:
                 self._scan_dynamic_imports(st, cur_fn, type_only)
@@ -220,6 +241,7 @@ class _FileParser:
             by_id[did] = door
 
     def _record_fn(self, fn: ast.FunctionDef | ast.AsyncFunctionDef, owner: str | None, owner_pub: bool, top_level: bool) -> None:
+        self._scan_fn_header_imports(fn, None, False)
         if is_overload_fn(fn):
             self._scan_body_hygiene(fn.body, f"{owner}.{fn.name}" if owner else fn.name, False)
             return
@@ -294,6 +316,7 @@ class _FileParser:
             prev["static"] = True
 
     def _record_class(self, st: ast.ClassDef) -> None:
+        self._scan_cls_header_imports(st, None, False)
         cname = st.name
         is_pub = self._is_pub_top(cname)
         bases = [unparse_node(b) for b in st.bases]
@@ -330,6 +353,7 @@ class _FileParser:
                 self._add_cls_prop(cls_prop_idx, {"name": fnm, "mut": mut, "type": fty, "optional": "Optional[" in fty or "| None" in fty, "ownerType": cname, "ownerLine": st.lineno, "static": is_static, "fileScope": False, "inLocalType": False, "untypedDictField": is_untyped_dict(mem.annotation), "line": mem.lineno})
                 if is_pub and not fnm.startswith("_"):
                     self.pub_decls.append({"kind": "property", "name": f"{cname}.{fnm}", "sig": f"{fnm}: {fty}", "access": "public", "enclosingNonPublic": False, "line": mem.lineno})
+                self._scan_dynamic_imports(mem.value, None, False)
             elif isinstance(mem, ast.Assign):
                 for t in mem.targets:
                     if isinstance(t, ast.Name) and not t.id.startswith("__") and is_mutable_expr(mem.value) and not is_model:
@@ -358,13 +382,7 @@ class _FileParser:
         tgts = st.targets if isinstance(st, ast.Assign) else [st.target]
         ann = st.annotation if isinstance(st, ast.AnnAssign) else None
         val = st.value
-        if val is not None:
-            for n in ast.walk(val):
-                if isinstance(n, ast.Call):
-                    dn = dotted_name(n.func)
-                    if dn in ("importlib.import_module", "import_module", "__import__") and n.args and isinstance(n.args[0], ast.Constant) and isinstance(n.args[0].value, str):
-                        spec = n.args[0].value
-                        self.imports.append({"module": spec, "topModule": spec.split(".")[0], "asname": "", "names": [], "aliases": [], "level": 0, "typeOnly": False, "local": False, "line": n.lineno})
+        self._scan_dynamic_imports(val, None, False)
         for t in tgts:
             if isinstance(t, ast.Attribute) and is_mutable_expr(val):
                 dn = dotted_name(t)
@@ -416,6 +434,7 @@ class _FileParser:
             elif isinstance(st, (ast.Assign, ast.AnnAssign)):
                 self._record_assign(st)
             elif isinstance(st, ast.If):
+                self._scan_dynamic_imports(st.test, None, False)
                 if is_main_guard(st):
                     self.doors.append({"id": f"entrypoint:{self.rel_path}:__main__", "kind": "entrypoint", "file": self.rel_path, "symbol": "__main__", "line": st.lineno, "endLine": getattr(st, "end_lineno", st.lineno) or st.lineno})
                     self._scan_body_hygiene(st.body, None, False, True)
@@ -429,12 +448,15 @@ class _FileParser:
             elif isinstance(st, TRY_TYPES):
                 self.walk_top_stmts(st.body, True)
                 for h in st.handlers:
-                    self._check_silent_handler(h)
+                    if not self.is_test:
+                        self._check_silent_handler(h)
                     self.walk_top_stmts(h.body, True)
                 self.walk_top_stmts(st.orelse, True)
                 self.walk_top_stmts(st.finalbody, conditional)
             elif MATCH_CLS is not None and isinstance(st, MATCH_CLS):
+                self._scan_dynamic_imports(st.subject, None, False)
                 for mc in st.cases:
+                    self._scan_dynamic_imports(mc.guard, None, False)
                     self.walk_top_stmts(mc.body, True)
             else:
                 self._scan_body_hygiene([st], None, False, conditional)

@@ -113,7 +113,6 @@ export function applyBaselineReconciliation(
     addV("baseline_schema", `${DEFAULT_BASELINE_REL}: failed to read (fail-closed): ${exc instanceof Error ? exc.message : String(exc)}`);
     return { finalViolations: violations, baselinedCount: 0, applied: false };
   }
-  if (!rawBaseline) return { finalViolations: violations, baselinedCount: 0, applied: false };
   const parsed = parseBaselineJson(rawBaseline, DEFAULT_BASELINE_REL);
   if (parsed.error || !parsed.counts) {
     addV("baseline_schema", parsed.error ?? `${DEFAULT_BASELINE_REL}: invalid baseline (fail-closed)`);

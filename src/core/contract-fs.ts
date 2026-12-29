@@ -12,15 +12,13 @@ export const DEFAULT_SCAN_EXCLUDES: readonly string[] = [
   "**/.build/**", "**/DerivedData/**", "**/.venv/**", "**/__pycache__/**", "**/node_modules/**", "**/dist/**", "**/.claude/**",
 ];
 
-const GENERIC_COUPLED_RE = /(?:^|\s)(?:#|\/\/)\s*COUPLED:\s*(.*)$/;
-
 export interface ExternalSymlinkHit {
   readonly fromRel: string;
   readonly target: string;
   readonly kind: "file" | "dir" | "broken";
 }
 
-function isRelativeEscape(rel: string): boolean {
+export function isRelativeEscape(rel: string): boolean {
   return rel === ".." || rel.startsWith("../") || rel.startsWith("..\\") || path.isAbsolute(rel);
 }
 
@@ -437,7 +435,7 @@ function createGitIgnoreMatcher(rootReal: string, rootAbs: string): (relPath: st
     dirCache.set(relDir, out);
     return out;
   };
-  return (relPath: string, isDir: boolean): boolean => {
+  const evalRaw = (relPath: string, isDir: boolean): boolean => {
     const parts = relPath.split("/");
     const dirs: string[] = [""];
     let cur = "";
@@ -453,6 +451,15 @@ function createGitIgnoreMatcher(rootReal: string, rootAbs: string): (relPath: st
     }
     return ignored;
   };
+  return (relPath: string, isDir: boolean): boolean => {
+    const parts = relPath.split("/");
+    let anc = "";
+    for (let i = 0; i < parts.length - 1; i++) {
+      anc = anc ? `${anc}/${parts[i]!}` : parts[i]!;
+      if (evalRaw(anc, true)) return true;
+    }
+    return evalRaw(relPath, isDir);
+  };
 }
 
 function walkFilesSorted(
@@ -465,25 +472,39 @@ function walkFilesSorted(
 ): void {
   const skip = (fullDir: string): boolean => {
     const rel = path.relative(rootAbs, fullDir).replaceAll("\\", "/");
-    if (!rel) return false;
-    return excludes.some((ex) => isRecursiveDirExclude(ex, rel)) || Boolean(isGitIgnored?.(rel, true));
+    return Boolean(rel) && (excludes.some((ex) => isRecursiveDirExclude(ex, rel)) || Boolean(isGitIgnored?.(rel, true)));
   };
   walkRepoFilesSafe(rootReal, dirPath, out, new Set([".git"]), skip);
 }
 
-export function collectSourceFiles(repoRoot: string, contract: JsonObject): string[] {
+export function collectSourceFiles(
+  repoRoot: string,
+  contract: JsonObject,
+  opts: { readonly respectGitIgnore?: boolean; readonly trackedFiles?: ReadonlySet<string> } = {},
+): string[] {
   const rawRoots = contract.scan_roots ?? DEFAULT_SCAN_ROOTS;
   const rawExts = contract.scan_extensions ?? DEFAULT_SCAN_EXTENSIONS;
   const rawExcludes = contract.scan_excludes ?? DEFAULT_SCAN_EXCLUDES;
-  if (!Array.isArray(rawRoots) || !Array.isArray(rawExts) || !Array.isArray(rawExcludes)) {
-    return [];
-  }
+  if (!Array.isArray(rawRoots) || !Array.isArray(rawExts) || !Array.isArray(rawExcludes)) return [];
   const roots = getContractRoots(contract, true);
   const exts = new Set(rawExts.filter((e): e is string => typeof e === "string" && e.trim().length > 0));
   const excludes = rawExcludes.filter((ex): ex is string => typeof ex === "string" && ex.trim().length > 0);
   const rootAbs = path.resolve(repoRoot);
   const rootReal = fs.existsSync(rootAbs) ? fs.realpathSync(rootAbs) : rootAbs;
-  const isGitIgnored = createGitIgnoreMatcher(rootReal, rootAbs);
+  const tracked = opts.trackedFiles;
+  const trackedDirs = tracked && tracked.size > 0 ? new Set<string>() : undefined;
+  if (tracked && trackedDirs) {
+    for (const rel of tracked) {
+      for (let i = rel.lastIndexOf("/"); i > 0; i = rel.lastIndexOf("/", i - 1)) {
+        const d = rel.slice(0, i);
+        if (trackedDirs.has(d)) break;
+        trackedDirs.add(d);
+      }
+    }
+  }
+  const rawIgnore = opts.respectGitIgnore === false ? null : createGitIgnoreMatcher(rootReal, rootAbs);
+  const isGitIgnored = (rel: string, isDir: boolean): boolean =>
+    rawIgnore !== null && !(isDir ? trackedDirs?.has(rel) : tracked?.has(rel)) && rawIgnore(rel, isDir);
   const found = new Set<string>();
 
   const consider = (fullPath: string): void => {
@@ -497,9 +518,8 @@ export function collectSourceFiles(repoRoot: string, contract: JsonObject): stri
     const base = safeRepoBase(rootAbs, r);
     if (!base || !fs.existsSync(base)) continue;
     const st = fs.statSync(base);
-    if (st.isFile()) {
-      consider(base);
-    } else if (st.isDirectory()) {
+    if (st.isFile()) consider(base);
+    else if (st.isDirectory()) {
       const files: string[] = [];
       walkFilesSorted(rootReal, rootAbs, base, excludes, files, isGitIgnored);
       for (const f of files) consider(f);
@@ -596,94 +616,4 @@ export function findUnscannedSourceDirs(repoRoot: string, contract: JsonObject):
     }
   }
   return found.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-}
-
-function stripNonCommentStrings(src: string): string {
-  const out: string[] = [];
-  let i = 0;
-  while (i < src.length) {
-    const ch = src[i]!;
-    const nx = src[i + 1] ?? "";
-    if (ch === "#" || (ch === "/" && nx === "/")) {
-      const nl = src.indexOf("\n", i);
-      const end = nl === -1 ? src.length : nl;
-      out.push(src.slice(i, end));
-      i = end;
-      continue;
-    }
-    if ((ch === '"' || ch === "'") && nx === ch && (src[i + 2] ?? "") === ch) {
-      const q3 = ch.repeat(3);
-      out.push("   ");
-      i += 3;
-      while (i < src.length && src.slice(i, i + 3) !== q3) {
-        if (src[i] === "\\" && i + 1 < src.length) { out.push(src[i + 1] === "\n" ? " \n" : "  "); i += 2; continue; }
-        out.push(src[i] === "\n" ? "\n" : " ");
-        i += 1;
-      }
-      if (src.slice(i, i + 3) === q3) { out.push("   "); i += 3; }
-      continue;
-    }
-    if (ch === '"' || ch === "`" || (ch === "'" && (i === 0 || !/[A-Za-z0-9_]/.test(src[i - 1]!)))) {
-      out.push(" ");
-      i += 1;
-      while (i < src.length) {
-        const c = src[i]!;
-        if (c === "\\" && i + 1 < src.length) { out.push(src[i + 1] === "\n" ? " \n" : "  "); i += 2; continue; }
-        if (c === "\n" && ch !== "`") { out.push("\n"); i += 1; break; }
-        out.push(c === "\n" ? "\n" : " ");
-        i += 1;
-        if (c === ch) break;
-      }
-      continue;
-    }
-    out.push(ch);
-    i += 1;
-  }
-  return out.join("");
-}
-
-export function scanExtraCoupledFiles(repoRoot: string, contract: JsonObject): { readonly file: string; readonly line: number; readonly id: string }[] {
-  const rawExtra = contract.coupled_extra_globs ?? [];
-  if (!Array.isArray(rawExtra)) return [];
-  const rootAbs = path.resolve(repoRoot);
-  const rootReal = fs.existsSync(rootAbs) ? fs.realpathSync(rootAbs) : rootAbs;
-  const seen = new Set<string>();
-  const hits: { readonly file: string; readonly line: number; readonly id: string }[] = [];
-
-  for (const g of rawExtra) {
-    if (typeof g !== "string" || !g.trim() || g.startsWith("/") || g.startsWith("\\") || path.isAbsolute(g) || globHasTraversal(g)) {
-      continue;
-    }
-    const normG = g.replaceAll("\\", "/");
-    const wildIdx = normG.search(/[*?[\]]/);
-    let prefix = "";
-    if (wildIdx === -1) {
-      prefix = normG.replace(/\/+$/, "");
-    } else {
-      const before = normG.slice(0, wildIdx);
-      const lastSlash = before.lastIndexOf("/");
-      prefix = lastSlash === -1 ? "" : before.slice(0, lastSlash);
-    }
-    const base = prefix ? safeRepoBase(rootAbs, prefix) : rootAbs;
-    if (!base || !fs.existsSync(base)) continue;
-    const st = fs.statSync(base);
-    const cands: string[] = [];
-    if (st.isFile()) cands.push(base);
-    else if (st.isDirectory()) walkRepoFilesSafe(rootReal, base, cands);
-    for (const p of cands) {
-      if (seen.has(p)) continue;
-      const rel = path.relative(rootAbs, p).replaceAll("\\", "/");
-      if (!rel || isRelativeEscape(rel) || !matchGlob(rel, g)) continue;
-      seen.add(p);
-      const lines = stripNonCommentStrings(fs.readFileSync(p, "utf-8")).split(/\r?\n/);
-      for (let i = 0; i < lines.length; i++) {
-        const m = GENERIC_COUPLED_RE.exec(lines[i] ?? "");
-        if (m) {
-          const cid = (m[1] ?? "").trim().split(/\s+/)[0] ?? "";
-          hits.push({ file: rel, line: i + 1, id: cid });
-        }
-      }
-    }
-  }
-  return hits;
 }

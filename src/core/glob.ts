@@ -7,7 +7,6 @@ const IDENT_SPLIT_RE = /\p{Lu}+(?=\p{Lu}[\p{Ll}\p{Nd}]|$)|\p{Lu}?[\p{Ll}\p{Nd}\p
 const IDENT_PART_RE = /^[\p{ID_Start}_$][\p{ID_Continue}$]*$/u;
 const NUM_LITERAL_RE = /^-?\d+(?:\.\d+)?$/;
 const REGEX_META_RE = /[.*+?^${}()|[\]\\]/g;
-const GLOB_CACHE = new Map<string, RegExp>();
 
 const CANON_TYPE_ALIASES: Readonly<Record<string, string>> = {
   str: "str",
@@ -90,10 +89,6 @@ export function escapeRegex(text: string): string {
   return text.replace(REGEX_META_RE, "\\$&");
 }
 
-function escapeRegexChar(ch: string): string {
-  return escapeRegex(ch);
-}
-
 export function splitIdentifierWords(name: string): string[] {
   return name.match(IDENT_SPLIT_RE) ?? [];
 }
@@ -128,48 +123,44 @@ export function globStaticPrefix(glob: string, allowTraversal = false): string {
   return idx === -1 ? key : key.slice(0, idx);
 }
 
+function matchWildcardSeq<T>(
+  items: ArrayLike<T>,
+  pat: ArrayLike<T>,
+  wild: T,
+  eq: (item: T, p: T) => boolean,
+): boolean {
+  let ti = 0;
+  let pi = 0;
+  let starPi = -1;
+  let starTi = 0;
+  while (ti < items.length) {
+    if (pi < pat.length && pat[pi] === wild) {
+      starPi = pi++;
+      starTi = ti;
+    } else if (pi < pat.length && eq(items[ti]!, pat[pi]!)) {
+      ti += 1;
+      pi += 1;
+    } else if (starPi !== -1) {
+      pi = starPi + 1;
+      ti = ++starTi;
+    } else {
+      return false;
+    }
+  }
+  while (pi < pat.length && pat[pi] === wild) pi += 1;
+  return pi === pat.length;
+}
+
 export function matchGlob(relPath: string, pattern: string): boolean {
   const normPath = relPath.replaceAll("\\", "/");
   const normPat = normGlobKey(pattern);
-  let cre = GLOB_CACHE.get(normPat);
-  if (cre === undefined) {
-    let i = 0;
-    const n = normPat.length;
-    const parts: string[] = ["^"];
-    while (i < n) {
-      if ((i === 0 || normPat[i - 1] === "/") && normPat.slice(i, i + 3) === "**/") {
-        parts.push("(?:.*/)?");
-        i += 3;
-      } else if (normPat.slice(i, i + 3) === "/**") {
-        if (i + 3 === n) {
-          parts.push("(?:/.*)?");
-          i += 3;
-        } else if (normPat[i + 3] === "/") {
-          parts.push("(?:/|/.+/)");
-          i += 4;
-        } else {
-          parts.push("/.*");
-          i += 3;
-        }
-      } else if (normPat.slice(i, i + 2) === "**") {
-        parts.push(".*");
-        i += 2;
-      } else if (normPat[i] === "*") {
-        parts.push("[^/]*");
-        i += 1;
-      } else if (normPat[i] === "?") {
-        parts.push("[^/]");
-        i += 1;
-      } else {
-        parts.push(escapeRegexChar(normPat[i] ?? ""));
-        i += 1;
-      }
-    }
-    parts.push("$");
-    cre = new RegExp(parts.join(""));
-    GLOB_CACHE.set(normPat, cre);
-  }
-  return cre.test(normPath);
+  if (normPat.length === 0) return normPath.length === 0;
+  return matchWildcardSeq(
+    normPath.split("/"),
+    normPat.split("/"),
+    "**",
+    (seg, patSeg) => matchWildcardSeq(seg, patSeg, "*", (ch, p) => p === "?" || p === ch),
+  );
 }
 
 export function normalizeBoundaryRoot(raw: unknown): string {
@@ -315,6 +306,7 @@ export function canonicalFieldType(rawTy: string): string {
   return Object.hasOwn(CANON_TYPE_ALIASES, base) ? (CANON_TYPE_ALIASES[base] ?? base) : base;
 }
 
+// COUPLED: test.path-match keep aligned with _TEST_PATH_RE in src/extractors/languages/python/_py_parser.py
 export function isTestFilePath(relPath: string): boolean {
   const parts = relPath.replaceAll("\\", "/").split("/");
   if (parts.slice(0, -1).some((d) => d === "__tests__" || d === "tests" || d === "test" || d === "__mocks__" || d === "__fixtures__")) {

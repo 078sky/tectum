@@ -3,7 +3,7 @@
 import crypto from "node:crypto";
 import ts from "typescript";
 
-import { isPlainObject } from "../../../core/contract.ts";
+import { isPlainObject, readTectumVersion } from "../../../core/contract.ts";
 import { isTestFilePath } from "../../../core/glob.ts";
 import { cmpStr } from "../../../core/graph.ts";
 import type { CallEdge, DoorNode, EffectTag, FileInfo, StateAccess, StateNode } from "../../../core/ir.ts";
@@ -11,7 +11,8 @@ import { loadShardedFileCache, saveShardedFileCache } from "../../protocol.ts";
 import type { WorkspaceIndex } from "./program.ts";
 
 const TS_CACHE_DIR = ".tectum/.cache/ts_ast_v1";
-const TS_CACHE_VERSION = 1;
+const TS_CACHE_VERSION = 2;
+const TECTUM_VERSION = readTectumVersion();
 
 export interface CachedStateDecl extends Omit<StateNode, "readers" | "writers"> {
   readonly requireWrite: boolean;
@@ -69,7 +70,7 @@ export function computeTsConfigHash(
   entryGlobs: readonly string[],
 ): string {
   const h = crypto.createHash("sha256");
-  h.update(`v${TS_CACHE_VERSION}:${ts.version}\0`);
+  h.update(`v${TS_CACHE_VERSION}:${TECTUM_VERSION}:${ts.version}\0`);
   h.update(JSON.stringify(entryGlobs));
   h.update("\0");
   h.update(JSON.stringify(compilerOptions));
@@ -135,14 +136,15 @@ export function computeDirtyTsFiles(
   const dirty = new Set<string>(changed);
   const queue: string[] = [...changed, ...deleted];
   const propagated = new Set<string>(queue);
-  for (const src of queue) {
+  for (let qi = 0; qi < queue.length; qi++) {
+    const src = queue[qi]!;
     for (const imp of prevUsedBy.get(src) ?? []) {
       dirty.add(imp);
       const ent = prevCache.get(imp);
       const isBarrel = Boolean(ent && (Object.keys(ent.reexports ?? {}).length > 0 || (ent.cjsAugSubs?.length ?? 0) > 0));
       if (isBarrel && !propagated.has(imp)) {
         propagated.add(imp);
-        for (const imp2 of prevUsedBy.get(imp) ?? []) dirty.add(imp2);
+        queue.push(imp);
       }
     }
   }

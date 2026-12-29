@@ -274,3 +274,48 @@ def collect_hygiene(
 
     _check_top_defs_hygiene(tree.body, miss_ctx, unclosed)
     return priv_imps, sys_path, user_paths, miss_ctx, unclosed
+
+
+def extract_dynamic_imports(
+    node: ast.AST | None,
+    cur_fn: str | None,
+    type_only: bool,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Extract importlib.import_module / import_module / __import__ calls from node and shallow descendants."""
+    if node is None:
+        return [], []
+    imps: list[dict[str, Any]] = []
+    inline_imps: list[dict[str, Any]] = []
+    for n in (node, *walk_shallow(node)):
+        if not isinstance(n, ast.Call):
+            continue
+        dn = dotted_name(n.func)
+        if dn not in ("importlib.import_module", "import_module", "__import__"):
+            continue
+        if not (n.args and isinstance(n.args[0], ast.Constant) and isinstance(n.args[0].value, str)):
+            continue
+        spec = n.args[0].value
+        lvl = len(spec) - len(spec.lstrip("."))
+        mod = spec[lvl:]
+        pkg_arg: str | None = None
+        if lvl > 0 and dn != "__import__":
+            if len(n.args) >= 2 and isinstance(n.args[1], ast.Constant) and isinstance(n.args[1].value, str):
+                pkg_arg = n.args[1].value
+            else:
+                for kw in n.keywords:
+                    if kw.arg == "package" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                        pkg_arg = kw.value.value
+        if lvl > 0 and pkg_arg:
+            pkg_parts = pkg_arg.split(".")
+            keep = len(pkg_parts) - (lvl - 1)
+            if keep > 0:
+                mod = ".".join([*pkg_parts[:keep], *([mod] if mod else [])])
+                lvl = 0
+        imps.append({
+            "module": mod, "topModule": "" if lvl > 0 else (mod.split(".")[0] if mod else ""), "asname": "",
+            "names": [], "aliases": [], "level": lvl, "typeOnly": type_only,
+            "local": cur_fn is not None, "line": n.lineno,
+        })
+        if cur_fn is not None and not type_only:
+            inline_imps.append({"line": n.lineno, "function": cur_fn, "module": spec})
+    return imps, inline_imps

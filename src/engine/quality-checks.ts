@@ -157,6 +157,7 @@ export function checkHygieneAndFunctionCaps(
     } else {
       const slSet = new Set(rawSl as string[]);
       for (const rel of allFiles) {
+        if (isTestOnlyFile ? isTestOnlyFile(rel) : isTestFilePath(rel)) continue;
         const info = graph.files[rel]!;
         if (!info.layer || !slSet.has(info.layer)) continue;
         for (const p of info.typeStoredProps) {
@@ -311,7 +312,7 @@ export function checkStructuralHygiene(
         addV("silent_except", `${rel}:${ex.line} silently swallows broad '${ex.handler}' with '${ex.body}' | FIX: Handle/log explicitly or annotate '${cmt} allow-swallow <reason>'.`);
       }
     }
-    if (inlineLayers.has(fl)) {
+    if (inlineLayers.has(fl) && !testOnly && !isTestFilePath(rel)) {
       for (const im of info.inlineImports) {
         addV("inline_import", `${rel}:${im.line} (${fl}) function '${im.function}' performs inline import '${im.module}' | FIX: Move import to module top-level.`);
       }

@@ -14,6 +14,7 @@ All schema validation is **fail-closed**: invalid types, unknown exception categ
 | `description` | `string` | — | Unrestricted | Human-readable summary of the contract. |
 | `languages` | `string[]` | Inferred from `scan_extensions` | Non-shrinking | Active extractors. Aliases (`ts`, `tsx`, `js`, `jsx`, `javascript` → `"typescript"`; `py` → `"python"`) are canonicalized. |
 | `scan_roots` | `string[]` | Required (`["src"]` fallback in FS helper; empty fails `scan_zero_files`) | Non-shrinking, non-empty | Repo-relative directories or files to scan (no `..` or absolute paths). |
+| `test_roots` | `string[]` | `[]` | Unrestricted | Optional repo-relative test directories indexed for map views (`area`/`flow`) while excluded from production-only hygiene/naming caps. |
 | `scan_extensions` | `string[]` | `[".ts", ".tsx", ".py"]` | Non-shrinking | File extensions included in graph extraction. |
 | `scan_excludes` | `string[]` | `["**/.build/**", "**/DerivedData/**", "**/.venv/**", "**/__pycache__/**", "**/node_modules/**", "**/dist/**", "**/.claude/**"]` | Non-growing | POSIX globs excluded from scanning. Does not hide governance or TS/JS resolution config files from `git-guard` partial-index checks. |
 | `layers` | `Layer[]` | **Required (non-empty)** | Monotonic (partitioning allowed) | Ordered layer definitions; **first matching glob wins**. |
@@ -216,7 +217,7 @@ Controls `tectum git-guard` (`pre-commit`, `pre-merge-commit`, `pre-push`, `veri
 | `require_stamp_on_protected_merge` | `boolean` | `false` | Requires a verified tree stamp before merging into a protected branch. |
 | `require_stamp_on_protected_push` | `boolean` | `false` | Requires a verified tree stamp before pushing to a protected branch. |
 | `forbid_tainted_stamps` | `boolean` | `true` | Rejects stamps marked with `--taint` / `--taints`. |
-| `check_command` | `string` | `"tectum check --no-cache"` | Verification command recorded in hook messages/config. |
+| `check_command` | `string` | `"tectum check"` | Verification command recorded in hook messages/config. |
 
 ---
 
@@ -234,6 +235,17 @@ Each key holds an array of grandfathered exception objects. Unknown categories f
 | `function_clones` | `{ "file_a": "src/a.ts", "func_a": "fnA", "file_b": "src/b.ts", "func_b": "fnB" }` |
 | `duplicate_constants` | `{ "name": "MAX_RETRIES", "file": "src/b.ts" }` |
 | `single_writer` | `{ "name": "cacheStore", "file": "src/store.ts" }` (`"state"` is accepted as an alias for `"name"`) |
+
+---
+
+## Legacy Baseline (`.tectum/baseline.json`)
+
+For existing brownfield repositories, `tectum init` automatically snapshots pre-existing violations into `.tectum/baseline.json` (pass `--no-baseline` to skip, or `tectum check --no-baseline` to ignore it during a check).
+
+- **Monotonic ratchet:** `tectum git-guard` enforces `checkBaselineRatchet` — legacy fingerprint counts may only shrink or be removed (never raised, and a new baseline cannot be introduced once `.tectum/contract.json` already exists).
+- **Fail-closed schema:** An empty, malformed, or schema-invalid `.tectum/baseline.json` fails closed with `baseline_schema`.
+- **Non-baselinable rules:** Structural, schema, and security-critical rules (`contract_schema`, `baseline_schema`, `parse_error`, `scan_zero_files`, `unassigned_file`, `symlink_escape`, `stale_exception`, `manifest`, `layer_zero_match`, `layer_glob_zero_match`, `entry_door_zero_match`, `hooks_schema`) can never be suppressed via `.tectum/baseline.json`.
+- **Rename tolerance:** `git mv` and JS↔TS extension swaps (`.js` → `.ts`, `.jsx` → `.tsx`) automatically reconcile against prior baseline fingerprints without re-triggering grandfathered legacy debt.
 
 ---
 
