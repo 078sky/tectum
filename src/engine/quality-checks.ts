@@ -15,6 +15,7 @@ import { isTestFilePath, matchGlob } from "../core/glob.ts";
 import { cmpStr } from "../core/graph.ts";
 import type { GraphIR, JsonObject } from "../core/ir.ts";
 import { checkBrokenCalls } from "./broken-calls.ts";
+import { checkLowCohesionModules, DEFAULT_MAX_COHESION_COMPONENTS, DEFAULT_MIN_COHESION_FAN_IN } from "./cohesion-checks.ts";
 
 export interface DedupExceptionMaps {
   readonly typeDups: ReadonlyMap<string, number>;
@@ -301,7 +302,7 @@ export function checkStructuralHygiene(
   for (const bk of [
     "forbid_silent_except", "forbid_missing_context_manager", "forbid_private_imports",
     "forbid_sys_path_mutation", "forbid_hardcoded_user_paths", "forbid_broken_calls",
-    "strict_entry_doors", "forbid_unscanned_source_dirs",
+    "forbid_low_cohesion_modules", "strict_entry_doors", "forbid_unscanned_source_dirs",
   ] as const) {
     if (bk in hh && typeof hh[bk] !== "boolean") {
       addV("hygiene", `hygiene.${bk} must be a boolean (fail-closed)`);
@@ -319,6 +320,8 @@ export function checkStructuralHygiene(
   const maxDirFiles = checkPosInt("max_dir_files");
   const maxParams = checkPosInt("max_function_params");
   const maxNest = checkPosInt("max_nesting_depth");
+  const minCohesionFanIn = checkPosInt("min_cohesion_fan_in");
+  const maxCohesionComps = checkPosInt("max_cohesion_components");
 
   const rawLfc = "layer_max_file_loc" in hh ? hh.layer_max_file_loc : {};
   const layerFileCaps = new Map<string, number>();
@@ -414,6 +417,15 @@ export function checkStructuralHygiene(
       ? contract.scan_roots.filter((r): r is string => typeof r === "string" && r.trim().length > 0)
       : [...DEFAULT_SCAN_ROOTS];
     checkBrokenCalls(graph, addV, scanRoots);
+  }
+  if (hh.forbid_low_cohesion_modules === true) {
+    checkLowCohesionModules(
+      graph,
+      minCohesionFanIn ?? DEFAULT_MIN_COHESION_FAN_IN,
+      maxCohesionComps ?? DEFAULT_MAX_COHESION_COMPONENTS,
+      addV,
+      isTestOnlyFile,
+    );
   }
 }
 

@@ -23,6 +23,7 @@ import {
   checkRulesAndExceptions,
   DEDUP_NUM_DEFAULTS,
   expandLayerIds,
+  HYGIENE_NUM_DEFAULTS,
   isFiniteNum,
   ratchetSection,
   SECTION_SPECS,
@@ -336,7 +337,13 @@ export function checkContractRatchet(
   }
   for (const [sec, spec] of Object.entries(SECTION_SPECS)) {
     if (sec === "hooks") continue;
-    errs.push(...ratchetSection(sec, oldData[sec], newData[sec], spec, contractPath, validParts, sec === "dedup" ? DEDUP_NUM_DEFAULTS : undefined, retiredEmpty));
+    const defaults =
+      sec === "dedup"
+        ? DEDUP_NUM_DEFAULTS
+        : sec === "hygiene" && isPlainObject(oldData.hygiene) && oldData.hygiene.forbid_low_cohesion_modules === true
+          ? HYGIENE_NUM_DEFAULTS
+          : undefined;
+    errs.push(...ratchetSection(sec, oldData[sec], newData[sec], spec, contractPath, validParts, defaults, retiredEmpty));
   }
   errs.push(...checkBoundariesAndNaming(oldData, newData, validParts, contractPath, retiredEmpty));
   errs.push(...checkHooksHygieneAndCaps(oldData, newData, validParts, contractPath, retiredEmpty));

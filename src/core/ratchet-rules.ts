@@ -58,11 +58,14 @@ export const SECTION_SPECS: Readonly<Record<string, SectionSpec>> = {
     flags: [
       "forbid_empty_layers", "forbid_missing_literal_layer_globs", "forbid_silent_except",
       "forbid_broken_calls", "forbid_missing_context_manager", "forbid_private_imports",
-      "forbid_sys_path_mutation", "forbid_hardcoded_user_paths",
+      "forbid_sys_path_mutation", "forbid_hardcoded_user_paths", "forbid_low_cohesion_modules",
       "strict_entry_doors", "forbid_unscanned_source_dirs",
       "forbid_undefined_names", "forbid_broken_imports",
     ],
-    maxNums: ["max_function_loc", "max_file_loc", "max_dir_files", "max_function_params", "max_nesting_depth"],
+    maxNums: [
+      "max_function_loc", "max_file_loc", "max_dir_files", "max_function_params", "max_nesting_depth",
+      "min_cohesion_fan_in", "max_cohesion_components",
+    ],
   },
   public_api_boundary: {
     nonShrink: ["forbidden_public_types"],
@@ -75,6 +78,10 @@ export const SECTION_SPECS: Readonly<Record<string, SectionSpec>> = {
 export const DEDUP_NUM_DEFAULTS: Readonly<Record<string, number>> = {
   min_type_fields: 3, min_type_similarity: 0.7, min_type_compat: 0.75,
   min_clone_loc: 15, min_clone_shingles: 25, min_clone_jaccard: 0.45,
+};
+
+export const HYGIENE_NUM_DEFAULTS: Readonly<Record<string, number>> = {
+  min_cohesion_fan_in: 6, max_cohesion_components: 2,
 };
 
 export function isFiniteNum(val: unknown): val is number {

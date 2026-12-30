@@ -104,6 +104,7 @@
     "forbid_broken_calls": true,
     "forbid_private_imports": true,
     "forbid_hardcoded_user_paths": true,
+    "forbid_low_cohesion_modules": true,
     "forbid_inline_imports_layers": ["L0_Core", "L1_Extractors", "L2_Engine"],
     "forbid_orphan_modules_layers": ["L0_Core", "L1_Extractors", "L2_Engine", "L3_Guards", "L3_Templates"]
   },
