@@ -26,6 +26,7 @@ interface ClassMeta {
   readonly declLine: number;
   readonly ownerPublic: boolean;
   readonly scope: ScopeCtx;
+  readonly fieldPrefix?: string;
 }
 
 interface ClassBodySummary {
@@ -75,11 +76,16 @@ function recordClassMethod(
     mName = isDestructor ? `~${tokens[nameIdx]!.text}` : tokens[nameIdx]!.text;
   }
   if (!mName) return;
+  if (bodyOpen === -1) {
+    for (let k = closeP + 1; k + 1 <= stmtEnd; k++) {
+      if (tokens[k]!.text === "=" && tokens[k + 1]!.text === "delete") return;
+    }
+  }
 
   const isCtor = mName === meta.simpleName;
   const isDtor = mName === `~${meta.simpleName}` || isDestructor;
   if (isDtor || CLEANUP_METHOD_NAME_RE.test(mName)) out.hasCleanup = true;
-  if (!isCtor && !isDtor) out.methodNames.push(mName);
+  if (!isCtor && !isDtor && mName !== "operator=") out.methodNames.push(mName);
   const ownerKey = meta.ownerKey;
   acc.declaredSymbols.add(`${ownerKey}.${mName}`);
   if (ownerKey !== meta.simpleName) acc.declaredSymbols.add(`${meta.simpleName}.${mName}`);
@@ -171,7 +177,8 @@ function recordClassField(
     }
   }
   if (nameIdx <= stmtStart) return;
-  const fname = tokens[nameIdx]!.text;
+  const rawFname = tokens[nameIdx]!.text;
+  const fname = meta.fieldPrefix ? `${meta.fieldPrefix}${rawFname}` : rawFname;
   let arraySuffix = "";
   if (nameIdx + 1 <= scanEnd && tokens[nameIdx + 1]!.text === "[") {
     let ai = nameIdx + 1;
@@ -246,6 +253,23 @@ function parseClassBody(
     if (i >= closeBrace) break;
 
     if (tokens[i]!.text === "struct" || tokens[i]!.text === "class" || tokens[i]!.text === "union") {
+      if ((tokens[i]!.text === "struct" || tokens[i]!.text === "union") && i + 1 < closeBrace && tokens[i + 1]!.text === "{") {
+        const cb = findMatchingBrace(tokens, i + 1, closeBrace - 1);
+        if (cb !== -1) {
+          let semi = cb + 1;
+          let memberName = "";
+          while (semi < closeBrace && tokens[semi]!.text !== ";") {
+            if (!memberName && tokens[semi]!.kind === "ident") memberName = tokens[semi]!.text;
+            semi += 1;
+          }
+          const subPrefix = memberName ? `${meta.fieldPrefix ?? ""}${memberName}.` : (meta.fieldPrefix ?? "");
+          const sub = parseClassBody(tokens, i + 1, cb, { ...meta, fieldPrefix: subPrefix }, acc);
+          counts.propCount += sub.propCount;
+          if (sub.allConstProps) counts.constPropCount += sub.propCount;
+          i = semi + 1;
+          continue;
+        }
+      }
       const nextIdx = parseCppTypeDecl(tokens, i, closeBrace - 1, { ...meta.scope, namespaces: [...meta.scope.namespaces, meta.simpleName] }, acc);
       if (nextIdx >= i) { i = nextIdx + 1; continue; }
     }

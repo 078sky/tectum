@@ -957,3 +957,150 @@ test("Metal kernel instantiation macros (#define KERNEL_MACRO(NAME, ...)) regist
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("C++ qualified :: base inheritance, deleted special members (= delete), and inline anonymous unions in type_duplicate", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tectum-cpp-types-"));
+  try {
+    writeFiles(tmp, {
+      "src/contracts/model.hpp": [
+        "#pragma once",
+        "namespace contracts {",
+        "class IModel {",
+        "public:",
+        "  virtual ~IModel() = default;",
+        "  virtual int load() = 0;",
+        "  virtual int reset() = 0;",
+        "  virtual int prefill() = 0;",
+        "  virtual int decode() = 0;",
+        "  virtual int commit() = 0;",
+        "  virtual int stats() const = 0;",
+        "};",
+        "}",
+      ].join("\n"),
+      "src/runtime/impls.hpp": [
+        "#pragma once",
+        '#include "contracts/model.hpp"',
+        "namespace runtime {",
+        "class ModelA final : public contracts::IModel {",
+        "public:",
+        "  ModelA() = default;",
+        "  ~ModelA() override = default;",
+        "  ModelA(const ModelA&) = delete;",
+        "  ModelA& operator=(const ModelA&) = delete;",
+        "  int load() override;",
+        "  int reset() override;",
+        "  int prefill() override;",
+        "  int decode() override;",
+        "  int commit() override;",
+        "  int stats() const override;",
+        "};",
+        "class ModelB final : public contracts::IModel {",
+        "public:",
+        "  ModelB() = default;",
+        "  ~ModelB() override = default;",
+        "  ModelB(const ModelB&) = delete;",
+        "  ModelB& operator=(const ModelB&) = delete;",
+        "  int load() override;",
+        "  int reset() override;",
+        "  int prefill() override;",
+        "  int decode() override;",
+        "  int commit() override;",
+        "  int stats() const override;",
+        "};",
+        "class RunnerA {",
+        "public:",
+        "  RunnerA() = default;",
+        "  ~RunnerA() = default;",
+        "  RunnerA& operator=(const RunnerA&) = delete;",
+        "  RunnerA& operator=(RunnerA&&) = delete;",
+        "  int init();",
+        "  int step();",
+        "  int reset();",
+        "  int capacity() const;",
+        "  int offset() const;",
+        "  int alpha_only() const;",
+        "  int alpha_extra() const;",
+        "};",
+        "class RunnerB {",
+        "public:",
+        "  RunnerB() = default;",
+        "  ~RunnerB() = default;",
+        "  RunnerB& operator=(const RunnerB&) = delete;",
+        "  RunnerB& operator=(RunnerB&&) = delete;",
+        "  int init();",
+        "  int step();",
+        "  int reset();",
+        "  int capacity() const;",
+        "  int offset() const;",
+        "  int beta_only() const;",
+        "  int beta_extra() const;",
+        "};",
+        "}",
+      ].join("\n"),
+      "src/shaders/smem.metal": [
+        "#include <metal_stdlib>",
+        "using namespace metal;",
+        "struct TileM8 {",
+        "  float sc_a[64];",
+        "  float sc_b[64];",
+        "  half rb[64];",
+        "  union {",
+        "    struct { half w[64 * 34]; half x[8 * 36]; } s;",
+        "    float out[8 * 64];",
+        "  } tile;",
+        "};",
+        "struct TileM64 {",
+        "  float sc_a[64];",
+        "  float sc_b[64];",
+        "  half rb[64];",
+        "  union {",
+        "    struct { half w[64 * 66]; half x[64 * 68]; } s;",
+        "    float out[32 * 64];",
+        "  } tile;",
+        "};",
+      ].join("\n"),
+    });
+    const contract = {
+      schema_version: 2,
+      languages: ["cpp"],
+      scan_roots: ["src"],
+      layers: [
+        { id: "L0_Contracts", rank: 0, globs: ["src/contracts/**"], allow: [] },
+        { id: "L1_Runtime", rank: 1, globs: ["src/runtime/**"], allow: ["L0_Contracts"] },
+        { id: "L1_Shaders", rank: 1, globs: ["src/shaders/**"], allow: [] },
+      ],
+      dedup: { forbid_type_duplicates: true },
+    };
+    // GREEN: inheritance via `contracts::IModel`, deleted `operator=`, and distinct inline-union array extents produce 0 false type_duplicates
+    const green = evaluateContract(tmp, contract);
+    assert.equal(green.ok, true, JSON.stringify(green.violations));
+    const g = buildRepoGraph(tmp, contract, { useCache: false });
+    const runnerA = g.files["src/runtime/impls.hpp"]?.types.find((t) => t.simpleName === "RunnerA");
+    assert.ok(runnerA && !runnerA.methodNames.includes("operator="), JSON.stringify(runnerA?.methodNames));
+
+    // RED: an identical copy of TileM8 (same inline union dimensions) MUST still be flagged as type_duplicate
+    writeFiles(tmp, {
+      "src/shaders/smem_dup.metal": [
+        "#include <metal_stdlib>",
+        "using namespace metal;",
+        "struct TileM8Copy {",
+        "  float sc_a[64];",
+        "  float sc_b[64];",
+        "  half rb[64];",
+        "  union {",
+        "    struct { half w[64 * 34]; half x[8 * 36]; } s;",
+        "    float out[8 * 64];",
+        "  } tile;",
+        "};",
+      ].join("\n"),
+    });
+    const red = evaluateContract(tmp, contract);
+    assert.equal(red.ok, false);
+    assert.ok(
+      red.violations.some((v) => v.rule === "type_duplicate" && v.detail.includes("TileM8Copy") && v.detail.includes("TileM8")),
+      JSON.stringify(red.violations),
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

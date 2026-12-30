@@ -296,7 +296,8 @@ interface ProtoEntry {
 
 function normalizeBaseName(base: string): string {
   const noGen = base.replace(/[<[].*$/, "").trim();
-  return noGen.slice(noGen.lastIndexOf(".") + 1);
+  const cut = Math.max(noGen.lastIndexOf(".") + 1, noGen.includes("::") ? noGen.lastIndexOf("::") + 2 : 0);
+  return noGen.slice(cut);
 }
 
 function isInterfaceType(t: TypeFact, hasDataFields: boolean, hasMethods: boolean): boolean {
@@ -367,7 +368,7 @@ function extractTypeEntries(files: Readonly<Record<string, FileInfo>>): {
 
     const methodsByOwner = new Map<string, Set<string>>();
     for (const fn of info.functions) {
-      if (!fn.owner) continue;
+      if (!fn.owner || fn.name === "operator=") continue;
       const ms = methodsByOwner.get(fn.owner) ?? new Set<string>();
       ms.add(fn.name);
       methodsByOwner.set(fn.owner, ms);
@@ -617,7 +618,7 @@ export function detectStructuralTypeDuplicates(
 
   const n = entries.length;
   const ancSets = entries.map((e) => expandTransitiveBases(e.bases, basesBySimpleName));
-  const pubMethodSets = entries.map((e) => new Set([...e.methods].filter((m) => !m.startsWith("_"))));
+  const pubMethodSets = entries.map((e) => new Set([...e.methods].filter((m) => !m.startsWith("_") && m !== "operator=")));
   const dataCounts = entries.map((e) => [...e.fields.keys()].filter((k) => !k.startsWith("__method__:")).length);
   const candPairs = new Set<number>();
   addPrefixCandidatePairs(entries.map((e, i) => (dataCounts[i]! >= minFields && e.fields.size >= minFields ? [...e.fields.keys()] : [])), minSimilarity, n, candPairs);
