@@ -1211,3 +1211,193 @@ test("C++ namespaced topLevel, kPascalCase constants, fileScope static vars, cla
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("C++ nested Impl types, comma-separated fields, k=8/:: shingle precision, I/O effects, local statics, and contract-legal dedup FIX hints", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tectum-cpp-audit2-"));
+  try {
+    writeFiles(tmp, {
+      "src/policies/pure_ok.cpp": [
+        "#include <array>",
+        "#include <cstdint>",
+        "namespace app::policies {",
+        "int lookup_hex(std::size_t idx) {",
+        "  static constexpr std::array<char, 16U> kHex = {'0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f'};",
+        "  return kHex[idx & 15U];",
+        "}",
+        "void slru_push_head(int* prev, int* next, int* head, int* tail, int* count, int idx) {",
+        "  if (idx < 0 || head == nullptr || tail == nullptr) { return; }",
+        "  prev[idx] = -1;",
+        "  next[idx] = *head;",
+        "  if (*head != -1) { prev[*head] = idx; } else { *tail = idx; }",
+        "  *head = idx;",
+        "  ++(*count);",
+        "  const auto h = static_cast<std::size_t>(*head);",
+        "  if (h > 1024U) { *count = static_cast<int>(h); }",
+        "}",
+        "void slru_unlink(int* prev, int* next, int* head, int* tail, int* count, int idx) {",
+        "  if (idx < 0 || head == nullptr || tail == nullptr) { return; }",
+        "  if (prev[idx] != -1) { next[prev[idx]] = next[idx]; } else { *head = next[idx]; }",
+        "  if (next[idx] != -1) { prev[next[idx]] = prev[idx]; } else { *tail = prev[idx]; }",
+        "  if (*count > 0) { --(*count); }",
+        "  prev[idx] = -1;",
+        "  next[idx] = -1;",
+        "  const auto c = static_cast<std::size_t>(*count);",
+        "  if (c == 0U) { *head = -1; *tail = -1; }",
+        "}",
+        "}",
+      ].join("\n"),
+      "src/policies/pure_bad_static.cpp": [
+        "#include <atomic>",
+        "#include <cstdint>",
+        "namespace app::policies {",
+        "std::uint32_t next_id() {",
+        "  static std::atomic<std::uint32_t> counter{0U};",
+        "  return ++counter;",
+        "}",
+        "void mark_thread() {",
+        "  thread_local bool seen = false;",
+        "  seen = true;",
+        "}",
+        "}",
+      ].join("\n"),
+      "src/drivers/a/driver_a.hpp": [
+        "#pragma once",
+        "#include <cstdint>",
+        "namespace app::drivers::a {",
+        "inline constexpr std::uint32_t kSharedTileSize = 64U;",
+        "struct ProjLayoutA {",
+        "  std::uint32_t d_out, d_in;",
+        "  std::uint64_t offset_bytes, size_bytes;",
+        "};",
+        "}",
+      ].join("\n"),
+      "src/drivers/b/driver_b.hpp": [
+        "#pragma once",
+        "#include <cstdint>",
+        "namespace app::drivers::b {",
+        "inline constexpr std::uint32_t kSharedTileSize = 64U;",
+        "struct ProjLayoutB {",
+        "  std::uint32_t d_out;",
+        "  std::uint32_t d_in;",
+        "  std::uint64_t offset_bytes;",
+        "  std::uint64_t size_bytes;",
+        "};",
+        "}",
+      ].join("\n"),
+      "src/models/alpha/alpha_policy.hpp": [
+        "#pragma once",
+        "#include <cstdint>",
+        "#include <vector>",
+        "namespace app::models::alpha {",
+        "struct AlphaRouteResult {",
+        "  bool ok = false;",
+        "  std::vector<std::uint32_t> expert_ids;",
+        "  std::vector<float> expert_weights;",
+        "};",
+        "}",
+      ].join("\n"),
+      "src/models/beta/beta_policy.hpp": [
+        "#pragma once",
+        "#include <cstdint>",
+        "#include <vector>",
+        "namespace app::models::beta {",
+        "struct BetaRouteResult {",
+        "  bool ok = false;",
+        "  std::vector<std::uint32_t> expert_ids;",
+        "  std::vector<float> expert_weights;",
+        "};",
+        "}",
+      ].join("\n"),
+      "src/runtime/io_and_pimpl.cpp": [
+        "#include <cstdint>",
+        "#include <filesystem>",
+        "#include <fstream>",
+        "#include <sys/mman.h>",
+        "#include <fcntl.h>",
+        "namespace app::runtime {",
+        "class Runner { struct Impl; };",
+        "struct Runner::Impl {",
+        "  struct NestedMeta {",
+        "    float sc, bi;",
+        "    std::uint32_t count;",
+        "  };",
+        "  enum class NestedTag { kA, kB };",
+        "};",
+        "bool read_stream(const char* path) {",
+        "  std::ifstream ifs{path, std::ios::binary};",
+        "  return ifs.is_open();",
+        "}",
+        "bool write_stream(const char* path) {",
+        "  std::ofstream ofs(path);",
+        "  return ofs.is_open();",
+        "}",
+        "int open_dyn_read(const char* p, int flags) { return ::open(p, flags); }",
+        "int open_dyn_create(const char* p, int flags, mode_t m) { return ::open(p, flags, m); }",
+        "void remove_anchor(const char* p) { std::filesystem::remove(p); }",
+        "void* map_anon(std::size_t n) { return ::mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0); }",
+        "void* map_backing_file(std::size_t n, int fd) { return ::mmap(nullptr, n, PROT_READ, MAP_PRIVATE, fd, 0); }",
+        "}",
+      ].join("\n"),
+    });
+
+    const contract = {
+      schema_version: 2,
+      languages: ["cpp"],
+      scan_roots: ["src"],
+      layers: [
+        { id: "L0_Policies", rank: 0, globs: ["src/policies/**"], allow: [] },
+        { id: "L1_Contracts", rank: 1, globs: ["src/contracts/**"], allow: ["L0_Policies"] },
+        { id: "L2a_DriverA", rank: 2, globs: ["src/drivers/a/**"], allow: ["L0_Policies", "L1_Contracts"] },
+        { id: "L2a_DriverB", rank: 2, globs: ["src/drivers/b/**"], allow: ["L0_Policies", "L1_Contracts"] },
+        { id: "L2b_Models", rank: 3, globs: ["src/models/**"], allow: ["L0_Policies", "L1_Contracts"] },
+        { id: "L3_Runtime", rank: 4, globs: ["src/runtime/**"], allow: ["L0_Policies", "L1_Contracts", "L2a_DriverA", "L2a_DriverB", "L2b_Models"] },
+      ],
+      isolated_siblings: ["src/models/*"],
+      dedup: { forbid_type_duplicates: true, forbid_function_clones: true, forbid_duplicate_constants: true },
+      hygiene: { forbid_stored_static_var_layers: ["L0_Policies"] },
+    };
+
+    const g = buildRepoGraph(tmp, contract, { useCache: false });
+    const res = evaluateContract(tmp, contract, { useCache: false, useBaseline: false });
+
+    // 1. Out-of-line qualified nested types preserve outer class qualifier (`Runner::Impl::NestedMeta`)
+    const rtInfo = g.files["src/runtime/io_and_pimpl.cpp"]!;
+    assert.ok(rtInfo.types.some((t) => t.name === "app::runtime::Runner::Impl::NestedMeta"), JSON.stringify(rtInfo.types.map((t) => t.name)));
+    assert.ok(rtInfo.types.some((t) => t.name === "app::runtime::Runner::Impl::NestedTag"), JSON.stringify(rtInfo.types.map((t) => t.name)));
+
+    // 2. Comma-separated member fields (`float sc, bi;` and `std::uint32_t d_out, d_in;`) are all extracted
+    const metaProps = rtInfo.typeStoredProps.filter((p) => p.ownerType === "app::runtime::Runner::Impl::NestedMeta").map((p) => `${p.name}:${p.type}`);
+    assert.deepEqual(metaProps, ["sc:float", "bi:float", "count:std::uint32_t"]);
+    const drvAProps = g.files["src/drivers/a/driver_a.hpp"]!.typeStoredProps.map((p) => p.name);
+    assert.deepEqual(drvAProps, ["d_out", "d_in", "offset_bytes", "size_bytes"]);
+
+    // 3. C++ I/O effects: ifstream/ofstream var decls, ::open, filesystem::remove, file mmap vs anon mmap (0 FP)
+    const effOf = (name: string) => rtInfo.functions.find((f) => f.name === name)?.effects ?? [];
+    assert.deepEqual(effOf("read_stream"), ["fs_read"]);
+    assert.deepEqual(effOf("write_stream"), ["fs_write"]);
+    assert.deepEqual(effOf("open_dyn_read"), ["fs_read"]);
+    assert.deepEqual(effOf("open_dyn_create"), ["fs_write"]);
+    assert.deepEqual(effOf("remove_anchor"), ["fs_write"]);
+    assert.deepEqual(effOf("map_anon"), []);
+    assert.deepEqual(effOf("map_backing_file"), ["fs_read"]);
+
+    // 4. Function-local mutable static & thread_local caught in L0_Policies while static constexpr table has 0 FP
+    const staticVs = res.violations.filter((v) => v.rule === "stored_static_var");
+    assert.ok(staticVs.some((v) => v.detail.includes("counter")), JSON.stringify(staticVs));
+    assert.ok(staticVs.some((v) => v.detail.includes("seen")), JSON.stringify(staticVs));
+    assert.ok(!staticVs.some((v) => v.detail.includes("kHex")), JSON.stringify(staticVs));
+
+    // 5. Shingle k=8 + :: collapse eliminates opposite linked-list push vs unlink false clone
+    assert.ok(!res.violations.some((v) => v.rule === "function_clone" && v.detail.includes("slru_")), JSON.stringify(res.violations));
+
+    // 6. Contract-legal FIX hints across disallowed layers & isolated_siblings (never suggest illegal imports)
+    const drvDup = res.violations.find((v) => v.rule === "type_duplicate" && v.detail.includes("ProjLayoutB"));
+    assert.ok(drvDup?.detail.includes("Hoist shared type into a common allowed layer ([L0_Policies, L1_Contracts])"), drvDup?.detail);
+    const sibDup = res.violations.find((v) => v.rule === "type_duplicate" && v.detail.includes("BetaRouteResult"));
+    assert.ok(sibDup?.detail.includes("Hoist shared type into a common allowed layer ([L0_Policies, L1_Contracts])"), sibDup?.detail);
+    const constDup = res.violations.find((v) => v.rule === "duplicate_constant" && v.detail.includes("kSharedTileSize"));
+    assert.ok(constDup?.detail.includes("Hoist 'kSharedTileSize' into a common allowed layer ([L0_Policies, L1_Contracts])"), constDup?.detail);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

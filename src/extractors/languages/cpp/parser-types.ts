@@ -267,6 +267,35 @@ export function recordBodyOutput(acc: ParseAccum, body: BodyAnalysisResult): voi
   }
   for (const hp of body.hardcodedUserPaths) acc.hardcodedUserPaths.push(hp);
   for (const ur of body.unclosedResources) acc.unclosedResources.push(ur);
+  if (acc.dialect !== "metal") {
+    for (const ls of body.localStatics) {
+      const scopedName = `${body.fnName}::${ls.name}`;
+      acc.typeStoredProps.push({
+        name: ls.name,
+        mut: "var",
+        type: ls.type,
+        optional: ls.type.includes("optional<") || ls.type.includes("nullable"),
+        ownerType: null,
+        ownerLine: null,
+        static: true,
+        fileScope: true,
+        inLocalType: false,
+        untypedDictField: false,
+        line: ls.line,
+      });
+      acc.localStates.push({
+        id: `${acc.relPath}:${scopedName}`,
+        name: scopedName,
+        file: acc.relPath,
+        line: ls.line,
+        kind: classifyStateKind(ls.name, ls.type),
+        type: ls.type,
+        readers: [],
+        writers: [],
+      });
+      acc.stateRefs.push({ fn: body.fnName, name: scopedName, line: ls.line, mode: "write" });
+    }
+  }
 }
 
 export function handlePreprocessorToken(tok: CppToken, acc: ParseAccum, inFunction: boolean): void {

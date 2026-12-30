@@ -16,6 +16,7 @@ import { cmpStr } from "../core/graph.ts";
 import type { GraphIR, JsonObject } from "../core/ir.ts";
 import { checkBrokenCalls } from "./broken-calls.ts";
 import { checkLowCohesionModules, DEFAULT_MAX_COHESION_COMPONENTS, DEFAULT_MIN_COHESION_FAN_IN } from "./cohesion-checks.ts";
+import { siblingGroup } from "./gate-checks.ts";
 
 export interface DedupExceptionMaps {
   readonly typeDups: ReadonlyMap<string, number>;
@@ -429,6 +430,46 @@ export function checkStructuralHygiene(
   }
 }
 
+export interface DedupBoundaryCtx {
+  readonly layerAllow?: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly isolatedGlobs?: readonly string[];
+}
+
+function checkCanonicalImportAllowed(
+  fromFile: string,
+  fromLayer: string | null,
+  toFile: string,
+  toLayer: string | null,
+  layerRank: Readonly<Record<string, number>>,
+  boundary?: DedupBoundaryCtx,
+): { readonly allowed: boolean; readonly commonLayers: readonly string[] } {
+  if (!boundary) return { allowed: true, commonLayers: [] };
+  const isoGlobs = boundary.isolatedGlobs ?? [];
+  const isolated = isoGlobs.some((iso) => {
+    const g1 = siblingGroup(fromFile, iso);
+    const g2 = siblingGroup(toFile, iso);
+    return Boolean(g1 && g2 && g1[0] === g2[0] && g1[1] !== g2[1]);
+  });
+  const layerAllow = boundary.layerAllow;
+  const disallowedLayer = Boolean(
+    layerAllow && fromLayer && toLayer && fromLayer !== toLayer && !layerAllow.get(fromLayer)?.has(toLayer),
+  );
+  if (!isolated && !disallowedLayer) return { allowed: true, commonLayers: [] };
+  const common: string[] = [];
+  if (layerAllow && fromLayer && toLayer) {
+    const allowA = layerAllow.get(toLayer);
+    const allowB = layerAllow.get(fromLayer);
+    if (allowA && allowB) {
+      for (const lid of allowA) {
+        if (allowB.has(lid) && (!isolated || lid !== fromLayer)) common.push(lid);
+      }
+    }
+  }
+  const rankOf = (l: string): number => (Object.hasOwn(layerRank, l) ? (layerRank[l] ?? 999) : 999);
+  common.sort((a, b) => rankOf(a) - rankOf(b) || cmpStr(a, b));
+  return { allowed: false, commonLayers: common };
+}
+
 export function checkDedupRules(
   graph: GraphIR,
   contract: JsonObject,
@@ -436,6 +477,7 @@ export function checkDedupRules(
   ex: DedupExceptionMaps,
   addV: (rule: string, detail: string) => void,
   isTestOnlyFile?: (rel: string) => boolean,
+  boundary?: DedupBoundaryCtx,
 ): void {
   const dd = contract.dedup;
   if ("dedup" in contract && !isPlainObject(dd)) {
@@ -480,10 +522,16 @@ export function checkDedupRules(
       const exIdx = ex.typeDups.get(key);
       if (exIdx !== undefined) { ex.typeDupsUsed.add(exIdx); continue; }
       const capHint = d.capsA.length > 0 ? ` (@capability: ${d.capsA.join(", ")})` : "";
+      const impCheck = checkCanonicalImportAllowed(d.fileB, graph.files[d.fileB]?.layer ?? null, d.fileA, graph.files[d.fileA]?.layer ?? null, layerRank, boundary);
+      const hoistHint = impCheck.commonLayers.length > 0
+        ? `Hoist shared type into a common allowed layer ([${impCheck.commonLayers.join(", ")}]) instead of duplicating across isolated/disallowed layers.`
+        : "Hoist shared type into a common lower layer instead of duplicating across isolated/disallowed layers.";
       if (d.matchKind === "methods") {
-        addV("type_duplicate", `${d.fileB}:${d.lineB} '${d.typeB}' shares ${Math.round(d.similarity * 100)}% of lifecycle methods with ${d.fileA}:${d.lineA} '${d.typeA}' (shared: ${d.sharedFields.slice(0, 6).join(", ")}) | FIX: Unify with '${d.typeA}' in ${d.fileA}${capHint}.`);
+        const fix = impCheck.allowed ? `Unify with '${d.typeA}' in ${d.fileA}${capHint}.` : hoistHint;
+        addV("type_duplicate", `${d.fileB}:${d.lineB} '${d.typeB}' shares ${Math.round(d.similarity * 100)}% of lifecycle methods with ${d.fileA}:${d.lineA} '${d.typeA}' (shared: ${d.sharedFields.slice(0, 6).join(", ")}) | FIX: ${fix}`);
       } else {
-        addV("type_duplicate", `${d.fileB}:${d.lineB} '${d.typeB}' is ${Math.round(d.similarity * 100)}% structurally identical to ${d.fileA}:${d.lineA} '${d.typeA}' (shared fields: ${d.sharedFields.slice(0, 6).join(", ")}) | FIX: Reuse or extend '${d.typeA}' in ${d.fileA}${capHint}.`);
+        const fix = impCheck.allowed ? `Reuse or extend '${d.typeA}' in ${d.fileA}${capHint}.` : hoistHint;
+        addV("type_duplicate", `${d.fileB}:${d.lineB} '${d.typeB}' is ${Math.round(d.similarity * 100)}% structurally identical to ${d.fileA}:${d.lineA} '${d.typeA}' (shared fields: ${d.sharedFields.slice(0, 6).join(", ")}) | FIX: ${fix}`);
       }
     }
   }
@@ -518,6 +566,7 @@ export function checkDedupRules(
         }
       }
     }
+<<<<<<< HEAD
   }
   if (dd.forbid_duplicate_function_names === true) {
     const rawAllowFns = "allow_function_names" in dd ? dd.allow_function_names : [];
@@ -534,6 +583,26 @@ export function checkDedupRules(
           "duplicate_function_name",
           `${fd.dupFile}:${fd.dupLine} public function '${fd.name}' duplicates canonical ${fd.canonFile}:${fd.canonLine} | FIX: Reuse '${fd.name}' from ${fd.canonFile} or rename if genuinely distinct.`,
         );
+=======
+    const cdups = detectDuplicateConstants(graph.files, { layerRank, allowNames: new Set(rawAllow) });
+    const shortVal = (v: string): string => {
+      const c = v.replace(/\s+/g, " ").trim();
+      return c.length > 60 ? `${c.slice(0, 57)}...` : c;
+    };
+    for (const cd of cdups) {
+      const exIdx = ex.dupConsts.get(`${cd.name}\0${cd.dupFile}`);
+      if (exIdx !== undefined) { ex.dupConstsUsed.add(exIdx); continue; }
+      const impCheck = checkCanonicalImportAllowed(cd.dupFile, graph.files[cd.dupFile]?.layer ?? null, cd.canonFile, graph.files[cd.canonFile]?.layer ?? null, layerRank, boundary);
+      const fix = impCheck.allowed
+        ? `Import '${cd.canonName}' from ${cd.canonFile}.`
+        : impCheck.commonLayers.length > 0
+          ? `Hoist '${cd.canonName}' into a common allowed layer ([${impCheck.commonLayers.join(", ")}]) instead of duplicating across isolated/disallowed layers.`
+          : `Hoist '${cd.canonName}' into a common lower layer instead of duplicating across isolated/disallowed layers.`;
+      if (cd.valueDrift) {
+        addV("duplicate_constant", `${cd.dupFile}:${cd.dupLine} constant '${cd.name}'=${shortVal(cd.dupValue)} drifts from canonical ${cd.canonFile}:${cd.canonLine} (${shortVal(cd.canonValue)}) | FIX: ${fix}`);
+      } else {
+        addV("duplicate_constant", `${cd.dupFile}:${cd.dupLine} constant '${cd.name}' duplicates ${cd.canonFile}:${cd.canonLine} '${cd.canonName}' | FIX: ${fix}`);
+>>>>>>> 72570c4 (fix(cpp,python,dedup): calibrate C++ shingles, fix nested Impl/comma fields/I/O effects/local statics, filter Python HAS_* flags, and make dedup FIX hints contract-legal)
       }
     }
   }

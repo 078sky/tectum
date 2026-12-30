@@ -1217,3 +1217,78 @@ test("Python resource lifecycle: cleanup() + self-container ownership has 0 FP w
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("Python duplicate_constant: conditional optional-import feature flags (HAS_*) have 0 FP while single-value and real duplicates still fail", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tectum-py-has-flags-"));
+  try {
+    fs.mkdirSync(path.join(tmp, "pkg"), { recursive: true });
+    fs.writeFileSync(path.join(tmp, "pkg/__init__.py"), "");
+    fs.writeFileSync(
+      path.join(tmp, "pkg/mod_a.py"),
+      [
+        "import sys",
+        "try:",
+        "    import mlx.core as mx",
+        "    HAS_MLX = True",
+        "except ImportError:",
+        "    mx = None",
+        "    HAS_MLX = False",
+        "HAS_GPU = False",
+        "try:",
+        "    import torch",
+        "    HAS_GPU = True",
+        "except ImportError:",
+        "    pass",
+        "if sys.platform == 'darwin':",
+        "    PLATFORM_PAGE = 16384",
+        "else:",
+        "    PLATFORM_PAGE = 4096",
+        "if True:",
+        "    EVADE_CONST = 99",
+        "REAL_DUP = 42",
+      ].join("\n"),
+    );
+    fs.writeFileSync(
+      path.join(tmp, "pkg/mod_b.py"),
+      [
+        "import sys",
+        "try:",
+        "    import mlx.core as mx",
+        "    HAS_MLX = True",
+        "except ImportError:",
+        "    mx = None",
+        "    HAS_MLX = False",
+        "HAS_GPU = False",
+        "try:",
+        "    import torch",
+        "    HAS_GPU = True",
+        "except ImportError:",
+        "    pass",
+        "if sys.platform == 'darwin':",
+        "    PLATFORM_PAGE = 16384",
+        "else:",
+        "    PLATFORM_PAGE = 4096",
+        "if True:",
+        "    EVADE_CONST = 99",
+        "REAL_DUP = 42",
+      ].join("\n"),
+    );
+    const contract: JsonObject = {
+      schema_version: 2,
+      languages: ["python"],
+      scan_roots: ["pkg"],
+      scan_extensions: [".py"],
+      layers: [{ id: "L0", rank: 0, globs: ["pkg/**"], allow: ["L0"] }],
+      dedup: { forbid_duplicate_constants: true },
+    };
+    const { violations } = runPyGate(tmp, ["pkg/__init__.py", "pkg/mod_a.py", "pkg/mod_b.py"], contract);
+    const dups = violations.filter((v) => v.rule === "duplicate_constant");
+    assert.ok(!dups.some((v) => v.detail.includes("HAS_MLX")), `HAS_MLX optional-import guard must not fire duplicate_constant: ${JSON.stringify(dups)}`);
+    assert.ok(!dups.some((v) => v.detail.includes("HAS_GPU")), `HAS_GPU pre-initialized try/except guard must not fire duplicate_constant: ${JSON.stringify(dups)}`);
+    assert.ok(!dups.some((v) => v.detail.includes("PLATFORM_PAGE")), `multi-branch PLATFORM_PAGE must not fire duplicate_constant: ${JSON.stringify(dups)}`);
+    assert.ok(dups.some((v) => v.detail.includes("EVADE_CONST")), `single-value conditional evasion must still fail closed: ${JSON.stringify(dups)}`);
+    assert.ok(dups.some((v) => v.detail.includes("REAL_DUP")), `unconditional duplicate constant must still fail closed: ${JSON.stringify(dups)}`);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -378,6 +378,7 @@ export function evaluateContract(
     },
     addV,
     isTestOnlyFile,
+    { layerAllow, isolatedGlobs },
   );
   const unscannedSourceDirs = findUnscannedSourceDirs(repoRoot, contract);
   if (isPlainObject(contract.hygiene) && contract.hygiene.forbid_unscanned_source_dirs === true) {

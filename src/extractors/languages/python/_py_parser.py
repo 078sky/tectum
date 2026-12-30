@@ -59,6 +59,8 @@ class _FileParser:
         self.typing_aliases: set[str] = set()
         self.mod_state_names: dict[str, tuple[int, str, bool]] = {}
         self.mod_pub_var_idx: dict[str, int] = {}
+        self._const_vals: dict[str, set[str]] = {}
+        self._const_cond: set[str] = set()
         self.has_static_all, self.all_is_dynamic, self.all_exports = extract_static_all(tree)
         self.rebound_tc = self._find_rebound_tc()
 
@@ -372,7 +374,7 @@ class _FileParser:
         if is_pub:
             self.pub_decls.append({"kind": "type", "name": tnm, "sig": f"type {tnm}{tp} = {rhs}", "access": "public", "enclosingNonPublic": False, "line": st.lineno})
 
-    def _record_assign(self, st: ast.Assign | ast.AnnAssign) -> None:
+    def _record_assign(self, st: ast.Assign | ast.AnnAssign, conditional: bool = False) -> None:
         tgts = st.targets if isinstance(st, ast.Assign) else [st.target]
         ann = st.annotation if isinstance(st, ast.AnnAssign) else None
         val = st.value
@@ -398,6 +400,9 @@ class _FileParser:
                     self.regex_consts.append({"name": vnm, "value": raw_rx, "valueHash": raw_rx, "line": st.lineno})
                 if UPPER_RE.match(vnm) and is_literal_const(val):
                     raw_v = unparse_node(val)
+                    self._const_vals.setdefault(vnm, set()).add(raw_v)
+                    if conditional:
+                        self._const_cond.add(vnm)
                     if is_pub:
                         self.pub_consts.append({"name": vnm, "value": raw_v, "valueHash": raw_v, "line": st.lineno})
                     if isinstance(val, ast.Constant) and isinstance(val.value, str) and len(val.value) >= 16:
@@ -405,9 +410,17 @@ class _FileParser:
                     if vnm != "__all__":
                         self.mod_state_names[vnm] = (st.lineno, ann_s or "<inferred>", False)
                 elif is_mutable_expr(val) and vnm != "__all__":
+                    if UPPER_RE.match(vnm):
+                        self._const_vals.setdefault(vnm, set()).add("<dynamic>")
+                        if conditional:
+                            self._const_cond.add(vnm)
                     self.props.append({"name": vnm, "mut": "var", "type": ann_s or "<inferred>", "optional": False, "ownerType": None, "ownerLine": None, "static": False, "fileScope": True, "inLocalType": False, "untypedDictField": is_untyped_dict(ann), "line": st.lineno})
                     self.mod_state_names[vnm] = (st.lineno, ann_s or "<inferred>", True)
                 elif vnm != "__all__":
+                    if UPPER_RE.match(vnm):
+                        self._const_vals.setdefault(vnm, set()).add("<dynamic>")
+                        if conditional:
+                            self._const_cond.add(vnm)
                     self.mod_state_names[vnm] = (st.lineno, ann_s or "<inferred>", False)
                 if is_pub and vnm != "__all__":
                     decl_kind = "const" if (UPPER_RE.match(vnm) and is_literal_const(val)) else "var"
@@ -429,7 +442,7 @@ class _FileParser:
             elif TYPE_ALIAS_CLS is not None and isinstance(st, TYPE_ALIAS_CLS):
                 self._record_type_alias(st)
             elif isinstance(st, (ast.Assign, ast.AnnAssign)):
-                self._record_assign(st)
+                self._record_assign(st, conditional)
             elif isinstance(st, ast.If):
                 self._scan_dynamic_imports(st.test, None, False)
                 if is_main_guard(st):
@@ -490,6 +503,10 @@ def parse_py_file(src: str, rel_path: str, keep_stripped: bool) -> dict[str, Any
 
     parser = _FileParser(tree, rel_path, norm_toks, swallow_lines)
     parser.walk_top_stmts(tree.body, False)
+    dyn_consts = {nm for nm in parser._const_cond if len(parser._const_vals.get(nm, ())) > 1}
+    if dyn_consts:
+        parser.pub_consts = [c for c in parser.pub_consts if c["name"] not in dyn_consts]
+        parser.hi_consts = [c for c in parser.hi_consts if c["name"] not in dyn_consts]
 
     if parser.has_static_all and not parser.all_is_dynamic and parser.all_exports:
         for imp in parser.imports:

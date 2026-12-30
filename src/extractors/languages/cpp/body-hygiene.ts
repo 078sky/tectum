@@ -235,21 +235,124 @@ export function findFunctionBodyOrSemi(
   return { bodyOpen: -1, stmtEnd: endIdx };
 }
 
-export function computeCppShingles(tokens: readonly CppToken[], start: number, end: number, k = 5): string[] {
+export function computeCppShingles(tokens: readonly CppToken[], start: number, end: number, k = 8): string[] {
   const norm: string[] = [];
   for (let i = start; i <= end; i++) {
     const t = tokens[i]!;
     if (t.kind === "pp") continue;
+    if (t.kind === "punct" && t.text === "::" && i + 1 <= end && tokens[i + 1]!.kind === "ident") {
+      let j = i + 1;
+      while (j + 2 <= end && tokens[j + 1]!.text === "::" && tokens[j + 2]!.kind === "ident") j += 2;
+      const leaf = tokens[j]!.text;
+      norm.push(SHINGLE_PRESERVED_KW.has(leaf) ? leaf : "ID");
+      i = j;
+      continue;
+    }
+    if (t.kind === "ident") {
+      let j = i;
+      while (j + 2 <= end && tokens[j + 1]!.text === "::" && tokens[j + 2]!.kind === "ident") j += 2;
+      const leaf = tokens[j]!.text;
+      norm.push(SHINGLE_PRESERVED_KW.has(leaf) ? leaf : "ID");
+      i = j;
+      continue;
+    }
     if (t.kind === "number") norm.push("NUM");
     else if (t.kind === "string") norm.push("STR");
     else if (t.kind === "char") norm.push("CHAR");
-    else if (t.kind === "ident") norm.push(SHINGLE_PRESERVED_KW.has(t.text) ? t.text : "ID");
     else norm.push(t.text);
   }
   if (norm.length < k) return [];
   const out: string[] = [];
   for (let i = 0; i <= norm.length - k; i++) {
     out.push(crypto.createHash("sha1").update(norm.slice(i, i + k).join("|")).digest("hex").slice(0, 12));
+  }
+  return out;
+}
+
+export interface LocalStaticVar {
+  readonly name: string;
+  readonly type: string;
+  readonly line: number;
+}
+
+/** Scan function body for non-const/non-constexpr function-local `static` or `thread_local` mutable variables. */
+export function scanLocalMutableStatics(
+  tokens: readonly CppToken[],
+  bodyStart: number,
+  bodyEnd: number,
+): LocalStaticVar[] {
+  const out: LocalStaticVar[] = [];
+  let parenDepth = 0;
+  let atStmtStart = true;
+  for (let i = bodyStart + 1; i < bodyEnd; i++) {
+    const t = tokens[i]!;
+    if (t.kind === "pp") continue;
+    if (t.kind === "punct") {
+      if (t.text === "(") { parenDepth += 1; atStmtStart = false; continue; }
+      if (t.text === ")") { parenDepth = Math.max(0, parenDepth - 1); continue; }
+      if (parenDepth === 0 && (t.text === ";" || t.text === "{" || t.text === "}")) {
+        atStmtStart = true;
+        continue;
+      }
+      atStmtStart = false;
+      continue;
+    }
+    if (parenDepth > 0 || !atStmtStart) {
+      atStmtStart = false;
+      continue;
+    }
+    if (t.kind === "ident" && (t.text === "static" || t.text === "thread_local")) {
+      let j = i;
+      let isConst = false;
+      while (j < bodyEnd && tokens[j]!.kind === "ident" && (tokens[j]!.text === "static" || tokens[j]!.text === "thread_local" || tokens[j]!.text === "inline" || tokens[j]!.text === "const" || tokens[j]!.text === "constexpr" || tokens[j]!.text === "consteval" || tokens[j]!.text === "volatile")) {
+        if (tokens[j]!.text === "const" || tokens[j]!.text === "constexpr" || tokens[j]!.text === "consteval") isConst = true;
+        j += 1;
+      }
+      let semi = j;
+      let aD = 0;
+      let pD = 0;
+      let bD = 0;
+      let initIdx = -1;
+      while (semi < bodyEnd) {
+        const tx = tokens[semi]!.text;
+        if (tx === "<") aD += 1;
+        else if (tx === ">") aD = Math.max(0, aD - 1);
+        else if (tx === "(") {
+          if (aD === 0 && pD === 0 && bD === 0 && initIdx === -1) initIdx = semi;
+          pD += 1;
+        } else if (tx === ")") pD = Math.max(0, pD - 1);
+        else if (tx === "{") {
+          if (aD === 0 && pD === 0 && bD === 0 && initIdx === -1) initIdx = semi;
+          bD += 1;
+        } else if (tx === "}") bD = Math.max(0, bD - 1);
+        else if (tx === "=" && aD === 0 && pD === 0 && bD === 0 && initIdx === -1) initIdx = semi;
+        else if (tx === ";" && aD === 0 && pD === 0 && bD === 0) break;
+        semi += 1;
+      }
+      if (!isConst && semi < bodyEnd && tokens[semi]!.text === ";") {
+        let declEnd = initIdx !== -1 ? initIdx - 1 : semi - 1;
+        while (declEnd >= j && tokens[declEnd]!.text === "]") {
+          let bd = 0;
+          while (declEnd >= j) {
+            if (tokens[declEnd]!.text === "]") bd += 1;
+            else if (tokens[declEnd]!.text === "[") { bd -= 1; if (bd === 0) break; }
+            declEnd -= 1;
+          }
+          declEnd -= 1;
+        }
+        if (declEnd > j && tokens[declEnd]!.kind === "ident") {
+          const name = tokens[declEnd]!.text;
+          const typeStr = tokens.slice(j, declEnd).map((x) => x.text).join(" ").replace(/\s*::\s*/g, "::").replace(/\s*<\s*/g, "<").replace(/\s*>\s*/g, ">").replace(/\s*([*&])\s*/g, "$1").trim();
+          if (typeStr && !name.startsWith("__") && !typeStr.startsWith("const ")) {
+            out.push({ name, type: typeStr, line: t.line });
+          }
+        }
+      }
+      i = semi;
+      atStmtStart = true;
+      continue;
+    }
+    atStmtStart = false;
   }
   return out;
 }

@@ -21,6 +21,7 @@ const CLEANUP_METHOD_NAME_RE = /^(?:~|close|dispose|destroy|cleanup|shutdown|rel
 interface ClassMeta {
   readonly typeName: string;
   readonly simpleName: string;
+  readonly qualParts: readonly string[];
   readonly ownerKey: string;
   readonly kind: "class" | "struct" | "union";
   readonly declLine: number;
@@ -140,28 +141,59 @@ function recordClassMethod(
   });
 }
 
-function recordClassField(
+function splitTopLevelCommas(tokens: readonly CppToken[], start: number, end: number): [number, number][] {
+  const segs: [number, number][] = [];
+  let segStart = start;
+  let pD = 0;
+  let aD = 0;
+  let bD = 0;
+  let brD = 0;
+  for (let k = start; k <= end; k++) {
+    const tx = tokens[k]!.text;
+    if (tx === "(") pD += 1;
+    else if (tx === ")") pD = Math.max(0, pD - 1);
+    else if (tx === "<") aD += 1;
+    else if (tx === ">") aD = Math.max(0, aD - 1);
+    else if (tx === "[") bD += 1;
+    else if (tx === "]") bD = Math.max(0, bD - 1);
+    else if (tx === "{") brD += 1;
+    else if (tx === "}") brD = Math.max(0, brD - 1);
+    else if (tx === "," && pD === 0 && aD === 0 && bD === 0 && brD === 0) {
+      if (segStart <= k - 1) segs.push([segStart, k - 1]);
+      segStart = k + 1;
+    }
+  }
+  if (segStart <= end) segs.push([segStart, end]);
+  return segs;
+}
+
+function extractDeclaratorNameAndArrays(
   tokens: readonly CppToken[],
-  stmtStart: number,
-  stmtEnd: number,
-  quals: readonly string[],
-  access: "public" | "private" | "internal",
-  meta: ClassMeta,
-  acc: ParseAccum,
-  counts: { propCount: number; constPropCount: number },
-): void {
-  let scanEnd = stmtEnd - 1;
-  for (let k = stmtStart; k < stmtEnd; k++) {
-    if (tokens[k]!.text === "=" || tokens[k]!.text === "{" || tokens[k]!.text === ":") {
+  segStart: number,
+  segEnd: number,
+): { readonly nameIdx: number; readonly arraySuffix: string } {
+  let scanEnd = segEnd;
+  let pD = 0;
+  let aD = 0;
+  let bD = 0;
+  for (let k = segStart; k <= segEnd; k++) {
+    const tx = tokens[k]!.text;
+    if (tx === "(") pD += 1;
+    else if (tx === ")") pD = Math.max(0, pD - 1);
+    else if (tx === "<") aD += 1;
+    else if (tx === ">") aD = Math.max(0, aD - 1);
+    else if (tx === "[") bD += 1;
+    else if (tx === "]") bD = Math.max(0, bD - 1);
+    else if (pD === 0 && aD === 0 && bD === 0 && (tx === "=" || tx === "{" || tx === ":")) {
       scanEnd = k - 1;
       break;
     }
   }
   let nameIdx = -1;
-  for (let k = scanEnd; k >= stmtStart; k--) {
+  for (let k = scanEnd; k >= segStart; k--) {
     if (tokens[k]!.text === "]") {
       let bd = 0;
-      while (k >= stmtStart) {
+      while (k >= segStart) {
         if (tokens[k]!.text === "]") bd += 1;
         else if (tokens[k]!.text === "[") {
           bd -= 1;
@@ -176,11 +208,8 @@ function recordClassField(
       break;
     }
   }
-  if (nameIdx <= stmtStart) return;
-  const rawFname = tokens[nameIdx]!.text;
-  const fname = meta.fieldPrefix ? `${meta.fieldPrefix}${rawFname}` : rawFname;
   let arraySuffix = "";
-  if (nameIdx + 1 <= scanEnd && tokens[nameIdx + 1]!.text === "[") {
+  if (nameIdx !== -1 && nameIdx + 1 <= scanEnd && tokens[nameIdx + 1]!.text === "[") {
     let ai = nameIdx + 1;
     while (ai <= scanEnd && tokens[ai]!.text === "[") {
       let bd = 0;
@@ -200,30 +229,64 @@ function recordClassField(
       if (bd !== 0) break;
     }
   }
-  const baseType = collapseCppType(tokens, stmtStart, nameIdx - 1) || "unknown";
-  const ftype = arraySuffix ? `${baseType}${arraySuffix}` : baseType;
-  const isConst = quals.includes("const") || quals.includes("constexpr") || ftype.startsWith("const ");
+  return { nameIdx, arraySuffix };
+}
+
+function recordClassField(
+  tokens: readonly CppToken[],
+  stmtStart: number,
+  stmtEnd: number,
+  quals: readonly string[],
+  access: "public" | "private" | "internal",
+  meta: ClassMeta,
+  acc: ParseAccum,
+  counts: { propCount: number; constPropCount: number },
+): void {
+  const segs = splitTopLevelCommas(tokens, stmtStart, stmtEnd - 1);
+  if (segs.length === 0) return;
+  const first = extractDeclaratorNameAndArrays(tokens, segs[0]![0], segs[0]![1]);
+  if (first.nameIdx <= stmtStart) return;
+  const firstBaseType = collapseCppType(tokens, stmtStart, first.nameIdx - 1) || "unknown";
+  const sharedBaseRoot = firstBaseType.replace(/[*&\s]+$/, "") || firstBaseType;
   const isStatic = quals.includes("static");
   const line = tokens[stmtStart]!.line;
-  if (!isStatic) {
-    counts.propCount += 1;
-    if (isConst) counts.constPropCount += 1;
-  }
-  acc.typeStoredProps.push({
-    name: fname,
-    mut: isConst ? "const" : "var",
-    type: ftype,
-    optional: ftype.includes("optional<") || ftype.includes("nullable"),
-    ownerType: meta.typeName,
-    ownerLine: meta.declLine,
-    static: isStatic,
-    fileScope: false,
-    inLocalType: false,
-    untypedDictField: false,
-    line,
-  });
-  if (access === "public" && meta.ownerPublic && !meta.scope.inAnonNs) {
-    acc.publicDecls.push({ kind: "property", name: `${meta.typeName}.${fname}`, sig: ftype, access: "public", enclosingNonPublic: false, line });
+
+  for (let si = 0; si < segs.length; si++) {
+    const [segStart, segEnd] = segs[si]!;
+    const decl = si === 0 ? first : extractDeclaratorNameAndArrays(tokens, segStart, segEnd);
+    if (decl.nameIdx < segStart || (si === 0 && decl.nameIdx <= stmtStart)) continue;
+    const rawFname = tokens[decl.nameIdx]!.text;
+    const fname = meta.fieldPrefix ? `${meta.fieldPrefix}${rawFname}` : rawFname;
+    let baseType = firstBaseType;
+    if (si > 0) {
+      let ptrSfx = "";
+      for (let k = segStart; k < decl.nameIdx; k++) {
+        if (tokens[k]!.text === "*" || tokens[k]!.text === "&") ptrSfx += tokens[k]!.text;
+      }
+      baseType = `${sharedBaseRoot}${ptrSfx}`;
+    }
+    const ftype = decl.arraySuffix ? `${baseType}${decl.arraySuffix}` : baseType;
+    const isConst = quals.includes("const") || quals.includes("constexpr") || ftype.startsWith("const ");
+    if (!isStatic) {
+      counts.propCount += 1;
+      if (isConst) counts.constPropCount += 1;
+    }
+    acc.typeStoredProps.push({
+      name: fname,
+      mut: isConst ? "const" : "var",
+      type: ftype,
+      optional: ftype.includes("optional<") || ftype.includes("nullable"),
+      ownerType: meta.typeName,
+      ownerLine: meta.declLine,
+      static: isStatic,
+      fileScope: false,
+      inLocalType: false,
+      untypedDictField: false,
+      line,
+    });
+    if (access === "public" && meta.ownerPublic && !meta.scope.inAnonNs) {
+      acc.publicDecls.push({ kind: "property", name: `${meta.typeName}.${fname}`, sig: ftype, access: "public", enclosingNonPublic: false, line });
+    }
   }
 }
 
@@ -270,11 +333,11 @@ function parseClassBody(
           continue;
         }
       }
-      const nextIdx = parseCppTypeDecl(tokens, i, closeBrace - 1, { ...meta.scope, namespaces: [...meta.scope.namespaces, meta.simpleName], inClass: true }, acc);
+      const nextIdx = parseCppTypeDecl(tokens, i, closeBrace - 1, { ...meta.scope, namespaces: [...meta.scope.namespaces, ...meta.qualParts], inClass: true }, acc);
       if (nextIdx >= i) { i = nextIdx + 1; continue; }
     }
     if (tokens[i]!.text === "enum") {
-      const nextIdx = parseCppEnumDecl(tokens, i, closeBrace - 1, { ...meta.scope, namespaces: [...meta.scope.namespaces, meta.simpleName], inClass: true }, acc);
+      const nextIdx = parseCppEnumDecl(tokens, i, closeBrace - 1, { ...meta.scope, namespaces: [...meta.scope.namespaces, ...meta.qualParts], inClass: true }, acc);
       if (nextIdx >= i) { i = nextIdx + 1; continue; }
     }
     if (tokens[i]!.text === "using" || tokens[i]!.text === "typedef" || tokens[i]!.text === "friend" || tokens[i]!.text === "static_assert") {
@@ -393,7 +456,7 @@ export function parseCppTypeDecl(
     tokens,
     i,
     closeB,
-    { typeName: fullName, simpleName, ownerKey, kind: kw, declLine, ownerPublic: access === "public", scope },
+    { typeName: fullName, simpleName, qualParts, ownerKey, kind: kw, declLine, ownerPublic: access === "public", scope },
     acc,
   );
   if (!acc.seenTypeKeys.has(fullName)) {
