@@ -911,3 +911,49 @@ test("Resource tracker handles member-assigned ternary Metal encoders without FP
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("Metal kernel instantiation macros (#define KERNEL_MACRO(NAME, ...)) register defined shaders and dispatch edges", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tectum-metal-macro-"));
+  try {
+    writeFiles(tmp, {
+      "shaders/macro_ops.metal": [
+        "#include <metal_stdlib>",
+        "using namespace metal;",
+        "#define DEFINE_SCALE_KERNEL(NAME, SCALE) \\",
+        "  kernel void NAME(device float* x [[buffer(0)]], uint i [[thread_position_in_grid]]) { \\",
+        "    x[i] *= (SCALE); \\",
+        "  }",
+        "DEFINE_SCALE_KERNEL(scale_x2_f32, 2.0f)",
+        "DEFINE_SCALE_KERNEL(scale_x4_f32, 4.0f)",
+      ].join("\n"),
+      "src/dispatch.mm": [
+        "@import Metal;",
+        "void run_scale(id<MTLLibrary> lib) {",
+        '  id<MTLFunction> f = [lib newFunctionWithName:@"scale_x2_f32"];',
+        "  (void)f;",
+        "}",
+        "int main() { run_scale(nil); return 0; }",
+      ].join("\n"),
+    });
+    const contract = {
+      schema_version: 2,
+      languages: ["cpp"],
+      scan_roots: ["src", "shaders"],
+      layers: [
+        { id: "L0_Shaders", rank: 0, globs: ["shaders/**"], allow: [] },
+        { id: "L1_App", rank: 1, globs: ["src/**"], allow: ["L0_Shaders"] },
+      ],
+      hygiene: { forbid_orphan_modules_layers: ["L0_Shaders"] },
+    };
+    const g = buildRepoGraph(tmp, contract, { useCache: false });
+    const res = evaluateContract(tmp, contract);
+    assert.equal(res.ok, true, JSON.stringify(res.violations));
+    assert.ok(
+      g.edges.some((e) => e.from === "src/dispatch.mm" && e.to === "shaders/macro_ops.metal" && e.symbols.includes("scale_x2_f32")),
+      JSON.stringify(g.edges),
+    );
+    assert.ok(g.files["shaders/macro_ops.metal"]?.publicDecls.some((d) => d.name === "scale_x4_f32"));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

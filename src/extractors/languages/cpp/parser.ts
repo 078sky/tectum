@@ -328,6 +328,83 @@ function parseCppCallableOrVar(
   return stmtEnd;
 }
 
+function tryConsumeMetalKernelMacro(
+  tokens: readonly CppToken[],
+  idx: number,
+  endIdx: number,
+  acc: ParseAccum,
+): number {
+  const t = tokens[idx]!;
+  if (acc.dialect !== "metal" || t.kind !== "ident" || !acc.metalKernelMacros.has(t.text)) return -1;
+  if (idx + 1 > endIdx || tokens[idx + 1]!.text !== "(") return -1;
+  const closeP = findMatchingParen(tokens, idx + 1, endIdx);
+  if (closeP === -1) return -1;
+  const spec = acc.metalKernelMacros.get(t.text)!;
+  const args: CppToken[][] = [[]];
+  let depth = 0;
+  for (let k = idx + 2; k < closeP; k++) {
+    const tk = tokens[k]!;
+    if (tk.text === "(" || tk.text === "[" || tk.text === "<") depth += 1;
+    else if (tk.text === ")" || tk.text === "]" || tk.text === ">") depth = Math.max(0, depth - 1);
+    else if (tk.text === "," && depth === 0) { args.push([]); continue; }
+    args[args.length - 1]!.push(tk);
+  }
+  const nameTok = args[spec.nameParamIdx]?.[0];
+  if (nameTok && (nameTok.kind === "ident" || nameTok.kind === "string")) {
+    const shName = nameTok.kind === "string" ? nameTok.text.replace(/^"|"$/g, "") : nameTok.text;
+    if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(shName)) {
+      acc.definedShaders.push({ name: shName, stage: spec.stage, line: t.line });
+      acc.publicDecls.push({ kind: "function", name: shName, sig: "() -> metal_shader", access: "public", enclosingNonPublic: false, line: t.line });
+    }
+  }
+  return closeP + 1 <= endIdx && tokens[closeP + 1]!.text === ";" ? closeP + 2 : closeP + 1;
+}
+
+function tryConsumeConceptOrAlias(
+  tokens: readonly CppToken[],
+  i: number,
+  endIdx: number,
+  scope: ScopeCtx,
+  acc: ParseAccum,
+): number {
+  const cur = tokens[i]!;
+  if (cur.text === "concept" && i + 1 <= endIdx && tokens[i + 1]!.kind === "ident") {
+    const cname = tokens[i + 1]!.text;
+    let semi = i + 2;
+    while (semi <= endIdx && tokens[semi]!.text !== ";") {
+      if (tokens[semi]!.text === "{") { const cb = findMatchingBrace(tokens, semi, endIdx); if (cb !== -1) semi = cb; }
+      semi += 1;
+    }
+    const fullName = qualName(scope.namespaces, cname);
+    acc.types.push({ name: fullName, simpleName: cname, kind: "concept", access: scope.inAnonNs ? "private" : "public", bases: [], isDataModel: false, isFrozenModel: false, local: false, topLevel: scope.namespaces.length === 0, doc: findDoxygenBefore(acc.comments, cur.line), line: cur.line, endLine: tokens[Math.min(semi, endIdx)]!.endLine, methodNames: [] });
+    if (!scope.inAnonNs) acc.publicDecls.push({ kind: "concept", name: fullName, sig: "", access: "public", enclosingNonPublic: false, line: cur.line });
+    return semi + 1;
+  }
+  if (cur.text === "using") {
+    let semi = i + 1;
+    while (semi <= endIdx && tokens[semi]!.text !== ";") semi += 1;
+    if (i + 2 < semi && tokens[i + 1]!.kind === "ident" && tokens[i + 1]!.text !== "namespace" && tokens[i + 2]!.text === "=") {
+      const aliasName = tokens[i + 1]!.text;
+      const fullName = qualName(scope.namespaces, aliasName);
+      if (!acc.seenTypeKeys.has(fullName)) {
+        acc.seenTypeKeys.add(fullName);
+        acc.types.push({ name: fullName, simpleName: aliasName, kind: "type", access: scope.inAnonNs ? "private" : "public", bases: [], isDataModel: false, isFrozenModel: false, local: false, topLevel: scope.namespaces.length === 0, doc: findDoxygenBefore(acc.comments, cur.line), line: cur.line, endLine: tokens[Math.min(semi, endIdx)]!.endLine, methodNames: [] });
+        if (!scope.inAnonNs) acc.publicDecls.push({ kind: "type", name: fullName, sig: collapseCppType(tokens, i + 3, semi - 1), access: "public", enclosingNonPublic: false, line: cur.line });
+      }
+    }
+    return semi + 1;
+  }
+  if (cur.text === "typedef" || cur.text === "static_assert") {
+    let semi = i;
+    while (semi <= endIdx && tokens[semi]!.text !== ";") {
+      if (tokens[semi]!.text === "{") { const cb = findMatchingBrace(tokens, semi, endIdx); if (cb !== -1) semi = cb; }
+      semi += 1;
+    }
+    return semi + 1;
+  }
+  return -1;
+}
+
 function walkCppScope(tokens: readonly CppToken[], startIdx: number, endIdx: number, scope: ScopeCtx, acc: ParseAccum): void {
   const objcSink: ObjcParseSink = {
     relPath: acc.relPath,
@@ -349,6 +426,8 @@ function walkCppScope(tokens: readonly CppToken[], startIdx: number, endIdx: num
     const t = tokens[i]!;
     if (t.kind === "pp") { handlePreprocessorToken(t, acc, false); i += 1; continue; }
     if (t.text === ";" || t.text === "NS_ASSUME_NONNULL_BEGIN" || t.text === "NS_ASSUME_NONNULL_END") { i += 1; continue; }
+    const macroNext = tryConsumeMetalKernelMacro(tokens, i, endIdx, acc);
+    if (macroNext !== -1) { i = macroNext; continue; }
     if (t.kind === "objc_kw" && t.text === "@import") {
       let j = i + 1;
       const parts: string[] = [];
@@ -429,19 +508,8 @@ function walkCppScope(tokens: readonly CppToken[], startIdx: number, endIdx: num
     if (i > endIdx) break;
 
     const cur = tokens[i]!;
-    if (cur.text === "concept" && i + 1 <= endIdx && tokens[i + 1]!.kind === "ident") {
-      const cname = tokens[i + 1]!.text;
-      let semi = i + 2;
-      while (semi <= endIdx && tokens[semi]!.text !== ";") {
-        if (tokens[semi]!.text === "{") { const cb = findMatchingBrace(tokens, semi, endIdx); if (cb !== -1) semi = cb; }
-        semi += 1;
-      }
-      const fullName = qualName(scope.namespaces, cname);
-      acc.types.push({ name: fullName, simpleName: cname, kind: "concept", access: scope.inAnonNs ? "private" : "public", bases: [], isDataModel: false, isFrozenModel: false, local: false, topLevel: scope.namespaces.length === 0, doc: findDoxygenBefore(acc.comments, cur.line), line: cur.line, endLine: tokens[Math.min(semi, endIdx)]!.endLine, methodNames: [] });
-      if (!scope.inAnonNs) acc.publicDecls.push({ kind: "concept", name: fullName, sig: "", access: "public", enclosingNonPublic: false, line: cur.line });
-      i = semi + 1;
-      continue;
-    }
+    const aliasNext = tryConsumeConceptOrAlias(tokens, i, endIdx, scope, acc);
+    if (aliasNext !== -1) { i = aliasNext; continue; }
     if (cur.text === "struct" || cur.text === "class" || cur.text === "union") {
       const nextIdx = parseCppTypeDecl(tokens, i, endIdx, scope, acc);
       if (nextIdx >= i) { i = nextIdx + 1; continue; }
@@ -449,30 +517,6 @@ function walkCppScope(tokens: readonly CppToken[], startIdx: number, endIdx: num
     if (cur.text === "enum") {
       const nextIdx = parseCppEnumDecl(tokens, i, endIdx, scope, acc);
       if (nextIdx >= i) { i = nextIdx + 1; continue; }
-    }
-    if (cur.text === "using") {
-      let semi = i + 1;
-      while (semi <= endIdx && tokens[semi]!.text !== ";") semi += 1;
-      if (i + 2 < semi && tokens[i + 1]!.kind === "ident" && tokens[i + 1]!.text !== "namespace" && tokens[i + 2]!.text === "=") {
-        const aliasName = tokens[i + 1]!.text;
-        const fullName = qualName(scope.namespaces, aliasName);
-        if (!acc.seenTypeKeys.has(fullName)) {
-          acc.seenTypeKeys.add(fullName);
-          acc.types.push({ name: fullName, simpleName: aliasName, kind: "type", access: scope.inAnonNs ? "private" : "public", bases: [], isDataModel: false, isFrozenModel: false, local: false, topLevel: scope.namespaces.length === 0, doc: findDoxygenBefore(acc.comments, cur.line), line: cur.line, endLine: tokens[Math.min(semi, endIdx)]!.endLine, methodNames: [] });
-          if (!scope.inAnonNs) acc.publicDecls.push({ kind: "type", name: fullName, sig: collapseCppType(tokens, i + 3, semi - 1), access: "public", enclosingNonPublic: false, line: cur.line });
-        }
-      }
-      i = semi + 1;
-      continue;
-    }
-    if (cur.text === "typedef" || cur.text === "static_assert") {
-      let semi = i;
-      while (semi <= endIdx && tokens[semi]!.text !== ";") {
-        if (tokens[semi]!.text === "{") { const cb = findMatchingBrace(tokens, semi, endIdx); if (cb !== -1) semi = cb; }
-        semi += 1;
-      }
-      i = semi + 1;
-      continue;
     }
     i = Math.max(i + 1, parseCppCallableOrVar(tokens, i, endIdx, allAttrs, scope, acc) + 1);
   }
@@ -504,7 +548,7 @@ export function parseCppFile(src: string, relPath: string, keepStripped = false)
     fileConstStrings: new Map(), imports: [], includes: [], moduleExports: [], moduleImports: [], types: [], seenTypeKeys: new Set(),
     typeStoredProps: [], publicDecls: [], functions: [], publicConstants: [], highEntropyConstants: [], silentExcepts: [],
     inlineImports: [], hardcodedUserPaths: [], unclosedResources: [], missingCtxManagers: [], doors: [], localStates: [],
-    rawCalls: [], shaderRefs: [], directShaderLoaders: [], dynamicShaderCalls: [], fileStringLiterals: [], definedShaders: [], stateRefs: [], externStates: new Set(), declaredSymbols: new Set(), definedSymbols: new Set(),
+    rawCalls: [], shaderRefs: [], directShaderLoaders: [], dynamicShaderCalls: [], fileStringLiterals: [], definedShaders: [], metalKernelMacros: new Map(), stateRefs: [], externStates: new Set(), declaredSymbols: new Set(), definedSymbols: new Set(),
     explicitModule: null, parseError: null,
   };
 

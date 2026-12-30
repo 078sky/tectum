@@ -104,6 +104,7 @@ export interface ParseAccum {
   readonly dynamicShaderCalls: CppDynamicShaderCall[];
   readonly fileStringLiterals: CppFileStringLiteral[];
   readonly definedShaders: CppDefinedShader[];
+  readonly metalKernelMacros: Map<string, { readonly nameParamIdx: number; readonly stage: string }>;
   readonly stateRefs: RawStateRef[];
   readonly externStates: Set<string>;
   readonly declaredSymbols: Set<string>;
@@ -266,6 +267,21 @@ export function handlePreprocessorToken(tok: CppToken, acc: ParseAccum, inFuncti
       line: tok.line,
     });
     return;
+  }
+  if (acc.dialect === "metal") {
+    const km = /^#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)\(([^)]+)\)\s+(.+)$/.exec(tok.text);
+    if (km?.[1] && km[2] && km[3]) {
+      const mParams = km[2].split(",").map((s) => s.trim());
+      const body = km[3];
+      const stageM = /(?:\[\[\s*)?\b(kernel|vertex|fragment|mesh|object)\b(?:\s*\]\])?\s+(?:[A-Za-z_][A-Za-z0-9_<>:*&\s]*?\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(body);
+      const hostM = /\[\[\s*host_name\s*\(\s*#?\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*\]\]/.exec(body);
+      const nameParam = stageM?.[2] ?? hostM?.[1] ?? "";
+      const nameParamIdx = nameParam ? mParams.indexOf(nameParam) : -1;
+      if (nameParamIdx !== -1) {
+        acc.metalKernelMacros.set(km[1], { nameParamIdx, stage: stageM?.[1] ?? "kernel" });
+        return;
+      }
+    }
   }
   const defM = /^#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)[ \t]+(.+)$/.exec(tok.text);
   if (defM?.[1] && defM[2]) {
