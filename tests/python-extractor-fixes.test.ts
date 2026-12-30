@@ -1154,3 +1154,66 @@ test("Round 5 fixes (#35-#41): lazy Python import cycles, 2-field dataclass dedu
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("Python resource lifecycle: cleanup() + self-container ownership has 0 FP while leaks still fail", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tectum-py-cleanup-"));
+  try {
+    fs.mkdirSync(path.join(tmp, "pkg"), { recursive: true });
+    fs.writeFileSync(path.join(tmp, "pkg/__init__.py"), "");
+    fs.writeFileSync(
+      path.join(tmp, "pkg/stores.py"),
+      [
+        "import mmap",
+        "",
+        "class ManagedStore:",
+        "    def __init__(self, path_a: str, path_b: str) -> None:",
+        "        self._mmaps = {}",
+        "        self._extra = []",
+        '        fh = open(path_a, "w+b")',
+        "        mm = mmap.mmap(fh.fileno(), 4096)",
+        '        self._mmaps["a"] = (fh, mm)',
+        '        fh2 = open(path_b, "rb")',
+        "        self._extra.append(fh2)",
+        "    def cleanup(self) -> None:",
+        "        for fh, mm in self._mmaps.values():",
+        "            mm.close(); fh.close()",
+        "        for fh in self._extra:",
+        "            fh.close()",
+        "",
+        "class LeakyStore:",
+        "    def __init__(self, path_a: str) -> None:",
+        "        self._mmaps = {}",
+        '        fh = open(path_a, "w+b")',
+        "        mm = mmap.mmap(fh.fileno(), 4096)",
+        '        self._mmaps["a"] = (fh, mm)',
+        "",
+        "class PartialLeakyStore:",
+        "    def __init__(self, path_a: str) -> None:",
+        "        self._handles = []",
+        '        stray = open(path_a, "rb")',
+        "        _ = stray.read(4)",
+        "    def cleanup(self) -> None:",
+        "        for fh in self._handles:",
+        "            fh.close()",
+      ].join("\n"),
+    );
+    const contract: JsonObject = {
+      schema_version: 2,
+      languages: ["python"],
+      scan_roots: ["pkg"],
+      scan_extensions: [".py"],
+      layers: [{ id: "L0", rank: 0, globs: ["pkg/**"], allow: ["L0"] }],
+      hygiene: { forbid_missing_context_manager: true },
+    };
+    const { violations } = runPyGate(tmp, ["pkg/__init__.py", "pkg/stores.py"], contract);
+    const ctxVs = violations.filter((v) => v.rule === "missing_context_manager");
+    const unclosedVs = violations.filter((v) => v.rule === "unclosed_resource");
+    assert.equal(ctxVs.length, 1, JSON.stringify(ctxVs));
+    assert.ok(ctxVs[0]!.detail.includes("LeakyStore"), ctxVs[0]!.detail);
+    assert.ok(!unclosedVs.some((v) => v.detail.includes("ManagedStore")), `ManagedStore must have 0 unclosed_resource FP: ${JSON.stringify(unclosedVs)}`);
+    assert.ok(unclosedVs.some((v) => v.detail.includes("LeakyStore.__init__")), JSON.stringify(unclosedVs));
+    assert.ok(unclosedVs.some((v) => v.detail.includes("PartialLeakyStore.__init__")), JSON.stringify(unclosedVs));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -22,7 +22,7 @@ import type {
 import type { RawStateRef } from "../../protocol.ts";
 import type { BodyAnalysisResult, CppDirectShaderLoader, CppDynamicShaderCall, CppRawCall, CppRawShaderRef } from "./body-analysis.ts";
 import { CPP_PERSONAL_PATH_RE, findMatchingAngle, findMatchingParen, type PpIfFrame, stepPreprocessorIfStack } from "./body-hygiene.ts";
-import { type CppDialect, CPP_PRIMITIVE_TYPES, CPP_STORAGE_AND_QUALIFIERS } from "./dialect.ts";
+import { type CppDialect, CPP_PRIMITIVE_TYPES, CPP_STORAGE_AND_QUALIFIERS, isHeaderExt } from "./dialect.ts";
 import { type CppComment, type CppToken, decodeCppStringLiteral } from "./lexer.ts";
 
 interface CppRawInclude {
@@ -71,6 +71,7 @@ export interface ScopeCtx {
   readonly namespaces: readonly string[];
   readonly inAnonNs: boolean;
   readonly inExternC: boolean;
+  readonly inClass?: boolean;
 }
 
 export interface ParseAccum {
@@ -113,7 +114,15 @@ export interface ParseAccum {
   parseError: string | null;
 }
 
-const UPPER_CONST_RE = /^[A-Z][A-Z0-9_]{2,}$/;
+const CONST_NAME_RE = /^(?:[A-Z][A-Z0-9_]{2,}|k[A-Z][A-Za-z0-9_]{3,})$/;
+
+function normalizeCppConstVal(val: string, isString: boolean): string {
+  if (isString) return val;
+  return val
+    .replace(/\b(0[xXbB][0-9a-fA-F']+|\d[\d']*(?:\.[\d']*)?(?:[eE][+-]?\d+)?)[uUlLfF]+\b/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+}
 
 export function qualName(ns: readonly string[], name: string): string {
   return ns.length > 0 ? `${ns.join("::")}::${name}` : name;
@@ -154,16 +163,26 @@ export function checkCppBraceBalance(tokens: readonly CppToken[]): string | null
   return null;
 }
 
-export function addConstantFact(acc: ParseAccum, name: string, rawVal: string, line: number, isString: boolean): void {
+export function addConstantFact(
+  acc: ParseAccum,
+  name: string,
+  rawVal: string,
+  line: number,
+  isString: boolean,
+  isPublic = true,
+): void {
   const val = isString ? decodeCppStringLiteral(rawVal) : rawVal.trim();
   if (isString) acc.fileConstStrings.set(name, val);
   if (isString && !acc.isTestFile) {
     const pm = CPP_PERSONAL_PATH_RE.exec(val);
     if (pm?.[0]) acc.hardcodedUserPaths.push({ line, sample: pm[0].slice(0, 80) });
   }
-  if (!UPPER_CONST_RE.test(name)) return;
-  const hash = crypto.createHash("sha1").update(val).digest("hex").slice(0, 12);
-  acc.publicConstants.push({ name, value: val.slice(0, 120), valueHash: hash, line });
+  if (!CONST_NAME_RE.test(name)) return;
+  const norm = normalizeCppConstVal(val, isString);
+  const hash = crypto.createHash("sha1").update(norm).digest("hex").slice(0, 12);
+  if (isPublic) {
+    acc.publicConstants.push({ name, value: val.slice(0, 120), valueHash: hash, line });
+  }
   if (isString && val.length >= 16 && /[A-Za-z]/.test(val) && /\d/.test(val)) {
     acc.highEntropyConstants.push({ name, value: val.slice(0, 120), valueKey: hash, line });
   }
@@ -286,10 +305,11 @@ export function handlePreprocessorToken(tok: CppToken, acc: ParseAccum, inFuncti
   const defM = /^#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)[ \t]+(.+)$/.exec(tok.text);
   if (defM?.[1] && defM[2]) {
     const rhs = defM[2].trim();
+    const isPub = acc.dialect !== "metal" || isHeaderExt(acc.relPath);
     if (/^(?:@|u8|u|U|L)?"[^"]*"$/.test(rhs)) {
-      addConstantFact(acc, defM[1], rhs, tok.line, true);
+      addConstantFact(acc, defM[1], rhs, tok.line, true, isPub);
     } else if (/^[+-]?(?:0[xXbB][0-9a-fA-F']+|[\d']+(?:\.[\d']+)?(?:[eE][+-]?\d+)?[uUlLfF]*|true|false)$/.test(rhs)) {
-      addConstantFact(acc, defM[1], rhs, tok.line, false);
+      addConstantFact(acc, defM[1], rhs, tok.line, false, isPub);
     }
   }
 }

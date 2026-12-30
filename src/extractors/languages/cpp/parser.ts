@@ -8,6 +8,7 @@ import {
   CPP_CONTROL_KEYWORDS,
   CPP_STORAGE_AND_QUALIFIERS,
   detectCppDialect,
+  isHeaderExt,
   METAL_STAGE_QUALIFIERS,
   moduleAndPackageCpp,
 } from "./dialect.ts";
@@ -169,7 +170,7 @@ function recordCppCallable(
     name: fnSimple,
     owner: fullOwner,
     ownerPublic: !scope.inAnonNs,
-    topLevel: fullOwner === null && scope.namespaces.length === 0,
+    topLevel: fullOwner === null && !scope.inClass,
     access,
     kind: isGpu ? `metal_${gpuStage}` : fullOwner ? "method" : "function",
     sig: sigStr,
@@ -219,12 +220,41 @@ function recordCppCallable(
   }
 }
 
+const LITERAL_EXPR_OPS = new Set(["(", ")", "+", "-", "*", "/", "<<", ">>", "|", "&", "^"]);
+
+function extractConstRhsLiteral(
+  tokens: readonly CppToken[],
+  rhsStart: number,
+  rhsEnd: number,
+): { readonly rawVal: string; readonly isString: boolean } | null {
+  if (rhsStart > rhsEnd) return null;
+  if (rhsStart === rhsEnd) {
+    const t = tokens[rhsStart]!;
+    if (t.kind === "string") return { rawVal: t.text, isString: true };
+    if (t.kind === "number" || t.text === "true" || t.text === "false") return { rawVal: t.text, isString: false };
+    return null;
+  }
+  if (rhsStart + 1 === rhsEnd && (tokens[rhsStart]!.text === "-" || tokens[rhsStart]!.text === "+") && tokens[rhsEnd]!.kind === "number") {
+    return { rawVal: `${tokens[rhsStart]!.text}${tokens[rhsEnd]!.text}`, isString: false };
+  }
+  let hasNum = false;
+  const parts: string[] = [];
+  for (let i = rhsStart; i <= rhsEnd; i++) {
+    const tk = tokens[i]!;
+    if (tk.kind === "number") { hasNum = true; parts.push(tk.text); }
+    else if (tk.kind === "punct" && LITERAL_EXPR_OPS.has(tk.text)) parts.push(tk.text);
+    else return null;
+  }
+  return hasNum ? { rawVal: parts.join(" "), isString: false } : null;
+}
+
 function recordCppVarOrConst(
   tokens: readonly CppToken[],
   stmtStart: number,
   stmtEnd: number,
   eqIdx: number,
   quals: readonly string[],
+  scope: ScopeCtx,
   acc: ParseAccum,
 ): void {
   const declEnd = eqIdx !== -1 ? eqIdx - 1 : stmtEnd - 1;
@@ -261,10 +291,10 @@ function recordCppVarOrConst(
   const isExtern = quals.includes("extern");
 
   if (isConst && eqIdx !== -1 && eqIdx + 1 < stmtEnd) {
-    const rhs = tokens[eqIdx + 1]!;
-    if (rhs.kind === "string") addConstantFact(acc, varName, rhs.text, line, true);
-    else if (rhs.kind === "number" || rhs.text === "true" || rhs.text === "false" || (rhs.text === "-" && tokens[eqIdx + 2]?.kind === "number")) {
-      addConstantFact(acc, varName, rhs.text === "-" ? `-${tokens[eqIdx + 2]!.text}` : rhs.text, line, false);
+    const lit = extractConstRhsLiteral(tokens, eqIdx + 1, stmtEnd - 1);
+    if (lit) {
+      const isPublic = !scope.inAnonNs && !quals.includes("static") && (acc.dialect !== "metal" || isHeaderExt(acc.relPath));
+      addConstantFact(acc, varName, lit.rawVal, line, lit.isString, isPublic);
     }
   } else if (!isConst && !isExtern && !varName.startsWith("__") && acc.dialect !== "metal") {
     acc.localStates.push({
@@ -276,6 +306,19 @@ function recordCppVarOrConst(
       type: varType,
       readers: [],
       writers: [],
+    });
+    acc.typeStoredProps.push({
+      name: varName,
+      mut: "var",
+      type: varType,
+      optional: varType.includes("optional<") || varType.includes("nullable"),
+      ownerType: null,
+      ownerLine: null,
+      static: quals.includes("static"),
+      fileScope: true,
+      inLocalType: false,
+      untypedDictField: false,
+      line,
     });
   }
 }
@@ -324,7 +367,7 @@ function parseCppCallableOrVar(
     return located.stmtEnd;
   }
   if (stmtEnd === -1) return endIdx;
-  recordCppVarOrConst(tokens, stmtStart, stmtEnd, eqIdx, quals, acc);
+  recordCppVarOrConst(tokens, stmtStart, stmtEnd, eqIdx, quals, scope, acc);
   return stmtEnd;
 }
 
@@ -376,7 +419,7 @@ function tryConsumeConceptOrAlias(
       semi += 1;
     }
     const fullName = qualName(scope.namespaces, cname);
-    acc.types.push({ name: fullName, simpleName: cname, kind: "concept", access: scope.inAnonNs ? "private" : "public", bases: [], isDataModel: false, isFrozenModel: false, local: false, topLevel: scope.namespaces.length === 0, doc: findDoxygenBefore(acc.comments, cur.line), line: cur.line, endLine: tokens[Math.min(semi, endIdx)]!.endLine, methodNames: [] });
+    acc.types.push({ name: fullName, simpleName: cname, kind: "concept", access: scope.inAnonNs ? "private" : "public", bases: [], isDataModel: false, isFrozenModel: false, local: false, topLevel: !scope.inClass, doc: findDoxygenBefore(acc.comments, cur.line), line: cur.line, endLine: tokens[Math.min(semi, endIdx)]!.endLine, methodNames: [] });
     if (!scope.inAnonNs) acc.publicDecls.push({ kind: "concept", name: fullName, sig: "", access: "public", enclosingNonPublic: false, line: cur.line });
     return semi + 1;
   }
@@ -388,7 +431,7 @@ function tryConsumeConceptOrAlias(
       const fullName = qualName(scope.namespaces, aliasName);
       if (!acc.seenTypeKeys.has(fullName)) {
         acc.seenTypeKeys.add(fullName);
-        acc.types.push({ name: fullName, simpleName: aliasName, kind: "type", access: scope.inAnonNs ? "private" : "public", bases: [], isDataModel: false, isFrozenModel: false, local: false, topLevel: scope.namespaces.length === 0, doc: findDoxygenBefore(acc.comments, cur.line), line: cur.line, endLine: tokens[Math.min(semi, endIdx)]!.endLine, methodNames: [] });
+        acc.types.push({ name: fullName, simpleName: aliasName, kind: "type", access: scope.inAnonNs ? "private" : "public", bases: [], isDataModel: false, isFrozenModel: false, local: false, topLevel: !scope.inClass, doc: findDoxygenBefore(acc.comments, cur.line), line: cur.line, endLine: tokens[Math.min(semi, endIdx)]!.endLine, methodNames: [] });
         if (!scope.inAnonNs) acc.publicDecls.push({ kind: "type", name: fullName, sig: collapseCppType(tokens, i + 3, semi - 1), access: "public", enclosingNonPublic: false, line: cur.line });
       }
     }

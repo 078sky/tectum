@@ -27,7 +27,8 @@ FN_UNCLOSED_NAMES = frozenset({
 NT_PUBLIC_ATTRS = frozenset({"_fields", "_field_defaults", "_replace", "_asdict", "_make"})
 SYS_PATH_MUT_METHODS = frozenset({"insert", "append", "extend", "pop", "remove", "clear"})
 BROAD_EXC_NAMES = frozenset({"Exception", "BaseException"})
-CLEANUP_METHODS = frozenset({"__enter__", "__exit__", "__aenter__", "__aexit__", "close", "aclose", "shutdown", "dispose"})
+CLEANUP_METHODS = frozenset({"__enter__", "__exit__", "__aenter__", "__aexit__", "close", "aclose", "shutdown", "dispose", "cleanup"})
+_CONTAINER_STORE_METHODS = frozenset({"append", "add", "extend", "insert", "setdefault", "update"})
 
 
 def max_nesting(node: ast.AST, depth: int = 0) -> int:
@@ -131,6 +132,7 @@ def _collect_safe_resource_calls(nodes: list[ast.AST], class_has_cleanup: bool, 
     safe_calls: set[int] = set()
     closed_vars: set[str] = set()
     returned_vars: set[str] = set()
+    self_owned_vars: set[str] = set()
     for n in nodes:
         if isinstance(n, (ast.With, ast.AsyncWith)):
             for item in n.items:
@@ -138,7 +140,7 @@ def _collect_safe_resource_calls(nodes: list[ast.AST], class_has_cleanup: bool, 
                     if isinstance(sub, ast.Call):
                         safe_calls.add(id(sub))
         elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute):
-            if n.func.attr in ("close", "aclose", "shutdown", "dispose"):
+            if n.func.attr in ("close", "aclose", "shutdown", "dispose", "cleanup"):
                 if isinstance(n.func.value, ast.Name):
                     closed_vars.add(n.func.value.id)
                 elif isinstance(n.func.value, ast.Attribute):
@@ -148,17 +150,48 @@ def _collect_safe_resource_calls(nodes: list[ast.AST], class_has_cleanup: bool, 
                     for sub in ast.walk(arg):
                         if isinstance(sub, ast.Call):
                             safe_calls.add(id(sub))
+            elif (
+                class_has_cleanup
+                and n.func.attr in _CONTAINER_STORE_METHODS
+                and isinstance(n.func.value, ast.Attribute)
+                and isinstance(n.func.value.value, ast.Name)
+                and n.func.value.value.id == "self"
+            ):
+                for arg in (*n.args, *(kw.value for kw in n.keywords)):
+                    for sub in ast.walk(arg):
+                        if isinstance(sub, ast.Name):
+                            self_owned_vars.add(sub.id)
+                        elif isinstance(sub, ast.Call):
+                            safe_calls.add(id(sub))
         elif allow_returned and isinstance(n, ast.Return) and n.value is not None:
             for sub in ast.walk(n.value):
                 if isinstance(sub, ast.Name):
                     returned_vars.add(sub.id)
                 elif isinstance(sub, ast.Call):
                     safe_calls.add(id(sub))
+        elif class_has_cleanup and isinstance(n, (ast.Assign, ast.AnnAssign)) and n.value is not None:
+            tgts = n.targets if isinstance(n, ast.Assign) else [n.target]
+            for t in tgts:
+                if (
+                    isinstance(t, ast.Subscript)
+                    and isinstance(t.value, ast.Attribute)
+                    and isinstance(t.value.value, ast.Name)
+                    and t.value.value.id == "self"
+                ):
+                    for sub in ast.walk(n.value):
+                        if isinstance(sub, ast.Name):
+                            self_owned_vars.add(sub.id)
+                        elif isinstance(sub, ast.Call):
+                            safe_calls.add(id(sub))
     for n in nodes:
         if isinstance(n, (ast.Assign, ast.AnnAssign)) and isinstance(n.value, ast.Call):
             tgts = n.targets if isinstance(n, ast.Assign) else [n.target]
             for t in tgts:
-                if isinstance(t, ast.Name) and (t.id in closed_vars or (allow_returned and t.id in returned_vars)):
+                if isinstance(t, ast.Name) and (
+                    t.id in closed_vars
+                    or (allow_returned and t.id in returned_vars)
+                    or (class_has_cleanup and t.id in self_owned_vars)
+                ):
                     safe_calls.add(id(n.value))
                 elif isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == "self":
                     if class_has_cleanup or dotted_name(t) in closed_vars:

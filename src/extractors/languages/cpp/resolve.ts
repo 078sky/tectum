@@ -363,10 +363,23 @@ function mergeCppStates(
   parsedByRel: ReadonlyMap<string, CppParsedFile>,
   reachableByFile: ReadonlyMap<string, ReadonlySet<string>>,
 ): StateNode[] {
-  const stateByName = new Map<string, { readonly node: StateNode; readonly readers: StateAccess[]; readonly writers: StateAccess[]; readonly seen: Set<string> }>();
+  type StateBucket = { readonly node: StateNode; readonly readers: StateAccess[]; readonly writers: StateAccess[]; readonly seen: Set<string> };
+  const stateByName = new Map<string, StateBucket>();
+  const memberStatesByLeaf = new Map<string, { readonly owner: string; readonly bucket: StateBucket }[]>();
   for (const rel of relList) {
     for (const st of files[rel]!.localStates) {
-      if (!stateByName.has(st.name)) stateByName.set(st.name, { node: st, readers: [], writers: [], seen: new Set() });
+      if (!stateByName.has(st.name)) {
+        const bucket: StateBucket = { node: st, readers: [], writers: [], seen: new Set() };
+        stateByName.set(st.name, bucket);
+        const sep = st.name.lastIndexOf("::");
+        if (sep !== -1) {
+          const owner = st.name.slice(0, sep);
+          const leaf = st.name.slice(sep + 2);
+          if (owner && leaf) {
+            (memberStatesByLeaf.get(leaf) ?? memberStatesByLeaf.set(leaf, []).get(leaf)!).push({ owner, bucket });
+          }
+        }
+      }
     }
   }
   const externByFile = new Map<string, Set<string>>();
@@ -378,7 +391,14 @@ function mergeCppStates(
     const visibleExterns = new Set<string>();
     for (const f of reachable) for (const ex of externByFile.get(f) ?? []) visibleExterns.add(ex);
     for (const ref of parsed.stateRefs) {
-      const bucket = stateByName.get(ref.name);
+      let bucket = stateByName.get(ref.name);
+      if (!bucket) {
+        const cands = memberStatesByLeaf.get(ref.name);
+        if (cands) {
+          const hit = cands.find((c) => ref.fn.includes(`${c.owner}.`) || ref.fn.includes(`${c.owner}::`));
+          if (hit) bucket = hit.bucket;
+        }
+      }
       if (!bucket) continue;
       if (bucket.node.file !== rel && !reachable.has(bucket.node.file) && !visibleExterns.has(ref.name)) continue;
       const ak = `${rel}:${ref.fn}:${ref.line}:${ref.mode}`;

@@ -270,11 +270,11 @@ function parseClassBody(
           continue;
         }
       }
-      const nextIdx = parseCppTypeDecl(tokens, i, closeBrace - 1, { ...meta.scope, namespaces: [...meta.scope.namespaces, meta.simpleName] }, acc);
+      const nextIdx = parseCppTypeDecl(tokens, i, closeBrace - 1, { ...meta.scope, namespaces: [...meta.scope.namespaces, meta.simpleName], inClass: true }, acc);
       if (nextIdx >= i) { i = nextIdx + 1; continue; }
     }
     if (tokens[i]!.text === "enum") {
-      const nextIdx = parseCppEnumDecl(tokens, i, closeBrace - 1, { ...meta.scope, namespaces: [...meta.scope.namespaces, meta.simpleName] }, acc);
+      const nextIdx = parseCppEnumDecl(tokens, i, closeBrace - 1, { ...meta.scope, namespaces: [...meta.scope.namespaces, meta.simpleName], inClass: true }, acc);
       if (nextIdx >= i) { i = nextIdx + 1; continue; }
     }
     if (tokens[i]!.text === "using" || tokens[i]!.text === "typedef" || tokens[i]!.text === "friend" || tokens[i]!.text === "static_assert") {
@@ -407,7 +407,7 @@ export function parseCppTypeDecl(
       isDataModel: bodyRes.propCount > 0 && bodyRes.methodNames.length <= 2,
       isFrozenModel: bodyRes.allConstProps,
       local: false,
-      topLevel: scope.namespaces.length === 0,
+      topLevel: !scope.inClass && qualPrefix.length === 0,
       doc: findDoxygenBefore(acc.comments, declLine),
       line: declLine,
       endLine: tokens[closeB]!.endLine,
@@ -449,7 +449,7 @@ export function parseCppEnumDecl(tokens: readonly CppToken[], startIdx: number, 
       isDataModel: true,
       isFrozenModel: true,
       local: false,
-      topLevel: scope.namespaces.length === 0,
+      topLevel: !scope.inClass,
       doc: findDoxygenBefore(acc.comments, declLine),
       line: declLine,
       endLine: tokens[closeB]!.endLine,

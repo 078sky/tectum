@@ -154,8 +154,10 @@ const NON_STATE_IDENTS = new Set([
   "NS",
 ]);
 
-const FS_READ_FUNCS = new Set(["ifstream", "directory_iterator", "recursive_directory_iterator", "dataWithContentsOfFile", "stringWithContentsOfFile", "contentsAtPath"]);
-const FS_WRITE_FUNCS = new Set(["ofstream", "fwrite", "create_directory", "create_directories", "remove_all", "copy_file", "writeToFile", "createFileAtPath"]);
+const FS_READ_FUNCS = new Set(["ifstream", "fread", "pread", "preadv", "directory_iterator", "recursive_directory_iterator", "dataWithContentsOfFile", "stringWithContentsOfFile", "contentsAtPath"]);
+const FS_WRITE_FUNCS = new Set(["ofstream", "fwrite", "pwrite", "pwritev", "fsync", "fdatasync", "create_directory", "create_directories", "remove_all", "copy_file", "writeToFile", "createFileAtPath"]);
+const POSIX_OPEN_WRITE_FLAGS = new Set(["O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "O_APPEND"]);
+const POSIX_OPEN_READ_FLAGS = new Set(["O_RDONLY"]);
 const EXEC_FUNCS = new Set(["system", "popen", "execv", "execve", "execvp", "execl", "execlp", "posix_spawn", "fork"]);
 const HTTP_FUNCS = new Set(["curl_easy_perform", "curl_multi_perform", "dataTaskWithURL", "dataTaskWithRequest", "downloadTaskWithURL"]);
 const ENV_FUNCS = new Set(["getenv", "setenv", "unsetenv", "putenv"]);
@@ -172,6 +174,15 @@ function detectCallEffect(leaf: string, callee: string, argStart: number, argEnd
       }
     }
     return "fs_read";
+  }
+  if (leaf === "open") {
+    let sawRead = false;
+    for (let i = argStart; i <= argEnd; i++) {
+      const tx = tokens[i]!.text;
+      if (POSIX_OPEN_WRITE_FLAGS.has(tx)) return "fs_write";
+      if (POSIX_OPEN_READ_FLAGS.has(tx)) sawRead = true;
+    }
+    if (sawRead) return "fs_read";
   }
   if (SQL_FUNCS.has(leaf)) {
     for (let i = argStart; i <= argEnd; i++) {

@@ -1104,3 +1104,110 @@ test("C++ qualified :: base inheritance, deleted special members (= delete), and
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("C++ namespaced topLevel, kPascalCase constants, fileScope static vars, class-static state writers, and POSIX I/O effects", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tectum-cpp-ns-"));
+  try {
+    writeFiles(tmp, {
+      "src/policies/cfg.hpp": [
+        "#pragma once",
+        "#include <cstdint>",
+        "namespace app::policies {",
+        "inline constexpr std::uint32_t kPageSize = 4096U;",
+        "inline constexpr std::uint64_t kBufBytes = 64ULL * 1024ULL;",
+        "struct PolicyModel { int a; int b; int c; };",
+        "class PolicyHost {",
+        "  struct NestedDetail { int x; int y; };",
+        "public:",
+        "  int compute() const { return 1; }",
+        "};",
+        "inline int pure_helper(int v) { return v + 1; }",
+        "}",
+      ].join("\n"),
+      "src/policies/bad_state.cpp": [
+        "namespace app::policies {",
+        "static int g_mut_counter = 0;",
+        "}",
+      ].join("\n"),
+      "src/runtime/worker.hpp": [
+        "#pragma once",
+        "#include <atomic>",
+        "#include <cstdint>",
+        "namespace app::runtime {",
+        "inline constexpr std::uint32_t kPageSize = 8192U;",
+        "inline constexpr std::uint64_t kBufBytes = 64 * 1024;",
+        "struct RogueModel { int p; int q; int r; };",
+        "class Pool {",
+        "public:",
+        "  void init();",
+        "private:",
+        "  static std::atomic<std::uint64_t> instance_counter_;",
+        "};",
+        "}",
+      ].join("\n"),
+      "src/runtime/worker.cpp": [
+        '#include "runtime/worker.hpp"',
+        "#include <fcntl.h>",
+        "#include <unistd.h>",
+        "namespace app::runtime {",
+        "namespace {",
+        "constexpr std::uint32_t kPageSize = 1234U;",
+        "}",
+        "std::atomic<std::uint64_t> Pool::instance_counter_{0ULL};",
+        "void Pool::init() {",
+        "  const auto id = ++instance_counter_;",
+        "  int fd = ::open(path, O_RDONLY);",
+        "  ::pread(fd, buf, 64, 0);",
+        "  int wfd = ::open(out_path, O_WRONLY | O_CREAT);",
+        "  ::pwrite(wfd, buf, 64, 0);",
+        "  ::fsync(wfd);",
+        "  (void)id;",
+        "}",
+        "}",
+      ].join("\n"),
+    });
+    const contract = {
+      schema_version: 2,
+      languages: ["cpp"],
+      scan_roots: ["src"],
+      layers: [
+        { id: "L0_Policies", rank: 0, globs: ["src/policies/**"], allow: [] },
+        { id: "L1_Runtime", rank: 1, globs: ["src/runtime/**"], allow: ["L0_Policies"] },
+      ],
+      data_boundaries: { model_layers: ["L0_Policies"] },
+      dedup: { forbid_duplicate_constants: true },
+      hygiene: { forbid_stored_static_var_layers: ["L0_Policies"] },
+    };
+
+    const g = buildRepoGraph(tmp, contract, { useCache: false });
+    const cfgInfo = g.files["src/policies/cfg.hpp"]!;
+    const policyModel = cfgInfo.types.find((t) => t.simpleName === "PolicyModel");
+    const nestedDetail = cfgInfo.types.find((t) => t.simpleName === "NestedDetail");
+    const pureFn = cfgInfo.functions.find((f) => f.name === "pure_helper");
+    assert.equal(policyModel?.topLevel, true);
+    assert.equal(nestedDetail?.topLevel, false);
+    assert.equal(pureFn?.topLevel, true);
+
+    // Class-static state writer resolved across unqualified `++instance_counter_`
+    const poolState = g.states.find((s) => s.name === "Pool::instance_counter_");
+    assert.ok(poolState, JSON.stringify(g.states));
+    assert.equal(poolState.writers.length, 1, JSON.stringify(poolState));
+    assert.equal(poolState.writers[0]!.file, "src/runtime/worker.cpp");
+
+    // POSIX pread/pwrite/fsync/open effects captured
+    const initFn = g.files["src/runtime/worker.cpp"]!.functions.find((f) => f.name === "init");
+    assert.ok(initFn?.effects.includes("fs_read") && initFn?.effects.includes("fs_write"), JSON.stringify(initFn?.effects));
+
+    // Gate checks: model_outside_layer, stored_static_var, duplicate_constant (drift vs non-drift, anon-ns excluded)
+    const res = evaluateContract(tmp, contract, { useCache: false });
+    assert.equal(res.ok, false);
+    assert.ok(res.violations.some((v) => v.rule === "model_outside_layer" && v.detail.includes("RogueModel")), JSON.stringify(res.violations));
+    assert.ok(res.violations.some((v) => v.rule === "stored_static_var" && v.detail.includes("g_mut_counter")), JSON.stringify(res.violations));
+    const dupConsts = res.violations.filter((v) => v.rule === "duplicate_constant");
+    assert.ok(dupConsts.some((v) => v.detail.includes("kPageSize") && v.detail.includes("drifts")), JSON.stringify(dupConsts));
+    assert.ok(dupConsts.some((v) => v.detail.includes("kBufBytes") && !v.detail.includes("drifts")), JSON.stringify(dupConsts));
+    assert.ok(!dupConsts.some((v) => v.detail.includes("src/runtime/worker.cpp")), `anon-ns constant must stay file-private: ${JSON.stringify(dupConsts)}`);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
