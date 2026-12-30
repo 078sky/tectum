@@ -57,15 +57,26 @@ function addSafeRepoDir(repoReal: string, baseDir: string, rawDir: string, out: 
   }
 }
 
+const COMPILE_DB_DIR_RE = /^(?:build|out|cmake-build)(?:[-_].+)?$/i;
+
 function parseCompileCommandsDirs(repoRoot: string, repoReal: string, out: Set<string>): void {
-  const cands = [
+  const cands = new Set<string>([
     "compile_commands.json",
     "build/compile_commands.json",
     "out/compile_commands.json",
     "cmake-build-debug/compile_commands.json",
     "cmake-build-release/compile_commands.json",
-  ];
-  for (const rel of cands) {
+  ]);
+  try {
+    for (const ent of fs.readdirSync(repoRoot, { withFileTypes: true })) {
+      if (ent.isDirectory() && COMPILE_DB_DIR_RE.test(ent.name)) {
+        cands.add(`${ent.name}/compile_commands.json`);
+      }
+    }
+  } catch {
+    // allow-swallow unreadable repo root falls back to standard compile_commands locations
+  }
+  for (const rel of [...cands].sort(cmpStr)) {
     const abs = path.join(repoRoot, rel);
     if (!fs.existsSync(abs)) continue;
     try {
@@ -230,8 +241,23 @@ function buildHeaderToImplMap(
     if (!isImplExt(implRel)) continue;
     const implStem = stemOf(implRel);
     const implDefs = new Set(implParsed.definedSymbols);
+    const hdrClosure = new Set<string>();
+    const q: string[] = [];
     for (const dep of directDeps.get(implRel) ?? []) {
-      if (!isHeaderExt(dep)) continue;
+      if (isHeaderExt(dep) && !hdrClosure.has(dep)) {
+        hdrClosure.add(dep);
+        q.push(dep);
+      }
+    }
+    for (let head = 0; head < q.length; head += 1) {
+      for (const nxt of directDeps.get(q[head]!) ?? []) {
+        if (isHeaderExt(nxt) && !hdrClosure.has(nxt)) {
+          hdrClosure.add(nxt);
+          q.push(nxt);
+        }
+      }
+    }
+    for (const dep of hdrClosure) {
       const hdrParsed = parsedByRel.get(dep);
       if (!hdrParsed) continue;
       const stemMatch = stemOf(dep) === implStem;
@@ -368,6 +394,129 @@ function mergeCppStates(
     .sort((a, b) => cmpStr(a.id, b.id));
 }
 
+function addLoaderParamAlias(map: Map<string, Set<number>>, fnName: string, paramIdx: number): void {
+  const add = (key: string): void => {
+    const s = map.get(key) ?? map.set(key, new Set()).get(key)!;
+    s.add(paramIdx);
+  };
+  add(fnName);
+  const dot = fnName.lastIndexOf(".");
+  if (dot !== -1) {
+    const owner = fnName.slice(0, dot);
+    const leaf = fnName.slice(dot + 1);
+    const simpleOwner = owner.split("::").pop()!;
+    add(`${simpleOwner}.${leaf}`);
+    add(`${simpleOwner}::${leaf}`);
+    add(leaf);
+  } else {
+    const col = fnName.lastIndexOf("::");
+    if (col !== -1) add(fnName.slice(col + 2));
+  }
+}
+
+function resolveWrapperShaderRefs(
+  relList: readonly string[],
+  parsedByRel: ReadonlyMap<string, CppParsedFile>,
+  directDeps: ReadonlyMap<string, ReadonlySet<string>>,
+  reachableByFile: ReadonlyMap<string, ReadonlySet<string>>,
+  shaderIndex: ReadonlyMap<string, readonly { readonly file: string; readonly stage: string; readonly line: number }[]>,
+  emitShaderLink: (fromRel: string, fromFn: string, shaderName: string, line: number, inLoop: boolean) => void,
+): void {
+  if (shaderIndex.size === 0) return;
+  const loadersByFile = new Map<string, Map<string, Set<number>>>();
+  const loaderExactFns = new Map<string, Set<string>>();
+  const registerLoader = (rel: string, fnName: string, paramIdx: number): boolean => {
+    const exactKey = `${fnName}#${paramIdx}`;
+    const exact = loaderExactFns.get(rel) ?? loaderExactFns.set(rel, new Set()).get(rel)!;
+    if (exact.has(exactKey)) return false;
+    exact.add(exactKey);
+    const aliases = loadersByFile.get(rel) ?? loadersByFile.set(rel, new Map()).get(rel)!;
+    addLoaderParamAlias(aliases, fnName, paramIdx);
+    return true;
+  };
+  for (const rel of relList) {
+    for (const dl of parsedByRel.get(rel)!.directShaderLoaders) registerLoader(rel, dl.fn, dl.paramIdx);
+  }
+  const loaderParamSlotsForCall = (rel: string, callee: string, leaf: string): Set<number> | null => {
+    const normCallee = callee.replace("::", ".");
+    let merged: Set<number> | null = null;
+    for (const candFile of reachableByFile.get(rel) ?? []) {
+      const loaders = loadersByFile.get(candFile);
+      if (!loaders) continue;
+      const hit = loaders.get(callee) ?? loaders.get(normCallee) ?? loaders.get(leaf);
+      if (hit) {
+        if (!merged) merged = new Set();
+        for (const idx of hit) merged.add(idx);
+      }
+    }
+    return merged;
+  };
+  // Transitive fixed-point discovery of multi-hop shader-loader wrappers using exact parameter-slot flow
+  for (let pass = 0; pass < 4; pass++) {
+    let changed = false;
+    for (const rel of relList) {
+      for (const rc of parsedByRel.get(rel)!.rawCalls) {
+        if (!rc.argParamMap || rc.argParamMap.length === 0) continue;
+        const reqSlots = loaderParamSlotsForCall(rel, rc.callee, rc.leaf);
+        if (!reqSlots) continue;
+        for (const [argIdx, outerParamIdx] of rc.argParamMap) {
+          if (reqSlots.has(argIdx) && registerLoader(rel, rc.fromFn, outerParamIdx)) changed = true;
+        }
+      }
+    }
+    if (!changed) break;
+  }
+
+  for (const rel of relList) {
+    const parsed = parsedByRel.get(rel)!;
+    if (parsed.dialect === "metal") continue;
+    let dynSite: { readonly fromFn: string; readonly line: number; readonly inLoop: boolean } | null =
+      parsed.dynamicShaderCalls[0] ?? null;
+    const exactLoaders = loaderExactFns.get(rel);
+    const isLoaderFn = (fnName: string): boolean => {
+      if (!exactLoaders) return false;
+      for (const k of exactLoaders) if (k.startsWith(`${fnName}#`)) return true;
+      return false;
+    };
+    for (const rc of parsed.rawCalls) {
+      const reqSlots = loaderParamSlotsForCall(rel, rc.callee, rc.leaf);
+      if (!reqSlots) continue;
+      let matchedDirect = false;
+      for (const arg of rc.stringArgs ?? []) {
+        if (shaderIndex.has(arg)) {
+          emitShaderLink(rel, rc.fromFn, arg, rc.line, rc.inLoop);
+          matchedDirect = true;
+        }
+      }
+      if (!matchedDirect && !isLoaderFn(rc.fromFn) && !dynSite) {
+        dynSite = { fromFn: rc.fromFn, line: rc.line, inLoop: rc.inLoop };
+      }
+    }
+    if (dynSite) {
+      let tableHits = 0;
+      for (const lit of parsed.fileStringLiterals) {
+        if (shaderIndex.has(lit.value)) {
+          emitShaderLink(rel, dynSite.fromFn, lit.value, lit.line, dynSite.inLoop);
+          tableHits += 1;
+        }
+      }
+      if (tableHits === 0) {
+        const relDir = path.posix.dirname(rel);
+        for (const dep of directDeps.get(rel) ?? []) {
+          if (!isHeaderExt(dep) || path.posix.dirname(dep) !== relDir) continue;
+          const depParsed = parsedByRel.get(dep);
+          if (!depParsed) continue;
+          for (const lit of depParsed.fileStringLiterals) {
+            if (shaderIndex.has(lit.value)) {
+              emitShaderLink(rel, dynSite.fromFn, lit.value, lit.line, dynSite.inLoop);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 export function assembleCppBatch(
   repoRoot: string,
   parsedByRel: ReadonlyMap<string, CppParsedFile>,
@@ -433,6 +582,19 @@ export function assembleCppBatch(
   };
 
   const callEdges: CallEdge[] = [];
+  const seenShaderCall = new Set<string>();
+  const emitShaderLink = (fromRel: string, fromFn: string, shaderName: string, line: number, inLoop: boolean): void => {
+    const hits = shaderIndex.get(shaderName);
+    if (!hits || hits.length === 0) return;
+    const targetFile = closestByDirPrefix(fromRel, hits.map((h) => h.file));
+    addEdge(fromRel, targetFile, shaderName, true);
+    addSymUse(targetFile, shaderName, fromRel);
+    const key = `${fromRel}:${fromFn}:${targetFile}:${shaderName}:${line}`;
+    if (seenShaderCall.has(key)) return;
+    seenShaderCall.add(key);
+    callEdges.push({ fromFile: fromRel, fromFn, toFile: targetFile, toFn: shaderName, line, inLoop, isAsync: false, argTypes: [], returnType: "metal_shader", effects: [] });
+  };
+
   for (const rel of relList) {
     const parsed = parsedByRel.get(rel)!;
     const privs: PrivateImportFact[] = [...parsed.info.privateImports];
@@ -450,16 +612,12 @@ export function assembleCppBatch(
       if (dst) addEdge(rel, dst, mi.name, true);
     }
     for (const shRef of parsed.shaderRefs) {
-      const hits = shaderIndex.get(shRef.shaderFn);
-      if (!hits || hits.length === 0) continue;
-      const targetFile = closestByDirPrefix(rel, hits.map((h) => h.file));
-      addEdge(rel, targetFile, shRef.shaderFn, true);
-      addSymUse(targetFile, shRef.shaderFn, rel);
-      callEdges.push({ fromFile: rel, fromFn: shRef.fromFn, toFile: targetFile, toFn: shRef.shaderFn, line: shRef.line, inLoop: shRef.inLoop, isAsync: false, argTypes: [], returnType: "metal_shader", effects: [] });
+      emitShaderLink(rel, shRef.fromFn, shRef.shaderFn, shRef.line, shRef.inLoop);
     }
   }
 
   const reachableByFile = resolveCppCalls(relList, files, parsedByRel, directDeps, addSymUse, callEdges);
+  resolveWrapperShaderRefs(relList, parsedByRel, directDeps, reachableByFile, shaderIndex, emitShaderLink);
   const states = mergeCppStates(relList, files, parsedByRel, reachableByFile);
   const edges: DependencyEdge[] = [...edgeMap.values()]
     .map((e) => ({ from: e.from, to: e.to, fromLayer: layerByRel.get(e.from) ?? null, toLayer: layerByRel.get(e.to) ?? null, symbols: [...e.symbols].sort(cmpStr), value: e.value }))

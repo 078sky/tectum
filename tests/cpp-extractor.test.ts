@@ -611,3 +611,252 @@ test("Metal 3 [[host_name]] template kernels, nested ObjC sends, extern C doors,
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("C++20 operator= parsing, fixed-size array type_duplicate precision, .metalh, and build-* compile_commands", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tectum-cpp-precision-"));
+  try {
+    writeFiles(tmp, {
+      "build-release/compile_commands.json": JSON.stringify([
+        {
+          directory: tmp,
+          arguments: ["clang++", "-std=c++20", "-I", "priv_inc", "-c", "src/driver.mm"],
+          file: "src/driver.mm",
+        },
+      ]),
+      "priv_inc/shared_cfg.hpp": "#pragma once\nstruct SharedCfg { int a; int b; int c; };\n",
+      "shaders/tile_common.metalh": [
+        "#pragma once",
+        "#include <metal_stdlib>",
+        "inline float fast_act(float x) { return x > 0.0f ? x : 0.0f; }",
+      ].join("\n"),
+      "shaders/smem_tiles.metal": [
+        "#include <metal_stdlib>",
+        '#include "tile_common.metalh"',
+        "using namespace metal;",
+        "struct Tile32x64Smem {",
+        "  half p_f16[32 * 64];",
+        "  float row_m[32];",
+        "  float row_l[32];",
+        "  float row_alpha[32];",
+        "};",
+        "struct Tile64x32Smem {",
+        "  half p_f16[64 * 32];",
+        "  float row_m[64];",
+        "  float row_l[64];",
+        "  float row_alpha[64];",
+        "};",
+        "kernel void run_tile_act(device float* x [[buffer(0)]], uint i [[thread_position_in_grid]]) { x[i] = fast_act(x[i]); }",
+      ].join("\n"),
+      "src/driver.hpp": [
+        "#pragma once",
+        "class Driver {",
+        "public:",
+        "  Driver() noexcept;",
+        "  Driver& operator=(Driver&&) noexcept;",
+        "  bool operator==(const Driver& o) const noexcept;",
+        "  int operator()(int x) const noexcept;",
+        "  static int counter_;",
+        "};",
+      ].join("\n"),
+      "src/driver.mm": [
+        '#include "driver.hpp"',
+        '#include "shared_cfg.hpp"',
+        "int Driver::counter_ = 0;",
+        "Driver::Driver() noexcept = default;",
+        "Driver& Driver::operator=(Driver&&) noexcept = default;",
+        "bool Driver::operator==(const Driver&) const noexcept { return true; }",
+        "int Driver::operator()(int x) const noexcept { return x + Driver::counter_; }",
+        "int main() { Driver d; SharedCfg c{}; return d(c.a); }",
+      ].join("\n"),
+    });
+
+    const contract = {
+      schema_version: 2,
+      languages: ["cpp"],
+      scan_roots: ["src", "shaders", "priv_inc"],
+      layers: [
+        { id: "L0_Inc", rank: 0, globs: ["priv_inc/**"], allow: [] },
+        { id: "L1_Shaders", rank: 1, globs: ["shaders/**"], allow: [] },
+        { id: "L2_App", rank: 2, globs: ["src/**"], allow: ["L0_Inc", "L1_Shaders"] },
+      ],
+      dedup: { forbid_type_duplicates: true, min_type_fields: 3 },
+      data_boundaries: { forbid_multi_writer_state: true },
+    };
+
+    const g = buildRepoGraph(tmp, contract, { useCache: false });
+    const green = evaluateContract(tmp, contract);
+    assert.equal(green.ok, true, JSON.stringify(green.violations));
+    // `.metalh` is scanned as metal dialect and resolved from `.metal`
+    assert.equal(g.files["shaders/tile_common.metalh"]?.language, "metal");
+    assert.ok(g.edges.some((e) => e.from === "shaders/smem_tiles.metal" && e.to === "shaders/tile_common.metalh"));
+    // `build-release/compile_commands.json` resolved `priv_inc/shared_cfg.hpp`
+    assert.ok(g.edges.some((e) => e.from === "src/driver.mm" && e.to === "priv_inc/shared_cfg.hpp"));
+    // `operator=` must NEVER create a phantom global state named `operator`
+    assert.ok(!g.states.some((s) => s.name === "operator"), JSON.stringify(g.states));
+    // Out-of-line static member preserves clean type without gluing `Driver::`
+    const st = g.states.find((s) => s.name === "Driver::counter_");
+    assert.ok(st && st.type === "int", JSON.stringify(st));
+
+    // RED: genuinely identical fixed-size array struct MUST still be caught as `type_duplicate`
+    writeFiles(tmp, {
+      "shaders/dup_tile.metal": [
+        "#include <metal_stdlib>",
+        "struct DupTile32x64Smem {",
+        "  half p_f16[32 * 64];",
+        "  float row_m[32];",
+        "  float row_l[32];",
+        "  float row_alpha[32];",
+        "};",
+      ].join("\n"),
+    });
+    const redDup = evaluateContract(tmp, contract);
+    assert.equal(redDup.ok, false);
+    assert.ok(
+      redDup.violations.some((v) => v.rule === "type_duplicate" && v.detail.includes("DupTile32x64Smem") && v.detail.includes("Tile32x64Smem")),
+      JSON.stringify(redDup.violations),
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Transitive Metal shader-loader wrappers, descriptor tables, and 2-hop PIMPL *_internal.h orphan reachability", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tectum-cpp-wrappers-"));
+  try {
+    writeFiles(tmp, {
+      "src/drivers/metal/shaders/ops.metal": [
+        "#include <metal_stdlib>",
+        "using namespace metal;",
+        "kernel void k_direct_wrap(device float* x [[buffer(0)]], uint i [[thread_position_in_grid]]) { x[i] += 1.0f; }",
+        "kernel void k_table_disp(device float* x [[buffer(0)]], uint i [[thread_position_in_grid]]) { x[i] += 2.0f; }",
+        "kernel void k_twohop_wrap(device float* x [[buffer(0)]], uint i [[thread_position_in_grid]]) { x[i] += 3.0f; }",
+        "kernel void k_lambda_wrap(device float* x [[buffer(0)]], uint i [[thread_position_in_grid]]) { x[i] += 4.0f; }",
+      ].join("\n"),
+      "src/drivers/metal/shaders/dead.metal": [
+        "#include <metal_stdlib>",
+        "kernel void k_never_used(device float* x [[buffer(0)]], uint i [[thread_position_in_grid]]) { x[i] = 0.0f; }",
+      ].join("\n"),
+      "src/drivers/metal/metal_ctx.h": [
+        "#pragma once",
+        "@import Metal;",
+        "struct MetalCtx {",
+        "  static id<MTLComputePipelineState> load_pipeline(id<MTLLibrary> lib, NSString* name);",
+        "};",
+      ].join("\n"),
+      "src/drivers/metal/metal_ctx.mm": [
+        '#include "metal_ctx.h"',
+        "id<MTLComputePipelineState> MetalCtx::load_pipeline(id<MTLLibrary> lib, NSString* name) {",
+        "  id<MTLFunction> fn = [lib newFunctionWithName:name];",
+        "  (void)fn;",
+        "  return nil;",
+        "}",
+      ].join("\n"),
+      "src/drivers/metal/include/engine.hpp": [
+        "#pragma once",
+        "namespace drv {",
+        "class Engine {",
+        "public:",
+        "  void init();",
+        "  void run_extra();",
+        "  void init_with_ctx(void* ctx);",
+        "private:",
+        "  struct Impl;",
+        "};",
+        "} // namespace drv",
+      ].join("\n"),
+      "src/drivers/metal/engine_internal.h": [
+        "#pragma once",
+        '#include "include/engine.hpp"',
+        '#include "metal_ctx.h"',
+        "namespace drv {",
+        "struct Engine::Impl {",
+        "  void dispatch_part();",
+        "};",
+        "} // namespace drv",
+      ].join("\n"),
+      "src/drivers/metal/engine.mm": [
+        '#include "engine_internal.h"',
+        "namespace drv {",
+        "static id<MTLComputePipelineState> load_checked(id<MTLLibrary> lib, NSString* kname) {",
+        "  return MetalCtx::load_pipeline(lib, kname);",
+        "}",
+        "void Engine::init() {",
+        '  (void)MetalCtx::load_pipeline(nil, @"k_direct_wrap");',
+        '  (void)load_checked(nil, @"k_twohop_wrap");',
+        "}",
+        "} // namespace drv",
+      ].join("\n"),
+      "src/drivers/metal/engine_split_part.mm": [
+        '#include "engine_internal.h"',
+        "namespace drv {",
+        'struct PipeSpec { NSString* name; };',
+        'static const PipeSpec kSpecs[] = { { @"k_table_disp" } };',
+        "void Engine::Impl::dispatch_part() {",
+        "  for (const auto& ps : kSpecs) (void)MetalCtx::load_pipeline(nil, ps.name);",
+        "}",
+        "void Engine::run_extra() {}",
+        "void Engine::init_with_ctx(id<MTLLibrary> ctx) {",
+        "  const auto lp = [&](NSString* name) { return MetalCtx::load_pipeline(ctx, name); };",
+        '  (void)lp(@"k_lambda_wrap");',
+        "}",
+        "} // namespace drv",
+      ].join("\n"),
+      // Unrelated dead PIMPL class with `struct Impl` MUST stay orphan (no bare `Impl` collision!)
+      "src/drivers/metal/dead_pimpl.hpp": [
+        "#pragma once",
+        "namespace drv { class DeadThing { struct Impl; }; }",
+      ].join("\n"),
+      "src/drivers/metal/dead_pimpl.mm": [
+        '#include "dead_pimpl.hpp"',
+        '#include "engine_internal.h"',
+        "namespace drv { struct DeadThing::Impl { void noop() {} }; }",
+      ].join("\n"),
+      // Non-GPU CLI file containing a string matching a kernel name MUST NOT get a false Metal edge!
+      "src/cli/main.cpp": [
+        '#include "drivers/metal/include/engine.hpp"',
+        "int main() {",
+        '  const char* help = "k_never_used";',
+        "  (void)help;",
+        "  drv::Engine e; e.init(); e.run_extra();",
+        "  return 0;",
+        "}",
+      ].join("\n"),
+    });
+
+    const contract = {
+      schema_version: 2,
+      languages: ["cpp"],
+      scan_roots: ["src"],
+      layers: [
+        { id: "L1_Metal", rank: 0, globs: ["src/drivers/metal/**"], allow: [] },
+        { id: "L2_CLI", rank: 1, globs: ["src/cli/**"], allow: ["L1_Metal"] },
+      ],
+      hygiene: {
+        forbid_orphan_modules_layers: ["L1_Metal"],
+      },
+    };
+
+    const g = buildRepoGraph(tmp, contract, { useCache: false });
+    const res = evaluateContract(tmp, contract);
+    // Verify wrapper, 2-hop wrapper, and descriptor-table dispatch all created edges to `ops.metal`
+    assert.ok(
+      g.edges.some((e) => e.from === "src/drivers/metal/engine.mm" && e.to === "src/drivers/metal/shaders/ops.metal" && e.symbols.includes("k_direct_wrap") && e.symbols.includes("k_twohop_wrap")),
+      JSON.stringify(g.edges),
+    );
+    assert.ok(
+      g.edges.some((e) => e.from === "src/drivers/metal/engine_split_part.mm" && e.to === "src/drivers/metal/shaders/ops.metal" && e.symbols.includes("k_table_disp") && e.symbols.includes("k_lambda_wrap")),
+      JSON.stringify(g.edges),
+    );
+    // Non-GPU CLI must NEVER get a false edge to `dead.metal`
+    assert.ok(!g.edges.some((e) => e.from === "src/cli/main.cpp" && e.to.endsWith(".metal")), JSON.stringify(g.edges));
+
+    // Only genuinely dead files (`dead.metal`, `dead_pimpl.hpp`, `dead_pimpl.mm`) are orphans; live split-TU + internal header + wrapped shaders are reachable!
+    const orphans = res.violations.filter((v) => v.rule === "orphan_module").map((v) => v.detail);
+    assert.equal(orphans.length, 3, JSON.stringify(orphans, null, 2));
+    assert.ok(orphans.some((d) => d.includes("shaders/dead.metal")), JSON.stringify(orphans));
+    assert.ok(orphans.some((d) => d.includes("dead_pimpl.hpp")), JSON.stringify(orphans));
+    assert.ok(orphans.some((d) => d.includes("dead_pimpl.mm")), JSON.stringify(orphans));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

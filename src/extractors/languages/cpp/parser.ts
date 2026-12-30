@@ -39,6 +39,7 @@ import {
   qualName,
   recordBodyOutput,
   type ScopeCtx,
+  skipCppOperatorName,
   skipTemplatePrefix,
 } from "./parser-types.ts";
 
@@ -137,7 +138,11 @@ function recordCppCallable(
   const isGpu = hasGpuStageOrAttr(quals, leadingAttrs);
   const gpuStage = quals.find((q) => METAL_STAGE_QUALIFIERS.has(q)) ?? (isGpu ? "visible" : "");
 
-  acc.declaredSymbols.add(owner ? `${owner.split("::").pop()!}.${fnSimple}` : fnSimple);
+  const ownerParts = owner ? owner.split("::").filter(Boolean) : [];
+  const ownerSymKey = ownerParts.length >= 2
+    ? `${ownerParts[ownerParts.length - 2]}::${ownerParts[ownerParts.length - 1]}`
+    : (ownerParts[0] ?? null);
+  acc.declaredSymbols.add(ownerSymKey ? `${ownerSymKey}.${fnSimple}` : fnSimple);
 
   if (bodyOpen === -1) {
     if (access === "public") {
@@ -146,7 +151,8 @@ function recordCppCallable(
     return;
   }
 
-  acc.definedSymbols.add(owner ? `${owner.split("::").pop()!}.${fnSimple}` : fnSimple);
+  acc.definedSymbols.add(ownerSymKey ? `${ownerSymKey}.${fnSimple}` : fnSimple);
+  if (ownerParts.length >= 2) acc.definedSymbols.add(`${ownerParts[ownerParts.length - 2]}.${fnSimple}`);
   if (isGpu && gpuStage) acc.definedShaders.push({ name: fnSimple, stage: gpuStage, line });
 
   const body = analyzeCppFunctionBody(tokens, bodyOpen, stmtEnd, {
@@ -242,8 +248,14 @@ function recordCppVarOrConst(
     }
   }
   if (nameIdx <= stmtStart) return;
-  const varName = tokens[nameIdx]!.text;
-  const varType = collapseCppType(tokens, stmtStart, nameIdx - 1) || "unknown";
+  let typeEndIdx = nameIdx - 1;
+  const qualVarParts = [tokens[nameIdx]!.text];
+  while (typeEndIdx >= stmtStart + 1 && tokens[typeEndIdx]!.text === "::" && tokens[typeEndIdx - 1]!.kind === "ident") {
+    qualVarParts.unshift(tokens[typeEndIdx - 1]!.text);
+    typeEndIdx -= 2;
+  }
+  const varName = qualVarParts.join("::");
+  const varType = collapseCppType(tokens, stmtStart, typeEndIdx) || "unknown";
   const line = tokens[stmtStart]!.line;
   const isConst = quals.includes("const") || quals.includes("constexpr") || quals.includes("consteval") || varType.startsWith("const ");
   const isExtern = quals.includes("extern");
@@ -285,6 +297,10 @@ function parseCppCallableOrVar(
   for (let j = stmtStart; j <= endIdx; j++) {
     const cur = tokens[j]!;
     if (cur.kind === "pp") continue;
+    if (cur.kind === "ident" && cur.text === "operator" && openP === -1 && eqIdx === -1) {
+      j = skipCppOperatorName(tokens, j, endIdx);
+      continue;
+    }
     if (cur.text === "=" && openP === -1 && eqIdx === -1) eqIdx = j;
     if (cur.text === "(" && openP === -1 && eqIdx === -1) {
       openP = j;
@@ -469,7 +485,7 @@ function makeErrorParsed(relPath: string, loc: number, stripped: string, dialect
   info.packageName = mp.packageName;
   return {
     info, dialect, includes: [], moduleExports: [], moduleImports: [], rawCalls: [],
-    shaderRefs: [], definedShaders: [], stateRefs: [], externStates: [], declaredSymbols: [], definedSymbols: [],
+    shaderRefs: [], directShaderLoaders: [], dynamicShaderCalls: [], fileStringLiterals: [], definedShaders: [], stateRefs: [], externStates: [], declaredSymbols: [], definedSymbols: [],
   };
 }
 
@@ -488,7 +504,7 @@ export function parseCppFile(src: string, relPath: string, keepStripped = false)
     fileConstStrings: new Map(), imports: [], includes: [], moduleExports: [], moduleImports: [], types: [], seenTypeKeys: new Set(),
     typeStoredProps: [], publicDecls: [], functions: [], publicConstants: [], highEntropyConstants: [], silentExcepts: [],
     inlineImports: [], hardcodedUserPaths: [], unclosedResources: [], missingCtxManagers: [], doors: [], localStates: [],
-    rawCalls: [], shaderRefs: [], definedShaders: [], stateRefs: [], externStates: new Set(), declaredSymbols: new Set(), definedSymbols: new Set(),
+    rawCalls: [], shaderRefs: [], directShaderLoaders: [], dynamicShaderCalls: [], fileStringLiterals: [], definedShaders: [], stateRefs: [], externStates: new Set(), declaredSymbols: new Set(), definedSymbols: new Set(),
     explicitModule: null, parseError: null,
   };
 
@@ -509,7 +525,9 @@ export function parseCppFile(src: string, relPath: string, keepStripped = false)
 
   return {
     info, dialect, includes: acc.includes, moduleExports: acc.moduleExports, moduleImports: acc.moduleImports,
-    rawCalls: acc.rawCalls, shaderRefs: acc.shaderRefs, definedShaders: acc.definedShaders, stateRefs: acc.stateRefs,
+    rawCalls: acc.rawCalls, shaderRefs: acc.shaderRefs, directShaderLoaders: acc.directShaderLoaders,
+    dynamicShaderCalls: acc.dynamicShaderCalls, fileStringLiterals: acc.fileStringLiterals,
+    definedShaders: acc.definedShaders, stateRefs: acc.stateRefs,
     externStates: [...acc.externStates], declaredSymbols: [...acc.declaredSymbols], definedSymbols: [...acc.definedSymbols],
   };
 }

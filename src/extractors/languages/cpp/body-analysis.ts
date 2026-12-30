@@ -30,11 +30,24 @@ export interface CppRawCall {
   readonly inLoop: boolean;
   readonly isAsync: boolean;
   readonly effects: readonly EffectTag[];
+  readonly stringArgs?: readonly string[];
+  readonly argParamMap?: readonly [number, number][];
 }
 
 export interface CppRawShaderRef {
   readonly fromFn: string;
   readonly shaderFn: string;
+  readonly line: number;
+  readonly inLoop: boolean;
+}
+
+export interface CppDirectShaderLoader {
+  readonly fn: string;
+  readonly paramIdx: number;
+}
+
+export interface CppDynamicShaderCall {
+  readonly fromFn: string;
   readonly line: number;
   readonly inLoop: boolean;
 }
@@ -49,6 +62,8 @@ export interface BodyAnalysisResult {
   readonly rawCalls: readonly CppRawCall[];
   readonly effects: readonly EffectTag[];
   readonly shaderRefs: readonly CppRawShaderRef[];
+  readonly directShaderLoaders: readonly CppDirectShaderLoader[];
+  readonly dynamicShaderCalls: readonly CppDynamicShaderCall[];
   readonly stateRefs: readonly RawStateRef[];
   readonly silentExcepts: readonly SilentExceptFact[];
   readonly inlineImports: readonly InlineImportFact[];
@@ -179,6 +194,8 @@ function detectCallEffect(leaf: string, callee: string, argStart: number, argEnd
   return null;
 }
 
+const SHADER_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]{2,}$/;
+
 function extractStringFromExpr(
   tokens: readonly CppToken[],
   start: number,
@@ -196,6 +213,75 @@ function extractStringFromExpr(
     }
   }
   return null;
+}
+
+function findForwardedParamIdx(
+  tokens: readonly CppToken[],
+  start: number,
+  end: number,
+  paramIndexByName: ReadonlyMap<string, number>,
+): number {
+  for (let i = start; i <= end; i++) {
+    const t = tokens[i]!;
+    if (t.kind !== "ident") continue;
+    const pIdx = paramIndexByName.get(t.text);
+    if (pIdx === undefined) continue;
+    const prev = i > start ? tokens[i - 1] : undefined;
+    if (!prev || (prev.text !== "." && prev.text !== "->" && prev.text !== "::")) return pIdx;
+  }
+  return -1;
+}
+
+function extractCallArgHints(
+  tokens: readonly CppToken[],
+  start: number,
+  end: number,
+  constStrings: ReadonlyMap<string, string>,
+  paramIndexByName: ReadonlyMap<string, number>,
+  splitByComma: boolean,
+): { readonly stringArgs: string[]; readonly argParamMap: [number, number][] } {
+  const seen = new Set<string>();
+  const stringArgs: string[] = [];
+  const argParamMap: [number, number][] = [];
+  const spans: [number, number][] = [];
+  if (!splitByComma) {
+    spans.push([start, end]);
+  } else {
+    let segStart = start;
+    let pD = 0;
+    let bD = 0;
+    let brD = 0;
+    for (let i = start; i <= end; i++) {
+      const tx = tokens[i]!.text;
+      if (tx === "(") pD += 1;
+      else if (tx === ")") pD = Math.max(0, pD - 1);
+      else if (tx === "[") bD += 1;
+      else if (tx === "]") bD = Math.max(0, bD - 1);
+      else if (tx === "{") brD += 1;
+      else if (tx === "}") brD = Math.max(0, brD - 1);
+      else if (tx === "," && pD === 0 && bD === 0 && brD === 0) {
+        if (segStart <= i - 1) spans.push([segStart, i - 1]);
+        segStart = i + 1;
+      }
+    }
+    if (segStart <= end) spans.push([segStart, end]);
+  }
+  for (let argIdx = 0; argIdx < spans.length; argIdx++) {
+    const [s, e] = spans[argIdx]!;
+    for (let i = s; i <= e; i++) {
+      const t = tokens[i]!;
+      if (t.kind === "string") {
+        const val = decodeCppStringLiteral(t.text).trim();
+        if (SHADER_IDENT_RE.test(val) && !seen.has(val)) { seen.add(val); stringArgs.push(val); }
+      } else if (t.kind === "ident") {
+        const cs = constStrings.get(t.text);
+        if (cs && SHADER_IDENT_RE.test(cs) && !seen.has(cs)) { seen.add(cs); stringArgs.push(cs); }
+      }
+    }
+    const pIdx = findForwardedParamIdx(tokens, s, e, paramIndexByName);
+    if (pIdx !== -1) argParamMap.push([argIdx, pIdx]);
+  }
+  return { stringArgs, argParamMap };
 }
 
 function isObjcMessageOpen(tokens: readonly CppToken[], idx: number, endIdx: number): number {
@@ -304,17 +390,20 @@ interface BodyScanCtx {
   readonly bodyEnd: number;
   readonly fnName: string;
   readonly fileConstStrings: ReadonlyMap<string, string>;
+  readonly paramIndexByName: ReadonlyMap<string, number>;
   readonly localVars: ReadonlySet<string>;
   readonly callsSet: Set<string>;
   readonly rawCalls: CppRawCall[];
   readonly effectsSet: Set<EffectTag>;
   readonly shaderRefs: CppRawShaderRef[];
+  readonly directShaderLoaders: CppDirectShaderLoader[];
+  readonly dynamicShaderCalls: CppDynamicShaderCall[];
   readonly closerNames: Set<string>;
   readonly pushStateRef: (name: string, line: number, mode: "read" | "write") => void;
 }
 
 function handleObjcMessageToken(ctx: BodyScanCtx, i: number, inLoop: boolean): void {
-  const { tokens, bodyEnd, fnName, fileConstStrings, localVars } = ctx;
+  const { tokens, bodyEnd, fnName, fileConstStrings, paramIndexByName, localVars } = ctx;
   const closeBracket = isObjcMessageOpen(tokens, i, bodyEnd);
   if (closeBracket === -1) return;
   const msg = parseObjcMessageSend(tokens, i, closeBracket);
@@ -324,6 +413,9 @@ function handleObjcMessageToken(ctx: BodyScanCtx, i: number, inLoop: boolean): v
   ctx.closerNames.add(msg.firstSel);
   const eff = detectCallEffect(msg.firstSel, `${msg.receiver}.${msg.firstSel}`, msg.firstArgStart, msg.firstArgEnd, tokens);
   if (eff) ctx.effectsSet.add(eff);
+  const hints = msg.firstArgStart <= closeBracket - 1
+    ? extractCallArgHints(tokens, msg.firstArgStart, closeBracket - 1, fileConstStrings, paramIndexByName, false)
+    : { stringArgs: [], argParamMap: [] };
   ctx.rawCalls.push({
     fromFn: fnName,
     callee: `${msg.receiver}.${msg.fullSel}`,
@@ -333,10 +425,17 @@ function handleObjcMessageToken(ctx: BodyScanCtx, i: number, inLoop: boolean): v
     inLoop,
     isAsync: msg.firstSel === "dispatch_async",
     effects: eff ? [eff] : [],
+    ...(hints.stringArgs.length > 0 ? { stringArgs: hints.stringArgs } : {}),
+    ...(hints.argParamMap.length > 0 ? { argParamMap: hints.argParamMap } : {}),
   });
   if (msg.firstSel === "newFunctionWithName" && msg.firstArgStart <= msg.firstArgEnd) {
     const sh = extractStringFromExpr(tokens, msg.firstArgStart, msg.firstArgEnd, fileConstStrings);
     if (sh) ctx.shaderRefs.push({ fromFn: fnName, shaderFn: sh, line: t.line, inLoop });
+    else {
+      const pIdx = findForwardedParamIdx(tokens, msg.firstArgStart, msg.firstArgEnd, paramIndexByName);
+      if (pIdx !== -1) ctx.directShaderLoaders.push({ fn: fnName, paramIdx: pIdx });
+      else ctx.dynamicShaderCalls.push({ fromFn: fnName, line: t.line, inLoop });
+    }
   }
   if (!localVars.has(msg.receiver) && !NON_STATE_IDENTS.has(msg.receiver) && msg.receiver !== "<expr>") {
     const isWrite = STATE_MUT_METHODS.has(msg.firstSel) || /^set[A-Z]/.test(msg.firstSel);
@@ -352,7 +451,7 @@ function handleObjcMessageToken(ctx: BodyScanCtx, i: number, inLoop: boolean): v
 }
 
 function handleCppIdentToken(ctx: BodyScanCtx, i: number, inLoop: boolean): void {
-  const { tokens, bodyStart, bodyEnd, fnName, fileConstStrings, localVars } = ctx;
+  const { tokens, bodyStart, bodyEnd, fnName, fileConstStrings, paramIndexByName, localVars } = ctx;
   const t = tokens[i]!;
   let openP = -1;
   if (i + 1 < bodyEnd && tokens[i + 1]!.text === "(") openP = i + 1;
@@ -376,6 +475,9 @@ function handleCppIdentToken(ctx: BodyScanCtx, i: number, inLoop: boolean): void
       ctx.closerNames.add(t.text);
       const eff = detectCallEffect(t.text, callee, openP + 1, closeP - 1, tokens);
       if (eff) ctx.effectsSet.add(eff);
+      const hints = openP + 1 <= closeP - 1
+        ? extractCallArgHints(tokens, openP + 1, closeP - 1, fileConstStrings, paramIndexByName, true)
+        : { stringArgs: [], argParamMap: [] };
       ctx.rawCalls.push({
         fromFn: fnName,
         callee,
@@ -385,10 +487,17 @@ function handleCppIdentToken(ctx: BodyScanCtx, i: number, inLoop: boolean): void
         inLoop,
         isAsync: t.text === "dispatch_async",
         effects: eff ? [eff] : [],
+        ...(hints.stringArgs.length > 0 ? { stringArgs: hints.stringArgs } : {}),
+        ...(hints.argParamMap.length > 0 ? { argParamMap: hints.argParamMap } : {}),
       });
       if (t.text === "newFunction" || t.text === "newFunctionWithName") {
         const sh = extractStringFromExpr(tokens, openP + 1, closeP - 1, fileConstStrings);
         if (sh) ctx.shaderRefs.push({ fromFn: fnName, shaderFn: sh, line: t.line, inLoop });
+        else {
+          const pIdx = hints.argParamMap.find(([argI]) => argI === 0)?.[1] ?? -1;
+          if (pIdx !== -1) ctx.directShaderLoaders.push({ fn: fnName, paramIdx: pIdx });
+          else ctx.dynamicShaderCalls.push({ fromFn: fnName, line: t.line, inLoop });
+        }
       }
       if (receiver && /^(?:instance|shared|sharedInstance|getInstance|defaultInstance)$/i.test(t.text)) {
         const after = closeP + 1 < bodyEnd ? tokens[closeP + 1] : undefined;
@@ -439,6 +548,11 @@ export function analyzeCppFunctionBody(
   const { fnName, isTestFile, swallowSpans, fileConstStrings, paramNames = [] } = opts;
   const bodyLoc = Math.max(1, tokens[bodyEnd]!.endLine - tokens[bodyStart]!.line + 1);
   const { maxNesting, loopDepthAt, bodyStmts } = recordControlNesting(tokens, bodyStart, bodyEnd);
+  const paramIndexByName = new Map<string, number>();
+  for (let pi = 0; pi < paramNames.length; pi++) {
+    const pn = paramNames[pi];
+    if (pn && !paramIndexByName.has(pn)) paramIndexByName.set(pn, pi);
+  }
   const localVars = collectLocalVarNames(tokens, bodyStart, bodyEnd, paramNames);
 
   let isAsync = false;
@@ -446,6 +560,8 @@ export function analyzeCppFunctionBody(
   const rawCalls: CppRawCall[] = [];
   const effectsSet = new Set<EffectTag>();
   const shaderRefs: CppRawShaderRef[] = [];
+  const directShaderLoaders: CppDirectShaderLoader[] = [];
+  const dynamicShaderCalls: CppDynamicShaderCall[] = [];
   const stateRefs: RawStateRef[] = [];
   const seenStateRef = new Set<string>();
   const silentExcepts: SilentExceptFact[] = [];
@@ -455,7 +571,7 @@ export function analyzeCppFunctionBody(
   const seenHardcoded = new Set<string>();
 
   const ctx: BodyScanCtx = {
-    tokens, bodyStart, bodyEnd, fnName, fileConstStrings, localVars, callsSet, rawCalls, effectsSet, shaderRefs, closerNames,
+    tokens, bodyStart, bodyEnd, fnName, fileConstStrings, paramIndexByName, localVars, callsSet, rawCalls, effectsSet, shaderRefs, directShaderLoaders, dynamicShaderCalls, closerNames,
     pushStateRef: (name, line, mode) => {
       const k = `${name}:${line}:${mode}`;
       if (seenStateRef.has(k)) return;
@@ -494,7 +610,9 @@ export function analyzeCppFunctionBody(
 
   return {
     bodyLoc, bodyStmts, maxNesting, isAsync, tokenShingles: shingles, calls: [...callsSet].sort(),
-    rawCalls, effects: [...effectsSet].sort(), shaderRefs, stateRefs, silentExcepts, inlineImports,
+    rawCalls, effects: [...effectsSet].sort(), shaderRefs,
+    directShaderLoaders,
+    dynamicShaderCalls, stateRefs, silentExcepts, inlineImports,
     hardcodedUserPaths, unclosedResources: resScan.unclosed, closerNames, acquiredResources: resScan.acquired,
   };
 }

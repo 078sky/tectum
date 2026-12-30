@@ -62,7 +62,7 @@ function defaultScanExcludes(languages: readonly TectumLang[]): string[] {
     "**/3rdparty/**", "**/extern/**", "**/external/**", "**/.yarn/**", "**/yarn/releases/**",
     ...(hasTs ? ["**/dist/**", "**/build/**", "**/.next/**", "**/*.d.ts", "**/*.min.js", "**/*.min.cjs", "**/*.min.mjs", "**/*.bundle.js"] : []),
     ...(hasPy ? ["**/.venv/**", "**/venv/**", "**/__pycache__/**", "**/.pytest_cache/**"] : []),
-    ...(hasCpp ? ["**/build/**", "**/.build/**", "**/DerivedData/**", "**/cmake-build-*/**", "**/*.xcodeproj/**", "**/*.xcworkspace/**"] : []),
+    ...(hasCpp ? ["**/build/**", "**/build-*/**", "**/build_*/**", "**/.build/**", "**/DerivedData/**", "**/cmake-build-*/**", "**/*.xcodeproj/**", "**/*.xcworkspace/**"] : []),
     "**/.tectum/**", "**/.claude/**",
   ])];
 }
@@ -93,7 +93,7 @@ function defaultContractForLanguages(
     const colocatedGlobs = [
       ...(hasPy ? ["**/tests/**", "**/test/**", "**/test_*.py", "**/*_test.py"] : []),
       ...(hasTs ? ["**/tests/**", "**/test/**", "**/__tests__/**", "**/*.test.*", "**/*.spec.*", "**/*-test.*"] : []),
-      ...(hasCpp ? ["**/tests/**", "**/test/**", "**/*_test.cpp", "**/*_test.mm", "**/*Test.cpp", "**/*Tests.mm"] : []),
+      ...(hasCpp ? ["**/tests/**", "**/test/**", "**/test_*.cpp", "**/test_*.mm", "**/*_test.cpp", "**/*_test.mm", "**/*Test.cpp", "**/*Tests.mm"] : []),
     ];
     const testLayer: JsonObject = {
       id: "L_Tests",
@@ -108,7 +108,7 @@ function defaultContractForLanguages(
   const singleRoot = scanRoots.length === 1;
   const scanExtensions = opts.scanExtensions && opts.scanExtensions.length > 0
     ? [...opts.scanExtensions]
-    : [...(hasTs ? [".ts", ".tsx", ".mts", ".cts"] : []), ...(hasPy ? [".py"] : []), ...(hasCpp ? [".cpp", ".hpp", ".h", ".mm", ".metal"] : [])];
+    : [...(hasTs ? [".ts", ".tsx", ".mts", ".cts"] : []), ...(hasPy ? [".py"] : []), ...(hasCpp ? [".cpp", ".hpp", ".h", ".mm", ".metal", ".metalh"] : [])];
   const excludes = defaultScanExcludes(languages);
   return {
     schema_version: 2,

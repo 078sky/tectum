@@ -12,6 +12,7 @@ import {
   qualName,
   recordBodyOutput,
   type ScopeCtx,
+  skipCppOperatorName,
   skipTemplatePrefix,
 } from "./parser-types.ts";
 
@@ -20,6 +21,7 @@ const CLEANUP_METHOD_NAME_RE = /^(?:~|close|dispose|destroy|cleanup|shutdown|rel
 interface ClassMeta {
   readonly typeName: string;
   readonly simpleName: string;
+  readonly ownerKey: string;
   readonly kind: "class" | "struct" | "union";
   readonly declLine: number;
   readonly ownerPublic: boolean;
@@ -78,7 +80,9 @@ function recordClassMethod(
   const isDtor = mName === `~${meta.simpleName}` || isDestructor;
   if (isDtor || CLEANUP_METHOD_NAME_RE.test(mName)) out.hasCleanup = true;
   if (!isCtor && !isDtor) out.methodNames.push(mName);
-  acc.declaredSymbols.add(`${meta.simpleName}.${mName}`);
+  const ownerKey = meta.ownerKey;
+  acc.declaredSymbols.add(`${ownerKey}.${mName}`);
+  if (ownerKey !== meta.simpleName) acc.declaredSymbols.add(`${meta.simpleName}.${mName}`);
 
   const params = parseCppParamList(tokens, openP, closeP);
   const retType = isCtor || isDtor ? "void" : collapseCppType(tokens, stmtStart, Math.max(stmtStart - 1, nameIdx - 1)) || "void";
@@ -101,7 +105,8 @@ function recordClassMethod(
   if (isCtor) {
     for (const res of body.acquiredResources) out.ctorAcquired.push(res);
   }
-  acc.definedSymbols.add(`${meta.simpleName}.${mName}`);
+  acc.definedSymbols.add(`${ownerKey}.${mName}`);
+  if (ownerKey !== meta.simpleName) acc.definedSymbols.add(`${meta.simpleName}.${mName}`);
   acc.functions.push({
     name: mName,
     owner: meta.typeName,
@@ -167,7 +172,29 @@ function recordClassField(
   }
   if (nameIdx <= stmtStart) return;
   const fname = tokens[nameIdx]!.text;
-  const ftype = collapseCppType(tokens, stmtStart, nameIdx - 1) || "unknown";
+  let arraySuffix = "";
+  if (nameIdx + 1 <= scanEnd && tokens[nameIdx + 1]!.text === "[") {
+    let ai = nameIdx + 1;
+    while (ai <= scanEnd && tokens[ai]!.text === "[") {
+      let bd = 0;
+      const dimStart = ai;
+      while (ai <= scanEnd) {
+        if (tokens[ai]!.text === "[") bd += 1;
+        else if (tokens[ai]!.text === "]") {
+          bd -= 1;
+          if (bd === 0) {
+            arraySuffix += tokens.slice(dimStart, ai + 1).map((x) => x.text).join("");
+            ai += 1;
+            break;
+          }
+        }
+        ai += 1;
+      }
+      if (bd !== 0) break;
+    }
+  }
+  const baseType = collapseCppType(tokens, stmtStart, nameIdx - 1) || "unknown";
+  const ftype = arraySuffix ? `${baseType}${arraySuffix}` : baseType;
   const isConst = quals.includes("const") || quals.includes("constexpr") || ftype.startsWith("const ");
   const isStatic = quals.includes("static");
   const line = tokens[stmtStart]!.line;
@@ -248,6 +275,10 @@ function parseClassBody(
 
     for (let j = stmtStart; j < closeBrace; j++) {
       const cur = tokens[j]!;
+      if (cur.kind === "ident" && cur.text === "operator" && openP === -1 && !eqSeen) {
+        j = skipCppOperatorName(tokens, j, closeBrace - 1);
+        continue;
+      }
       if (cur.text === "=" && openP === -1) eqSeen = true;
       if (cur.text === "(" && openP === -1 && !eqSeen) {
         openP = j;
@@ -293,12 +324,15 @@ export function parseCppTypeDecl(
     i += 1;
   }
   if (i > endIdx || tokens[i]!.kind !== "ident") return -1;
-  let simpleName = tokens[i]!.text;
+  const qualParts = [tokens[i]!.text];
   i += 1;
   while (i + 1 <= endIdx && tokens[i]!.text === "::" && tokens[i + 1]!.kind === "ident") {
-    simpleName = tokens[i + 1]!.text;
+    qualParts.push(tokens[i + 1]!.text);
     i += 2;
   }
+  const simpleName = qualParts[qualParts.length - 1]!;
+  const qualPrefix = qualParts.slice(0, -1);
+  const ownerKey = qualParts.length >= 2 ? `${qualParts[qualParts.length - 2]}::${simpleName}` : simpleName;
   if (i <= endIdx && tokens[i]!.text === "<") {
     const ca = findMatchingAngle(tokens, i, endIdx);
     if (ca !== -1) i = ca + 1;
@@ -329,13 +363,13 @@ export function parseCppTypeDecl(
   const closeB = findMatchingBrace(tokens, i, endIdx);
   if (closeB === -1) return -1;
 
-  const fullName = qualName(scope.namespaces, simpleName);
+  const fullName = qualName([...scope.namespaces, ...qualPrefix], simpleName);
   const access: "public" | "private" = scope.inAnonNs ? "private" : "public";
   const bodyRes = parseClassBody(
     tokens,
     i,
     closeB,
-    { typeName: fullName, simpleName, kind: kw, declLine, ownerPublic: access === "public", scope },
+    { typeName: fullName, simpleName, ownerKey, kind: kw, declLine, ownerPublic: access === "public", scope },
     acc,
   );
   if (!acc.seenTypeKeys.has(fullName)) {
@@ -359,7 +393,8 @@ export function parseCppTypeDecl(
       acc.publicDecls.push({ kind: kw, name: fullName, sig: bases.length > 0 ? `: ${bases.join(", ")}` : "", access: "public", enclosingNonPublic: false, line: declLine });
     }
   }
-  acc.declaredSymbols.add(simpleName);
+  acc.declaredSymbols.add(ownerKey);
+  if (ownerKey !== simpleName) acc.declaredSymbols.add(simpleName);
   if (bodyRes.ctorAcquired.length > 0 && !bodyRes.hasCleanup) {
     acc.missingCtxManagers.push({ line: declLine, className: fullName, resources: bodyRes.ctorAcquired });
   }

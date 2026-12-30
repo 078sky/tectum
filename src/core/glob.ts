@@ -365,7 +365,21 @@ export function canonicalFieldType(rawTy: string): string {
   if (base.includes(".")) {
     base = base.slice(base.lastIndexOf(".") + 1);
   }
-  return Object.hasOwn(CANON_TYPE_ALIASES, base) ? (CANON_TYPE_ALIASES[base] ?? base) : base;
+  const canonBase = Object.hasOwn(CANON_TYPE_ALIASES, base) ? (CANON_TYPE_ALIASES[base] ?? base) : base;
+  // Preserve C/C++/Metal fixed-size array extents (e.g. `float[32]` vs `float[64]`, `half[kM*kN]`) so distinct tile/SMEM layouts never collide.
+  if (idx !== -1 && cleaned[idx] === "[") {
+    const suffix = cleaned.slice(idx).trim();
+    if (
+      /^(?:\[[^[\]"']+\])+$/.test(suffix) &&
+      !["list", "dict", "set", "optional", "union", "callable", "iterable", "annotated", "literal", "classvar", "final", "type", "tuple", "sequence", "mapping", "record", "readonly"].includes(base) &&
+      canonBase !== "list" &&
+      canonBase !== "dict" &&
+      canonBase !== "set"
+    ) {
+      return `${canonBase}${suffix.replace(/\s+/g, "").toLowerCase()}`;
+    }
+  }
+  return canonBase;
 }
 
 // COUPLED: test.path-match keep aligned with _TEST_PATH_RE in src/extractors/languages/python/_py_parser.py

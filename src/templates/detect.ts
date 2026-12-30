@@ -29,7 +29,8 @@ const TS_ONLY_EXTS = new Set([".ts", ".tsx", ".mts", ".cts"]);
 const JS_ONLY_EXTS = new Set([".js", ".jsx", ".mjs", ".cjs"]);
 export const TS_JS_ALL_EXTS = new Set([...TS_ONLY_EXTS, ...JS_ONLY_EXTS]);
 export const PY_EXTS = new Set([".py"]);
-export const CPP_ALL_EXTS = new Set([".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx", ".h", ".inl", ".ipp", ".ixx", ".cppm", ".ccm", ".mm", ".m", ".metal"]);
+export const CPP_ALL_EXTS = new Set([".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx", ".h", ".inl", ".ipp", ".ixx", ".cppm", ".ccm", ".mm", ".m", ".metal", ".metalh"]);
+const SKIP_BUILD_DIR_RE = /^(?:build|cmake-build)[-_]/i;
 
 function dirHasExt(
   dir: string,
@@ -46,7 +47,7 @@ function dirHasExt(
     return false;
   }
   for (const e of ents) {
-    if (SKIP_SCAN_DIRS.has(e.name)) continue;
+    if (SKIP_SCAN_DIRS.has(e.name) || SKIP_BUILD_DIR_RE.test(e.name)) continue;
     if (e.isFile() && !e.name.endsWith(".d.ts") && exts.has(path.extname(e.name))) {
       if (ignoreRootToolConfigs && ROOT_TOOL_CONFIG_RE.test(e.name)) continue;
       return true;
@@ -71,7 +72,7 @@ export function dirHasTestFile(
     return false;
   }
   for (const e of ents) {
-    if (SKIP_SCAN_DIRS.has(e.name)) continue;
+    if (SKIP_SCAN_DIRS.has(e.name) || SKIP_BUILD_DIR_RE.test(e.name)) continue;
     const childRel = relPrefix ? `${relPrefix}/${e.name}` : e.name;
     if (e.isFile() && !e.name.endsWith(".d.ts") && exts.has(path.extname(e.name)) && isTestFilePath(childRel)) return true;
     if (e.isDirectory() && !e.name.startsWith(".") && maxDepth > 0 && dirHasTestFile(path.join(dir, e.name), childRel, exts, maxDepth - 1)) return true;
@@ -276,6 +277,9 @@ export function detectCppScanExtensions(repoRoot: string, scanRoots: readonly st
   }
   if (withCompanionHeaders.has(".mm") || withCompanionHeaders.has(".m") || withCompanionHeaders.has(".metal")) {
     withCompanionHeaders.add(".h");
+  }
+  if (withCompanionHeaders.has(".metal")) {
+    withCompanionHeaders.add(".metalh");
   }
   return [...CPP_ALL_EXTS].filter((ext) => withCompanionHeaders.has(ext));
 }

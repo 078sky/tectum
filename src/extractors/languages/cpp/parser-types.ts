@@ -20,7 +20,7 @@ import type {
   UnclosedResourceFact,
 } from "../../../core/ir.ts";
 import type { RawStateRef } from "../../protocol.ts";
-import type { BodyAnalysisResult, CppRawCall, CppRawShaderRef } from "./body-analysis.ts";
+import type { BodyAnalysisResult, CppDirectShaderLoader, CppDynamicShaderCall, CppRawCall, CppRawShaderRef } from "./body-analysis.ts";
 import { CPP_PERSONAL_PATH_RE, findMatchingAngle, findMatchingParen, type PpIfFrame, stepPreprocessorIfStack } from "./body-hygiene.ts";
 import { type CppDialect, CPP_PRIMITIVE_TYPES, CPP_STORAGE_AND_QUALIFIERS } from "./dialect.ts";
 import { type CppComment, type CppToken, decodeCppStringLiteral } from "./lexer.ts";
@@ -44,6 +44,11 @@ interface CppDefinedShader {
   readonly line: number;
 }
 
+interface CppFileStringLiteral {
+  readonly value: string;
+  readonly line: number;
+}
+
 export interface CppParsedFile {
   readonly info: FileInfo;
   readonly dialect: CppDialect;
@@ -52,6 +57,9 @@ export interface CppParsedFile {
   readonly moduleImports: readonly CppRawModuleImport[];
   readonly rawCalls: readonly CppRawCall[];
   readonly shaderRefs: readonly CppRawShaderRef[];
+  readonly directShaderLoaders: readonly CppDirectShaderLoader[];
+  readonly dynamicShaderCalls: readonly CppDynamicShaderCall[];
+  readonly fileStringLiterals: readonly CppFileStringLiteral[];
   readonly definedShaders: readonly CppDefinedShader[];
   readonly stateRefs: readonly RawStateRef[];
   readonly externStates: readonly string[];
@@ -92,6 +100,9 @@ export interface ParseAccum {
   readonly localStates: StateNode[];
   readonly rawCalls: CppRawCall[];
   readonly shaderRefs: CppRawShaderRef[];
+  readonly directShaderLoaders: CppDirectShaderLoader[];
+  readonly dynamicShaderCalls: CppDynamicShaderCall[];
+  readonly fileStringLiterals: CppFileStringLiteral[];
   readonly definedShaders: CppDefinedShader[];
   readonly stateRefs: RawStateRef[];
   readonly externStates: Set<string>;
@@ -157,10 +168,30 @@ export function addConstantFact(acc: ParseAccum, name: string, rawVal: string, l
   }
 }
 
+/** Advance past `operator <op-tokens>` so `=` in `operator=` / `operator==` is never mistaken for a variable initializer. */
+export function skipCppOperatorName(tokens: readonly CppToken[], opIdx: number, endIdx: number): number {
+  let j = opIdx + 1;
+  if (j <= endIdx && tokens[j]!.text === "(" && j + 1 <= endIdx && tokens[j + 1]!.text === ")") return j + 1;
+  if (j <= endIdx && tokens[j]!.text === "[" && j + 1 <= endIdx && tokens[j + 1]!.text === "]") return j + 1;
+  while (j <= endIdx && tokens[j]!.text !== "(" && tokens[j]!.text !== ";" && tokens[j]!.text !== "{") j += 1;
+  return j - 1;
+}
+
+const FILE_IDENT_LIT_RE = /^[A-Za-z_][A-Za-z0-9_]{2,}$/;
+
 export function prescanConstantsAndExterns(tokens: readonly CppToken[], acc: ParseAccum): void {
   let braceDepth = 0;
+  const seenFileLits = new Set<string>();
+  const collectLits = acc.dialect !== "metal";
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i]!;
+    if (collectLits && t.kind === "string") {
+      const val = decodeCppStringLiteral(t.text).trim();
+      if (FILE_IDENT_LIT_RE.test(val) && !seenFileLits.has(val)) {
+        seenFileLits.add(val);
+        acc.fileStringLiterals.push({ value: val, line: t.line });
+      }
+    }
     if (t.kind === "punct") {
       if (t.text === "{") braceDepth += 1;
       else if (t.text === "}") braceDepth = Math.max(0, braceDepth - 1);
@@ -195,6 +226,8 @@ export function prescanConstantsAndExterns(tokens: readonly CppToken[], acc: Par
 export function recordBodyOutput(acc: ParseAccum, body: BodyAnalysisResult): void {
   for (const rc of body.rawCalls) acc.rawCalls.push(rc);
   for (const sr of body.shaderRefs) acc.shaderRefs.push(sr);
+  for (const dl of body.directShaderLoaders) acc.directShaderLoaders.push(dl);
+  for (const ds of body.dynamicShaderCalls) acc.dynamicShaderCalls.push(ds);
   for (const st of body.stateRefs) acc.stateRefs.push(st);
   for (const se of body.silentExcepts) acc.silentExcepts.push(se);
   for (const ii of body.inlineImports) {
