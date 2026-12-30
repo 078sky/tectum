@@ -860,3 +860,54 @@ test("Transitive Metal shader-loader wrappers, descriptor tables, and 2-hop PIMP
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("Resource tracker handles member-assigned ternary Metal encoders without FP while catching real local leaks", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tectum-cpp-res-"));
+  try {
+    writeFiles(tmp, {
+      "src/blit_ok.mm": [
+        "@import Metal;",
+        "class Holder {",
+        "public:",
+        "  ~Holder() { if (blit != nil) [blit endEncoding]; }",
+        "  void open_blit(id<MTLCommandBuffer> cb, bool profiled, MTLBlitPassDescriptor* desc) {",
+        "    if (this->blit == nil) {",
+        "      this->blit = profiled",
+        "                       ? [cb blitCommandEncoderWithDescriptor:desc]",
+        "                       : [cb blitCommandEncoder];",
+        "    }",
+        "  }",
+        "  id<MTLBlitCommandEncoder> blit = nil;",
+        "};",
+      ].join("\n"),
+    });
+    const contract = {
+      schema_version: 2,
+      languages: ["cpp"],
+      scan_roots: ["src"],
+      layers: [{ id: "L0_Metal", rank: 0, globs: ["src/**"], allow: [] }],
+      hygiene: { forbid_missing_context_manager: true },
+    };
+    const green = evaluateContract(tmp, contract);
+    assert.equal(green.ok, true, JSON.stringify(green.violations));
+
+    // RED: local unclosed `blitCommandEncoderWithDescriptor` MUST fire `unclosed_resource`
+    writeFiles(tmp, {
+      "src/blit_leak.mm": [
+        "@import Metal;",
+        "void leaky_blit(id<MTLCommandBuffer> cb, MTLBlitPassDescriptor* desc) {",
+        "  id<MTLBlitCommandEncoder> enc = [cb blitCommandEncoderWithDescriptor:desc];",
+        "  (void)enc;",
+        "}",
+      ].join("\n"),
+    });
+    const red = evaluateContract(tmp, contract);
+    assert.equal(red.ok, false);
+    assert.ok(
+      red.violations.some((v) => v.rule === "unclosed_resource" && v.detail.includes("src/blit_leak.mm") && v.detail.includes("MTLBlitCommandEncoder")),
+      JSON.stringify(red.violations),
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

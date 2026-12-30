@@ -55,9 +55,11 @@ const CALL_NON_FUNC_KW = new Set([
 const RESOURCE_SPECS: readonly { readonly opener: string; readonly closers: readonly string[]; readonly label: string }[] = [
   { opener: "fopen", closers: ["fclose"], label: "fopen" },
   { opener: "dlopen", closers: ["dlclose"], label: "dlopen" },
+  { opener: "computeCommandEncoderWithDescriptor", closers: ["endEncoding"], label: "MTLComputeCommandEncoder" },
   { opener: "computeCommandEncoder", closers: ["endEncoding"], label: "MTLComputeCommandEncoder" },
   { opener: "renderCommandEncoderWithDescriptor", closers: ["endEncoding"], label: "MTLRenderCommandEncoder" },
   { opener: "renderCommandEncoder", closers: ["endEncoding"], label: "MTLRenderCommandEncoder" },
+  { opener: "blitCommandEncoderWithDescriptor", closers: ["endEncoding"], label: "MTLBlitCommandEncoder" },
   { opener: "blitCommandEncoder", closers: ["endEncoding"], label: "MTLBlitCommandEncoder" },
   { opener: "commandBuffer", closers: ["commit", "enqueue"], label: "MTLCommandBuffer" },
   { opener: "commandBufferWithUnretainedReferences", closers: ["commit", "enqueue"], label: "MTLCommandBuffer" },
@@ -396,9 +398,16 @@ export function scanResourceTracker(
     let boundVar: string | null = null;
     let isDirectlyReturned = false;
     let isMemberAssigned = false;
-    for (let b = i - 1; b > bodyStart && b >= i - 16; b--) {
+    let nestP = 0;
+    let nestB = 0;
+    for (let b = i - 1; b > bodyStart && b >= i - 128; b--) {
       const bt = tokens[b]!;
+      if (bt.text === ")") { nestP += 1; continue; }
+      if (bt.text === "(") { if (nestP > 0) { nestP -= 1; continue; } }
+      if (bt.text === "]") { nestB += 1; continue; }
+      if (bt.text === "[") { if (nestB > 0) { nestB -= 1; continue; } }
       if (bt.text === ";" || bt.text === "{" || bt.text === "}") break;
+      if (nestP > 0 || nestB > 0) continue;
       if (bt.kind === "ident" && (bt.text === "return" || bt.text === "co_return")) {
         isDirectlyReturned = true;
         break;
