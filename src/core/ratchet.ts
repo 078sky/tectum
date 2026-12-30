@@ -3,9 +3,11 @@
 
 import {
   CANON_LANG_ALIASES,
+  CPP_DEFAULT_SCAN_EXTENSIONS,
   DEFAULT_SCAN_EXCLUDES,
   DEFAULT_SCAN_EXTENSIONS,
   DEFAULT_SCAN_ROOTS,
+  defaultScanExtensionsForContract,
   isForbiddenIdentifier,
   isPlainObject,
   isStrictInt,
@@ -49,6 +51,8 @@ function canonicalLang(raw: string): string {
   return Object.hasOwn(CANON_LANG_ALIASES, low) ? (CANON_LANG_ALIASES[low] ?? low) : low;
 }
 
+const CPP_EXT_SET = new Set<string>(CPP_DEFAULT_SCAN_EXTENSIONS);
+
 function effectiveLanguages(data: JsonObject): unknown {
   if ("languages" in data) {
     if (!Array.isArray(data.languages)) return data.languages;
@@ -62,6 +66,7 @@ function effectiveLanguages(data: JsonObject): unknown {
   for (const e of exts) {
     if ([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"].includes(e)) langs.add("typescript");
     else if (e === ".py") langs.add("python");
+    else if (CPP_EXT_SET.has(e)) langs.add("cpp");
   }
   return langs.size > 0 ? [...langs].sort(cmpStr) : ["python", "typescript"];
 }
@@ -320,8 +325,8 @@ export function checkContractRatchet(
       errs.push(...checkNoRetiredLayerIds("'strict_type_cycle_layers'", newData[k], retiredEmpty, contractPath));
       continue;
     }
-    const oldList = k === "scan_extensions" && !(k in oldData) ? DEFAULT_SCAN_EXTENSIONS : oldData[k];
-    const newList = k === "scan_extensions" && !(k in newData) ? DEFAULT_SCAN_EXTENSIONS : newData[k];
+    const oldList = k === "scan_extensions" && !(k in oldData) ? defaultScanExtensionsForContract(oldData) : oldData[k];
+    const newList = k === "scan_extensions" && !(k in newData) ? defaultScanExtensionsForContract(newData) : newData[k];
     errs.push(...checkListBound(`'${k}'`, oldList, newList, contractPath));
   }
   for (const k of TOP_NON_GROWING) {

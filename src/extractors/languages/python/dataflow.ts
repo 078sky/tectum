@@ -13,6 +13,8 @@ import {
   type StateNode,
 } from "../../../core/ir.ts";
 
+import type { RawStateRef } from "../../protocol.ts";
+
 export interface PyRawCall {
   readonly fromFn: string;
   readonly impScope?: string;
@@ -23,13 +25,9 @@ export interface PyRawCall {
   readonly isAsync: boolean;
 }
 
-export interface PyRawStateRef {
+export interface PyRawStateRef extends RawStateRef {
   readonly recv: string;
-  readonly name: string;
-  readonly fn: string;
   readonly impScope?: string;
-  readonly line: number;
-  readonly mode: "read" | "write";
 }
 
 interface PyScopeBindings {

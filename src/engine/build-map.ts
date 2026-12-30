@@ -162,7 +162,12 @@ function collectConfigFilesForHash(repoRoot: string, contract?: JsonObject): str
       }
     }
   };
-  for (const nm of ["tsconfig.json", "tsconfig.base.json", "jsconfig.json", "package.json"]) {
+  for (const nm of [
+    "tsconfig.json", "tsconfig.base.json", "jsconfig.json", "package.json",
+    "compile_commands.json", "build/compile_commands.json", "out/compile_commands.json",
+    "cmake-build-debug/compile_commands.json", "cmake-build-release/compile_commands.json",
+    "CMakeLists.txt", "CMakePresets.json", "meson.build", "Package.swift", ".clangd",
+  ]) {
     addCfg(path.join(repoRoot, nm));
   }
   const wsDirs = new Set<string>();
@@ -175,7 +180,7 @@ function collectConfigFilesForHash(repoRoot: string, contract?: JsonObject): str
     for (const ent of ents) {
       if (ent.name === "node_modules" || ent.name === ".git" || ent.name === ".tectum" || ent.name === "dist" || ent.name.startsWith(".")) continue;
       const full = path.join(dir, ent.name);
-      if (ent.isFile() && (ent.name === "package.json" || /^(?:ts|js)config(?:\..+)?\.json$/i.test(ent.name))) addCfg(full);
+      if (ent.isFile() && (ent.name === "package.json" || ent.name === "CMakeLists.txt" || ent.name === "compile_commands.json" || /^(?:ts|js)config(?:\..+)?\.json$/i.test(ent.name))) addCfg(full);
       else if (ent.isDirectory()) walkNestedCfg(full, depth + 1);
     }
   };

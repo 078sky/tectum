@@ -9,7 +9,7 @@ import type { CallEdge, EffectTag, FileInfo, GraphIR, JsonObject } from "../core
 const IO_EFFECTS: ReadonlySet<EffectTag> = new Set(["db_read", "db_write", "http", "fs_read", "fs_write", "exec"]);
 const IDENT_SYM_RE = /^[\p{ID_Start}_$][\p{ID_Continue}$.]*$/u;
 const TEST_LAYER_RE = /(?:^|_)tests?$/i;
-const EXT_STRIP_RE = /\.(?:[cm]?[jt]sx?|py)$/i;
+const EXT_STRIP_RE = /\.(?:[cm]?[jt]sx?|py|cpp|cc|cxx|hpp|hh|hxx|h|inl|ipp|ixx|cppm|ccm|mm|m|metal)$/i;
 
 export interface SubtypeRef {
   readonly name: string;

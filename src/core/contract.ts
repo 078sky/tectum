@@ -18,12 +18,15 @@ import { globHasTraversal, matchGlob } from "./glob.ts";
 import type { JsonObject } from "./ir.ts";
 
 export {
+  CANON_LANG_ALIASES,
   collectDirSymlinks,
   collectExternalSymlinks,
   collectSourceFiles,
+  CPP_DEFAULT_SCAN_EXTENSIONS,
   DEFAULT_SCAN_EXCLUDES,
   DEFAULT_SCAN_EXTENSIONS,
   DEFAULT_SCAN_ROOTS,
+  defaultScanExtensionsForContract,
   type ExternalSymlinkHit,
   findUnscannedSourceDirs,
   normalizeContractRootPath,
@@ -35,16 +38,6 @@ export {
 
 export const DEFAULT_CONTRACT_REL = ".tectum/contract.json";
 export const DEFAULT_CAP_ID_REGEX = "^[a-z][a-z0-9-]*\\.[a-z][a-z0-9-]*$";
-export const CANON_LANG_ALIASES: Readonly<Record<string, string>> = {
-  ts: "typescript",
-  tsx: "typescript",
-  js: "typescript",
-  jsx: "typescript",
-  javascript: "typescript",
-  typescript: "typescript",
-  py: "python",
-  python: "python",
-};
 export const KNOWN_EXCEPTION_KINDS = new Set([
   "layer_edges",
   "cycles",

@@ -7,8 +7,8 @@ import {
   classifyLayer,
   collectDirSymlinks,
   collectExternalSymlinks,
-  DEFAULT_SCAN_EXTENSIONS,
   DEFAULT_SCAN_ROOTS,
+  defaultScanExtensionsForContract,
   findUnscannedSourceDirs,
   isPlainObject,
   normalizeContractRootPath,
@@ -226,7 +226,7 @@ function collectSymlinkViolationsAndEdges(
   }
   const exts = Array.isArray(contract.scan_extensions)
     ? contract.scan_extensions.filter((e): e is string => typeof e === "string" && e.startsWith("."))
-    : [...DEFAULT_SCAN_EXTENSIONS];
+    : [...defaultScanExtensionsForContract(contract)];
   const classifyDir = (dirRel: string): string | null => {
     const base = dirRel ? `${dirRel}/__dir__` : "__dir__";
     const direct = classifyLayer(base, contract);

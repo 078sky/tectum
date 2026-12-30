@@ -3,12 +3,13 @@
 
 import { CANON_LANG_ALIASES } from "../core/contract.ts";
 import type { JsonObject } from "../core/ir.ts";
+import { createCppExtractor } from "./languages/cpp/index.ts";
 import { createPythonExtractor } from "./languages/python/index.ts";
 import { createTypeScriptExtractor } from "./languages/typescript/index.ts";
 import type { LanguageExtractor } from "./protocol.ts";
 
 function builtinExtractors(): LanguageExtractor[] {
-  return [createTypeScriptExtractor(), createPythonExtractor()];
+  return [createTypeScriptExtractor(), createPythonExtractor(), createCppExtractor()];
 }
 
 export function extractorByExtension(extractors: readonly LanguageExtractor[] = builtinExtractors()): Map<string, LanguageExtractor> {

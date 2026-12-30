@@ -71,6 +71,7 @@
     "extractors.registry": { "owner_layer": "L1_Extractors", "single_owner": true, "scope": "Builtin language extractor registry and contract selector" },
     "extractors.typescript": { "owner_layer": "L1_Extractors", "single_owner": true, "scope": "TypeScript/JavaScript extractor powered by TypeScript Compiler API" },
     "extractors.python": { "owner_layer": "L1_Extractors", "single_owner": true, "scope": "Python stdlib AST batch extractor" },
+    "extractors.cpp": { "owner_layer": "L1_Extractors", "single_owner": true, "scope": "C++20, Objective-C++, and Metal Shading Language structural and dataflow AST extractor" },
     "engine.map": { "owner_layer": "L2_Engine", "single_owner": true, "scope": "Unified GraphIR builder and incremental cache" },
     "engine.views": { "owner_layer": "L2_Engine", "single_owner": true, "scope": "Compact, area, and dataflow projections over GraphIR" },
     "engine.naming": { "owner_layer": "L2_Engine", "single_owner": true, "scope": "Naming conventions, entry doors, capability ownership, and static broken-call checks" },

@@ -15,6 +15,13 @@ import type {
   StateNode,
 } from "../core/ir.ts";
 
+export interface RawStateRef {
+  readonly name: string;
+  readonly fn: string;
+  readonly line: number;
+  readonly mode: "read" | "write";
+}
+
 export interface BatchExtractionResult {
   readonly files: Record<string, FileInfo>;
   readonly edges: DependencyEdge[];

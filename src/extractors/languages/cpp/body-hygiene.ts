@@ -1,0 +1,427 @@
+/** Hygiene, control-flow nesting, silent-catch, resource lifecycle, and shingle hashing for C++20/ObjC++/Metal function bodies. */
+
+import crypto from "node:crypto";
+
+import type { SilentExceptFact, UnclosedResourceFact } from "../../../core/ir.ts";
+import { CPP_CONTROL_KEYWORDS, METAL_ADDR_SPACES, METAL_STAGE_QUALIFIERS } from "./dialect.ts";
+import type { CppToken } from "./lexer.ts";
+
+const SHINGLE_PRESERVED_KW = new Set([
+  ...CPP_CONTROL_KEYWORDS,
+  ...METAL_STAGE_QUALIFIERS,
+  ...METAL_ADDR_SPACES,
+  "const",
+  "constexpr",
+  "auto",
+  "nullptr",
+  "true",
+  "false",
+  "this",
+  "self",
+  "super",
+  "nil",
+  "YES",
+  "NO",
+  "struct",
+  "class",
+  "enum",
+  "using",
+  "namespace",
+  "template",
+  "typename",
+]);
+
+const NESTING_KW = new Set(["if", "for", "while", "do", "switch", "try", "catch", "@try", "@catch", "@autoreleasepool", "@synchronized"]);
+const LOOP_KW = new Set(["for", "while", "do"]);
+const BROAD_CATCH_TYPES = new Set(["...", "exception", "NSException", "id", "std::exception"]);
+const CALL_NON_FUNC_KW = new Set([
+  ...CPP_CONTROL_KEYWORDS,
+  "defined",
+  "typeof",
+  "__typeof__",
+  "__attribute__",
+  "__declspec",
+  "alignas",
+  "static_cast",
+  "dynamic_cast",
+  "reinterpret_cast",
+  "const_cast",
+  "bit_cast",
+  "API_AVAILABLE",
+  "NS_ENUM",
+  "NS_OPTIONS",
+]);
+
+const RESOURCE_SPECS: readonly { readonly opener: string; readonly closers: readonly string[]; readonly label: string }[] = [
+  { opener: "fopen", closers: ["fclose"], label: "fopen" },
+  { opener: "dlopen", closers: ["dlclose"], label: "dlopen" },
+  { opener: "computeCommandEncoder", closers: ["endEncoding"], label: "MTLComputeCommandEncoder" },
+  { opener: "renderCommandEncoderWithDescriptor", closers: ["endEncoding"], label: "MTLRenderCommandEncoder" },
+  { opener: "renderCommandEncoder", closers: ["endEncoding"], label: "MTLRenderCommandEncoder" },
+  { opener: "blitCommandEncoder", closers: ["endEncoding"], label: "MTLBlitCommandEncoder" },
+  { opener: "commandBuffer", closers: ["commit", "enqueue"], label: "MTLCommandBuffer" },
+  { opener: "commandBufferWithUnretainedReferences", closers: ["commit", "enqueue"], label: "MTLCommandBuffer" },
+];
+const RESOURCE_BY_OPENER = new Map(RESOURCE_SPECS.map((s) => [s.opener, s]));
+
+export const CPP_PERSONAL_PATH_RE =
+  /(?:\/Users\/(?!(?:foo|bar|user|test|example|demo)\/)[A-Za-z0-9._-]+\/|\/home\/(?!(?:project|node|app|user|foo|bar|test|example|demo|agent|op|runner|ubuntu)\/)[A-Za-z0-9._-]+\/|[A-Za-z]:\\Users\\(?!(?:foo|bar|user|test|example|demo|runneradmin)\\)[A-Za-z0-9._-]+\\|\/(?:tmp|var\/tmp)\/(?!(?:test|demo|example|foo|bar))[A-Za-z0-9._-]+)/;
+
+export function findMatchingDelim(tokens: readonly CppToken[], openIdx: number, openCh: string, closeCh: string, endIdx: number): number {
+  let depth = 0;
+  for (let i = openIdx; i <= endIdx; i++) {
+    const t = tokens[i]!;
+    if (t.kind === "punct") {
+      if (t.text === openCh) depth += 1;
+      else if (t.text === closeCh) {
+        depth -= 1;
+        if (depth === 0) return i;
+      }
+    }
+  }
+  return -1;
+}
+
+export interface PpIfFrame {
+  readonly entry: number;
+  readonly isIfZero: boolean;
+  readonly branches: number[];
+  sawElse: boolean;
+}
+
+export function stepPreprocessorIfStack(
+  ppText: string,
+  depth: number,
+  ifStack: PpIfFrame[],
+): { readonly depth: number; readonly split: boolean } {
+  const m = /^#\s*(ifdef|ifndef|if|elif|else|endif)\b(.*)/.exec(ppText);
+  if (!m) return { depth, split: false };
+  const dir = m[1]!;
+  const rest = (m[2] ?? "").trim();
+  if (dir === "if" || dir === "ifdef" || dir === "ifndef") {
+    ifStack.push({ entry: depth, isIfZero: dir === "if" && /^0\b/.test(rest), branches: [], sawElse: false });
+    return { depth, split: false };
+  }
+  if (dir === "elif" || dir === "else") {
+    const top = ifStack[ifStack.length - 1];
+    if (!top) return { depth, split: false };
+    if (!(top.isIfZero && !top.sawElse)) top.branches.push(depth);
+    top.sawElse = true;
+    return { depth: top.entry, split: false };
+  }
+  const top = ifStack.pop();
+  if (!top) return { depth, split: false };
+  if (!(top.isIfZero && !top.sawElse)) top.branches.push(depth);
+  const split = new Set(top.branches).size > 1;
+  const nextDepth = top.branches.length > 0 ? Math.max(0, ...top.branches) : top.entry;
+  return { depth: nextDepth, split };
+}
+
+export function findMatchingBrace(tokens: readonly CppToken[], openIdx: number, endIdx = tokens.length - 1): number {
+  let depth = 0;
+  const ifStack: PpIfFrame[] = [];
+  for (let i = openIdx; i <= endIdx; i++) {
+    const t = tokens[i]!;
+    if (t.kind === "pp") {
+      depth = stepPreprocessorIfStack(t.text, depth, ifStack).depth;
+      continue;
+    }
+    if (t.kind === "punct") {
+      if (t.text === "{") depth += 1;
+      else if (t.text === "}") {
+        depth -= 1;
+        if (depth === 0) return i;
+      }
+    }
+  }
+  return -1;
+}
+
+export function findMatchingParen(tokens: readonly CppToken[], openIdx: number, endIdx = tokens.length - 1): number {
+  return findMatchingDelim(tokens, openIdx, "(", ")", endIdx);
+}
+
+export function findMatchingAngle(tokens: readonly CppToken[], openIdx: number, endIdx = tokens.length - 1): number {
+  let depth = 0;
+  for (let i = openIdx; i <= endIdx; i++) {
+    const t = tokens[i]!;
+    if (t.kind !== "punct") continue;
+    if (t.text === ";") return -1;
+    if (t.text === "(" || t.text === "[") {
+      const m = findMatchingDelim(tokens, i, t.text, t.text === "(" ? ")" : "]", endIdx);
+      if (m === -1) return -1;
+      i = m;
+      continue;
+    }
+    if (t.text === "<") depth += 1;
+    else if (t.text === ">") {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/** Advance past C++ constructor member-initializer lists (`: a(1), b{2}`) and C++20 trailing `requires` clauses to locate `{` or `;`. */
+export function findFunctionBodyOrSemi(
+  tokens: readonly CppToken[],
+  afterCloseParen: number,
+  endIdx: number,
+): { readonly bodyOpen: number; readonly stmtEnd: number } {
+  let i = afterCloseParen;
+  let inInitList = false;
+  while (i <= endIdx) {
+    const t = tokens[i]!;
+    if (t.kind === "pp") {
+      i += 1;
+      continue;
+    }
+    if (t.text === ";") return { bodyOpen: -1, stmtEnd: i };
+    if (t.text === ":" && !inInitList) {
+      inInitList = true;
+      i += 1;
+      continue;
+    }
+    if (t.text === "requires" && !inInitList) {
+      // Skip C++20 trailing `requires` clause (including nested `requires(T x) { ... }`)
+      i += 1;
+      while (i <= endIdx && tokens[i]!.text !== ";" && tokens[i]!.text !== "{") {
+        if (tokens[i]!.text === "(") {
+          const cp = findMatchingParen(tokens, i, endIdx);
+          i = cp === -1 ? i + 1 : cp + 1;
+          continue;
+        }
+        if (tokens[i]!.text === "requires") {
+          i += 1;
+          if (i <= endIdx && tokens[i]!.text === "(") {
+            const cp = findMatchingParen(tokens, i, endIdx);
+            if (cp !== -1) i = cp + 1;
+          }
+          if (i <= endIdx && tokens[i]!.text === "{") {
+            const cb = findMatchingBrace(tokens, i, endIdx);
+            if (cb !== -1) i = cb + 1;
+          }
+          continue;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (t.text === "(") {
+      const cp = findMatchingParen(tokens, i, endIdx);
+      i = cp === -1 ? i + 1 : cp + 1;
+      continue;
+    }
+    if (t.text === "{") {
+      if (inInitList) {
+        // Check if `{` belongs to a member brace-initializer (`m_buf{nullptr}`) vs the constructor body `{ ... }`
+        const prev = i > afterCloseParen ? tokens[i - 1] : undefined;
+        const isMemberBraceInit = prev !== undefined && (prev.kind === "ident" || prev.text === ">");
+        if (isMemberBraceInit) {
+          const cb = findMatchingBrace(tokens, i, endIdx);
+          if (cb !== -1) {
+            i = cb + 1;
+            continue;
+          }
+        }
+      }
+      const cb = findMatchingBrace(tokens, i, endIdx);
+      return { bodyOpen: i, stmtEnd: cb === -1 ? endIdx : cb };
+    }
+    i += 1;
+  }
+  return { bodyOpen: -1, stmtEnd: endIdx };
+}
+
+export function computeCppShingles(tokens: readonly CppToken[], start: number, end: number, k = 5): string[] {
+  const norm: string[] = [];
+  for (let i = start; i <= end; i++) {
+    const t = tokens[i]!;
+    if (t.kind === "pp") continue;
+    if (t.kind === "number") norm.push("NUM");
+    else if (t.kind === "string") norm.push("STR");
+    else if (t.kind === "char") norm.push("CHAR");
+    else if (t.kind === "ident") norm.push(SHINGLE_PRESERVED_KW.has(t.text) ? t.text : "ID");
+    else norm.push(t.text);
+  }
+  if (norm.length < k) return [];
+  const out: string[] = [];
+  for (let i = 0; i <= norm.length - k; i++) {
+    out.push(crypto.createHash("sha1").update(norm.slice(i, i + k).join("|")).digest("hex").slice(0, 12));
+  }
+  return out;
+}
+
+export function recordControlNesting(
+  tokens: readonly CppToken[],
+  bodyStart: number,
+  bodyEnd: number,
+): { readonly maxNesting: number; readonly loopDepthAt: Map<number, number>; readonly bodyStmts: number } {
+  let maxNesting = 0;
+  let bodyStmts = 0;
+  const loopDepthAt = new Map<number, number>();
+  const braceKinds: { readonly isCtrl: boolean; readonly isLoop: boolean }[] = [];
+  let ctrlDepth = 0;
+  let loopDepth = 0;
+  let pendingCtrl = false;
+  let pendingLoop = false;
+
+  for (let i = bodyStart + 1; i < bodyEnd; i++) {
+    const t = tokens[i]!;
+    loopDepthAt.set(i, loopDepth);
+    if (t.kind === "punct") {
+      if (t.text === ";") {
+        bodyStmts += 1;
+        pendingCtrl = false;
+        pendingLoop = false;
+      } else if (t.text === "{") {
+        braceKinds.push({ isCtrl: pendingCtrl, isLoop: pendingLoop });
+        if (pendingCtrl) {
+          ctrlDepth += 1;
+          if (ctrlDepth > maxNesting) maxNesting = ctrlDepth;
+        }
+        if (pendingLoop) loopDepth += 1;
+        pendingCtrl = false;
+        pendingLoop = false;
+      } else if (t.text === "}") {
+        const popped = braceKinds.pop();
+        if (popped?.isCtrl) ctrlDepth = Math.max(0, ctrlDepth - 1);
+        if (popped?.isLoop) loopDepth = Math.max(0, loopDepth - 1);
+      }
+      continue;
+    }
+    if ((t.kind === "ident" || t.kind === "objc_kw") && NESTING_KW.has(t.text)) {
+      const isElseIf = t.text === "if" && i > bodyStart + 1 && tokens[i - 1]!.text === "else";
+      if (!isElseIf) {
+        bodyStmts += 1;
+        pendingCtrl = true;
+        if (LOOP_KW.has(t.text)) pendingLoop = true;
+      }
+      if (ctrlDepth + (isElseIf ? 0 : 1) > maxNesting) maxNesting = ctrlDepth + (isElseIf ? 0 : 1);
+    } else if (t.kind === "ident" && (t.text === "return" || t.text === "co_return" || t.text === "throw" || t.text === "break" || t.text === "continue")) {
+      bodyStmts += 1;
+    }
+  }
+  return { maxNesting, loopDepthAt, bodyStmts };
+}
+
+function isSilentCatchBody(tokens: readonly CppToken[], openBrace: number, closeBrace: number): string | null {
+  const inner: CppToken[] = [];
+  for (let i = openBrace + 1; i < closeBrace; i++) {
+    if (tokens[i]!.kind !== "pp") inner.push(tokens[i]!);
+  }
+  if (inner.length === 0) return "{}";
+  const joined = inner.map((t) => t.text).join(" ");
+  if (/^(?:\(\s*void\s*\)\s*[A-Za-z_]\w*\s*;|static_cast\s*<\s*void\s*>\s*\(\s*[A-Za-z_]\w*\s*\)\s*;|return(?:\s+(?:nullptr|NULL|nil|0|false|true|\{\s*\}))?\s*;|continue\s*;|break\s*;)+$/.test(joined)) {
+    return joined.slice(0, 60);
+  }
+  return null;
+}
+
+export function detectSilentCatchAt(
+  tokens: readonly CppToken[],
+  idx: number,
+  bodyEnd: number,
+  swallowSpans: readonly [number, number][],
+): SilentExceptFact | null {
+  const tk = tokens[idx]!;
+  if (tk.text !== "catch" && tk.text !== "@catch") return null;
+  const openP = idx + 1 <= bodyEnd && tokens[idx + 1]!.text === "(" ? idx + 1 : -1;
+  if (openP === -1) return null;
+  const closeP = findMatchingParen(tokens, openP, bodyEnd);
+  if (closeP === -1) return null;
+  const openB = closeP + 1 <= bodyEnd && tokens[closeP + 1]!.text === "{" ? closeP + 1 : -1;
+  if (openB === -1) return null;
+  const closeB = findMatchingBrace(tokens, openB, bodyEnd);
+  if (closeB === -1) return null;
+
+  const handlerToks = tokens.slice(openP + 1, closeP).map((t) => t.text);
+  const handlerStr = handlerToks.join(" ");
+  const isBroad = handlerToks.includes("...") || handlerToks.some((x) => BROAD_CATCH_TYPES.has(x)) || handlerStr.includes("std :: exception");
+  if (!isBroad) return null;
+
+  const silentBody = isSilentCatchBody(tokens, openB, closeB);
+  if (silentBody === null) return null;
+  if (swallowSpans.some(([s, e]) => s <= tokens[closeB]!.endLine && e >= tk.line)) return null;
+  return { line: tk.line, handler: `${tk.text}(${handlerStr.replace(/\s*::\s*/g, "::")})`, body: silentBody };
+}
+
+export function scanResourceTracker(
+  tokens: readonly CppToken[],
+  bodyStart: number,
+  bodyEnd: number,
+  fnName: string,
+  closerNames: ReadonlySet<string>,
+): { readonly unclosed: UnclosedResourceFact[]; readonly acquired: string[] } {
+  const returnedIds = new Set<string>();
+  const passedOutIds = new Set<string>();
+  const smartWrappedLines = new Set<number>();
+
+  for (let i = bodyStart + 1; i < bodyEnd; i++) {
+    const tk = tokens[i]!;
+    if (tk.kind === "ident" && (tk.text === "return" || tk.text === "co_return")) {
+      for (let j = i + 1; j < bodyEnd && tokens[j]!.text !== ";"; j++) {
+        if (tokens[j]!.kind === "ident") returnedIds.add(tokens[j]!.text);
+      }
+    }
+    if (tk.kind === "ident" && (tk.text === "unique_ptr" || tk.text === "shared_ptr" || tk.text === "scoped_refptr" || tk.text === "CFAutoRelease")) {
+      smartWrappedLines.add(tk.line);
+    }
+    if (tk.kind === "punct" && tk.text === "(" && i > bodyStart + 1) {
+      const prev = tokens[i - 1]!;
+      if (prev.kind === "ident" && !CALL_NON_FUNC_KW.has(prev.text) && !RESOURCE_BY_OPENER.has(prev.text)) {
+        const closeP = findMatchingParen(tokens, i, bodyEnd);
+        if (closeP !== -1) {
+          for (let j = i + 1; j < closeP; j++) {
+            if (tokens[j]!.kind === "ident") passedOutIds.add(tokens[j]!.text);
+          }
+        }
+      }
+    }
+  }
+
+  const unclosed: UnclosedResourceFact[] = [];
+  const acquired: string[] = [];
+  const seenOpen = new Set<string>();
+
+  for (let i = bodyStart + 1; i < bodyEnd; i++) {
+    const tk = tokens[i]!;
+    if (tk.kind !== "ident") continue;
+    const spec = RESOURCE_BY_OPENER.get(tk.text);
+    if (!spec) continue;
+    const next = tokens[i + 1];
+    if (!next || (next.text !== "(" && next.text !== ":" && next.text !== "]")) continue;
+    if (smartWrappedLines.has(tk.line)) continue;
+
+    let boundVar: string | null = null;
+    let isDirectlyReturned = false;
+    let isMemberAssigned = false;
+    for (let b = i - 1; b > bodyStart && b >= i - 16; b--) {
+      const bt = tokens[b]!;
+      if (bt.text === ";" || bt.text === "{" || bt.text === "}") break;
+      if (bt.kind === "ident" && (bt.text === "return" || bt.text === "co_return")) {
+        isDirectlyReturned = true;
+        break;
+      }
+      if (bt.text === "=" && b > bodyStart + 1 && tokens[b - 1]!.kind === "ident") {
+        boundVar = tokens[b - 1]!.text;
+        if (b >= 3 && (tokens[b - 2]!.text === "." || tokens[b - 2]!.text === "->")) isMemberAssigned = true;
+        if (boundVar.startsWith("_") || boundVar.startsWith("m_") || boundVar.endsWith("_")) isMemberAssigned = true;
+        break;
+      }
+    }
+    if (isMemberAssigned) {
+      if (!acquired.includes(spec.label)) acquired.push(spec.label);
+      continue;
+    }
+    if (isDirectlyReturned) continue;
+    if (boundVar && (returnedIds.has(boundVar) || passedOutIds.has(boundVar))) continue;
+    if (spec.closers.some((c) => closerNames.has(c))) continue;
+    const dedupKey = `${spec.label}:${tk.line}`;
+    if (!seenOpen.has(dedupKey)) {
+      seenOpen.add(dedupKey);
+      unclosed.push({ line: tk.line, function: fnName, resource: spec.label });
+    }
+  }
+  return { unclosed, acquired };
+}
