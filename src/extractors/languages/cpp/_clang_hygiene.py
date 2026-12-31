@@ -1,0 +1,413 @@
+"""Clang AST hygiene helpers: call effects, silent-catch detection, ObjC selector recovery, and operator inspection."""
+
+from __future__ import annotations
+
+import ctypes
+import re
+from typing import Any
+
+from _clang_ffi import (
+    CK_CALL_EXPR,
+    CK_CLASS_DECL,
+    CK_COMPOUND_STMT,
+    CK_CONDITIONAL_OPERATOR,
+    CK_CXX_THIS_EXPR,
+    CK_DECL_REF_EXPR,
+    CK_FIELD_DECL,
+    CK_MEMBER_REF_EXPR,
+    CK_NAMESPACE,
+    CK_OBJC_AT_CATCH_STMT,
+    CK_OBJC_IMPL_DECL,
+    CK_OBJC_INTERFACE_DECL,
+    CK_OBJC_IVAR_DECL,
+    CK_OBJC_MESSAGE_EXPR,
+    CK_OBJC_SELF_EXPR,
+    CK_OBJC_STRING_LITERAL,
+    CK_PARM_DECL,
+    CK_STRING_LITERAL,
+    CK_STRUCT_DECL,
+    CK_UNION_DECL,
+    TOK_COMMENT,
+    TOK_IDENT,
+    TOK_KEYWORD,
+    TOK_LITERAL,
+    CXCursor,
+    LibClangAPI,
+)
+from _clang_strip import SHADER_IDENT_RE, decode_c_string_literal, is_string_literal_token
+
+BROAD_CATCH_RE = re.compile(r"(?:\.\.\.|\bstd::exception\b|\bexception\b|\bNSException\b|\bid\b)")
+SILENT_BODY_RE = re.compile(
+    r"^(?:\(\s*void\s*\)\s*[A-Za-z_]\w*\s*;|static_cast\s*<\s*void\s*>\s*\(\s*[A-Za-z_]\w*\s*\)\s*;"
+    r"|return(?:\s+(?:nullptr|NULL|nil|0|false|true|\{\s*\}))?\s*;|continue\s*;|break\s*;)+$"
+)
+RESOURCE_SPECS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "fopen": ("fopen", ("fclose",)),
+    "dlopen": ("dlopen", ("dlclose",)),
+    "computeCommandEncoderWithDescriptor": ("MTLComputeCommandEncoder", ("endEncoding",)),
+    "computeCommandEncoder": ("MTLComputeCommandEncoder", ("endEncoding",)),
+    "renderCommandEncoderWithDescriptor": ("MTLRenderCommandEncoder", ("endEncoding",)),
+    "renderCommandEncoder": ("MTLRenderCommandEncoder", ("endEncoding",)),
+    "blitCommandEncoderWithDescriptor": ("MTLBlitCommandEncoder", ("endEncoding",)),
+    "blitCommandEncoder": ("MTLBlitCommandEncoder", ("endEncoding",)),
+    "commandBuffer": ("MTLCommandBuffer", ("commit", "enqueue")),
+    "commandBufferWithUnretainedReferences": ("MTLCommandBuffer", ("commit", "enqueue")),
+}
+FS_READ_FUNCS = frozenset({
+    "ifstream", "fread", "pread", "preadv", "directory_iterator", "recursive_directory_iterator",
+    "dataWithContentsOfFile", "stringWithContentsOfFile", "contentsAtPath",
+})
+FS_QUAL_READ_FUNCS = frozenset({"read", "readv"})
+FS_WRITE_FUNCS = frozenset({
+    "ofstream", "fwrite", "pwrite", "pwritev", "fsync", "fdatasync", "unlink",
+    "create_directory", "create_directories", "remove_all", "copy_file", "writeToFile", "createFileAtPath",
+})
+FS_QUAL_WRITE_FUNCS = frozenset({"remove", "rename", "resize_file", "write", "writev"})
+POSIX_OPEN_WRITE_FLAGS = frozenset({"O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "O_APPEND"})
+EXEC_FUNCS = frozenset({"system", "popen", "execv", "execve", "execvp", "execl", "execlp", "posix_spawn", "fork"})
+HTTP_FUNCS = frozenset({"curl_easy_perform", "curl_multi_perform", "dataTaskWithURL", "dataTaskWithRequest", "downloadTaskWithURL"})
+ENV_FUNCS = frozenset({"getenv", "setenv", "unsetenv", "putenv"})
+TIMER_FUNCS = frozenset({"sleep_for", "sleep_until", "usleep", "nanosleep", "dispatch_after", "scheduledTimerWithTimeInterval"})
+SQL_FUNCS = frozenset({"sqlite3_exec", "sqlite3_prepare_v2", "sqlite3_prepare_v3"})
+MUT_METHODS_FALLBACK = frozenset({
+    "push_back", "emplace_back", "emplace", "emplace_front", "push_front", "push", "pop",
+    "pop_back", "pop_front", "insert", "insert_or_assign", "try_emplace", "erase", "clear",
+    "reset", "assign", "resize", "reserve", "swap", "store", "exchange", "fetch_add",
+    "fetch_sub", "fetch_or", "fetch_and", "set", "put", "add", "remove", "update", "write",
+    "append", "setObject", "addObject", "removeObject", "removeAllObjects", "setValue",
+})
+MUT_OPERATORS = frozenset({"operator++", "operator--", "operator=", "operator+=", "operator-=", "operator*=", "operator/=", "operator%=", "operator&=", "operator|=", "operator^=", "operator<<=", "operator>>="})
+ASYNC_NAMES = frozenset({"dispatch_async", "addCompletedHandler", "completionHandler"})
+SMART_PTR_TYPES = ("unique_ptr", "shared_ptr", "scoped_refptr", "CFAutoRelease")
+FSTREAM_RE = re.compile(r"\b(?:basic_)?fstream\b")
+IFSTREAM_RE = re.compile(r"\b(?:basic_)?ifstream\b")
+OFSTREAM_RE = re.compile(r"\b(?:basic_)?ofstream\b")
+
+
+def qualified_parent_chain(api: LibClangAPI, cur: CXCursor) -> tuple[str | None, str]:
+    """Return `(owner_type_or_None, qualified_name)` using Clang's semantic parent hierarchy."""
+    name = api.cursor_spelling(cur)
+    owners: list[str] = []
+    ns_parts: list[str] = []
+    p = api.lib.clang_getCursorSemanticParent(cur)
+    for _ in range(24):
+        if p.kind == 0 or p.kind >= 300:
+            break
+        sp = api.cursor_spelling(p)
+        if p.kind in (CK_STRUCT_DECL, CK_CLASS_DECL, CK_UNION_DECL, CK_OBJC_INTERFACE_DECL, CK_OBJC_IMPL_DECL):
+            if sp:
+                owners.insert(0, sp)
+        elif p.kind == CK_NAMESPACE:
+            if sp:
+                ns_parts.insert(0, sp)
+        p = api.lib.clang_getCursorSemanticParent(p)
+    full_ns = "::".join(ns_parts)
+    if owners:
+        owner_q = f"{full_ns}::{'::'.join(owners)}" if full_ns else "::".join(owners)
+        return owner_q, f"{owner_q}.{name}" if name else owner_q
+    qname = f"{full_ns}::{name}" if (full_ns and name) else name
+    return None, qname
+
+
+def objc_selector_from_tokens(api: LibClangAPI, tu: ctypes.c_void_p, cur: CXCursor) -> tuple[str, str]:
+    """Recover `(full_selector, receiver_name)` from Clang tokens of an ObjCMessageExpr when SDK method decls are absent."""
+    toks = [(k, tx) for k, tx, *_ in api.tokenize_range(tu, api.lib.clang_getCursorExtent(cur)) if k != TOK_COMMENT]
+    if len(toks) < 4 or toks[0][1] != "[" or toks[-1][1] != "]":
+        return "", ""
+    inner = toks[1:-1]
+    # Skip receiver expression (either nested `[...]` or identifier/member chain).
+    i = 0
+    recv = ""
+    if inner[0][1] == "[":
+        depth = 0
+        while i < len(inner):
+            if inner[i][1] == "[":
+                depth += 1
+            elif inner[i][1] == "]":
+                depth -= 1
+                if depth == 0:
+                    i += 1
+                    break
+            i += 1
+        recv = "<expr>"
+    else:
+        recv = inner[0][1]
+        i = 1
+        while i + 1 < len(inner) and inner[i][1] in (".", "->", "::"):
+            recv += inner[i][1] + inner[i + 1][1]
+            i += 2
+    if i >= len(inner):
+        return "", recv
+    if i == len(inner) - 1 and inner[i][0] in (TOK_IDENT, TOK_KEYWORD):
+        return inner[i][1], recv
+    # Multi-part selector `sel1:arg1 sel2:arg2` at bracket/paren depth 0
+    parts: list[str] = []
+    pd = bd = brd = 0
+    for j in range(i, len(inner)):
+        k, tx = inner[j]
+        if tx == "(":
+            pd += 1
+        elif tx == ")":
+            pd = max(0, pd - 1)
+        elif tx == "[":
+            bd += 1
+        elif tx == "]":
+            bd = max(0, bd - 1)
+        elif tx == "{":
+            brd += 1
+        elif tx == "}":
+            brd = max(0, brd - 1)
+        elif pd == 0 and bd == 0 and brd == 0 and k in (TOK_IDENT, TOK_KEYWORD) and j + 1 < len(inner) and inner[j + 1][1] == ":":
+            parts.append(tx)
+    return (":".join(parts) + ":" if parts else ""), recv
+
+
+def detect_call_effect(
+    api: LibClangAPI,
+    tu: ctypes.c_void_p,
+    leaf: str,
+    callee: str,
+    args: list[CXCursor],
+    is_global_scope: bool,
+) -> str | None:
+    if leaf == "fopen":
+        for a in args[1:2]:
+            for k, tx, *_ in api.tokenize_range(tu, api.lib.clang_getCursorExtent(a)):
+                if k == TOK_LITERAL and is_string_literal_token(tx):
+                    mode = decode_c_string_literal(tx)
+                    if any(ch in mode for ch in ("w", "a", "+")):
+                        return "fs_write"
+                    if "r" in mode:
+                        return "fs_read"
+        return "fs_read"
+    if leaf == "open":
+        saw_read = False
+        for a in args[1:2]:
+            for _k, tx, *_ in api.tokenize_range(tu, api.lib.clang_getCursorExtent(a)):
+                if tx in POSIX_OPEN_WRITE_FLAGS:
+                    return "fs_write"
+                if tx == "O_RDONLY":
+                    saw_read = True
+        if saw_read:
+            return "fs_read"
+        if is_global_scope or callee == "::open":
+            return "fs_write" if len(args) >= 3 else "fs_read"
+    if leaf == "mmap":
+        all_toks = [tx for a in args for _k, tx, *_ in api.tokenize_range(tu, api.lib.clang_getCursorExtent(a))]
+        if "MAP_ANON" in all_toks or "MAP_ANONYMOUS" in all_toks:
+            return None
+        if len(args) >= 5:
+            fd_txt = "".join(tx for _k, tx, *_ in api.tokenize_range(tu, api.lib.clang_getCursorExtent(args[4])))
+            if fd_txt == "-1":
+                return None
+        return "fs_write" if ("MAP_SHARED" in all_toks and "PROT_WRITE" in all_toks) else "fs_read"
+    if leaf in SQL_FUNCS:
+        for a in args:
+            for k, tx, *_ in api.tokenize_range(tu, api.lib.clang_getCursorExtent(a)):
+                if k == TOK_LITERAL and is_string_literal_token(tx):
+                    sql = decode_c_string_literal(tx).lstrip().upper()
+                    if sql.startswith(("INSERT", "UPDATE", "DELETE", "REPLACE", "CREATE", "ALTER", "DROP", "TRUNCATE")):
+                        return "db_write"
+                    if sql.startswith(("SELECT", "WITH", "EXPLAIN", "PRAGMA")):
+                        return "db_read"
+        return "db_read"
+    if leaf in FS_WRITE_FUNCS:
+        return "fs_write"
+    if leaf in FS_QUAL_WRITE_FUNCS and (is_global_scope or "filesystem::" in callee or callee.startswith("fs::")):
+        return "fs_write"
+    if leaf in FS_READ_FUNCS:
+        return "fs_read"
+    if leaf in FS_QUAL_READ_FUNCS and is_global_scope:
+        return "fs_read"
+    if leaf in EXEC_FUNCS:
+        return "exec"
+    if leaf in HTTP_FUNCS or "NSURLSession" in callee or "httplib::" in callee:
+        return "http"
+    if leaf in ENV_FUNCS:
+        return "env"
+    if leaf in TIMER_FUNCS:
+        return "timer"
+    if "NSFileManager" in callee:
+        return "fs_write" if re.search(r"create|remove|write|move|copy", leaf, re.IGNORECASE) else "fs_read"
+    return None
+
+
+def binary_op_token(api: LibClangAPI, tu: ctypes.c_void_p, cur: CXCursor) -> str:
+    kids = api.children(cur)
+    if len(kids) < 2:
+        return ""
+    lhs_end = api.lib.clang_getRangeEnd(api.lib.clang_getCursorExtent(kids[0]))
+    rhs_start = api.lib.clang_getRangeStart(api.lib.clang_getCursorExtent(kids[1]))
+    rng = api.lib.clang_getRange(lhs_end, rhs_start)
+    for k, tx, *_ in api.tokenize_range(tu, rng):
+        if k != TOK_COMMENT and tx in ("=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="):
+            return tx
+    return ""
+
+
+def unary_op_is_mut(api: LibClangAPI, tu: ctypes.c_void_p, cur: CXCursor) -> bool:
+    for k, tx, *_ in api.tokenize_range(tu, api.lib.clang_getCursorExtent(cur)):
+        if k != TOK_COMMENT and tx in ("++", "--"):
+            return True
+    return False
+
+
+def detect_silent_catch(
+    api: LibClangAPI,
+    tu: ctypes.c_void_p,
+    cur: CXCursor,
+    swallow_spans: list[tuple[int, int]],
+) -> dict[str, Any] | None:
+    sl, el = api.cursor_range_lines(cur)
+    body = next((c for c in api.children(cur) if c.kind == CK_COMPOUND_STMT), None)
+    if body is None:
+        return None
+    all_toks = api.tokenize_range(tu, api.lib.clang_getCursorExtent(cur))
+    body_toks = [tx for k, tx, *_ in api.tokenize_range(tu, api.lib.clang_getCursorExtent(body)) if k != TOK_COMMENT]
+    inner = body_toks[1:-1] if (len(body_toks) >= 2 and body_toks[0] == "{" and body_toks[-1] == "}") else body_toks
+    if not inner:
+        silent_body = "{}"
+    else:
+        joined = " ".join(inner)
+        if not SILENT_BODY_RE.match(joined):
+            return None
+        silent_body = joined[:60]
+
+    kw = "@catch" if cur.kind == CK_OBJC_AT_CATCH_STMT else "catch"
+    hdr_toks: list[str] = []
+    depth = 0
+    started = False
+    for k, tx, *_ in all_toks:
+        if k == TOK_COMMENT:
+            continue
+        if tx == "(":
+            depth += 1
+            if not started:
+                started = True
+                continue
+        elif tx == ")":
+            depth -= 1
+            if started and depth == 0:
+                break
+        if started:
+            hdr_toks.append(tx)
+    hdr_str = " ".join(hdr_toks).replace(" :: ", "::").strip()
+    if not BROAD_CATCH_RE.search(hdr_str):
+        return None
+    if any(s <= el and e >= sl for s, e in swallow_spans):
+        return None
+    return {"line": sl, "handler": f"{kw}({hdr_str})", "body": silent_body}
+
+
+def extract_strings_ast(
+    api: LibClangAPI,
+    tu: ctypes.c_void_p,
+    cur: CXCursor,
+    const_strings: dict[str, str],
+    local_var_strings: dict[str, list[str]],
+) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def add(v: str) -> None:
+        v = v.strip()
+        if SHADER_IDENT_RE.match(v) and v not in seen:
+            seen.add(v)
+            out.append(v)
+
+    def walk(node: CXCursor) -> None:
+        if node.kind in (CK_STRING_LITERAL, CK_OBJC_STRING_LITERAL):
+            for k, tx, *_ in api.tokenize_range(tu, api.lib.clang_getCursorExtent(node)):
+                if k == TOK_LITERAL and is_string_literal_token(tx):
+                    add(decode_c_string_literal(tx))
+            return
+        if node.kind == CK_DECL_REF_EXPR:
+            nm = api.cursor_spelling(node)
+            if nm in const_strings:
+                add(const_strings[nm])
+            for ls in local_var_strings.get(nm, ()):
+                add(ls)
+            return
+        if node.kind == CK_CONDITIONAL_OPERATOR:
+            for ch in api.children(node)[1:]:
+                walk(ch)
+            return
+        for ch in api.children(node):
+            walk(ch)
+
+    walk(cur)
+    return out
+
+
+def find_forwarded_param(api: LibClangAPI, cur: CXCursor, param_idx_by_name: dict[str, int]) -> int:
+    if cur.kind == CK_CONDITIONAL_OPERATOR:
+        for ch in api.children(cur)[1:]:
+            hit = find_forwarded_param(api, ch, param_idx_by_name)
+            if hit != -1:
+                return hit
+        return -1
+    if cur.kind == CK_DECL_REF_EXPR:
+        nm = api.cursor_spelling(cur)
+        if nm in param_idx_by_name:
+            return param_idx_by_name[nm]
+    for ch in api.children(cur):
+        hit = find_forwarded_param(api, ch, param_idx_by_name)
+        if hit != -1:
+            return hit
+    return -1
+
+
+def find_first_kind(api: LibClangAPI, node: CXCursor, target_kind: int) -> CXCursor | None:
+    if node.kind == target_kind:
+        return node
+    for ch in api.children(node):
+        hit = find_first_kind(api, ch, target_kind)
+        if hit is not None:
+            return hit
+    return None
+
+
+def detect_lambda_loader_param(api: LibClangAPI, lmb: CXCursor) -> int:
+    lparams: dict[str, int] = {}
+    pidx = 0
+    for ch in api.children(lmb):
+        if ch.kind == CK_PARM_DECL:
+            nm = api.cursor_spelling(ch)
+            if nm:
+                lparams[nm] = pidx
+            pidx += 1
+    if not lparams:
+        return -1
+
+    def scan(node: CXCursor) -> int:
+        if node.kind in (CK_CALL_EXPR, CK_OBJC_MESSAGE_EXPR):
+            nm = api.cursor_spelling(node).split(":")[0].lower()
+            if nm in ("newfunctionwithname", "newfunction", "load_pipeline", "loadpipeline") or "pipeline" in nm or "function" in nm:
+                hit = find_forwarded_param(api, node, lparams)
+                if hit != -1:
+                    return hit
+        for ch in api.children(node):
+            hit = scan(ch)
+            if hit != -1:
+                return hit
+        return -1
+
+    return scan(lmb)
+
+
+def collect_var_refs(api: LibClangAPI, node: CXCursor, out: set[str]) -> None:
+    if node.kind == CK_DECL_REF_EXPR:
+        nm = api.cursor_spelling(node)
+        if nm:
+            out.add(nm)
+    for ch in api.children(node):
+        collect_var_refs(api, ch, out)
+
+
+def is_lhs_member_assign(api: LibClangAPI, cur: CXCursor) -> bool:
+    if cur.kind in (CK_MEMBER_REF_EXPR, CK_CXX_THIS_EXPR, CK_OBJC_SELF_EXPR):
+        return True
+    if cur.kind == CK_DECL_REF_EXPR:
+        if api.lib.clang_getCursorReferenced(cur).kind in (CK_FIELD_DECL, CK_OBJC_IVAR_DECL):
+            return True
+    return any(is_lhs_member_assign(api, ch) for ch in api.children(cur))

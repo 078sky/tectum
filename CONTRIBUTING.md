@@ -9,7 +9,8 @@ Thanks for your interest in contributing to **Tectum**! Tectum is designed to st
 - **Node.js:**
   - **Runtime (`dist/src/cli.js`):** Node `>= 20.0.0` (verified in CI via the `smoke-node20` job).
   - **Development & Tests (`npm test` / `npm run check`):** Node **`>= 22.18`** (Node `24` recommended; see [`.nvmrc`](.nvmrc)) because the test suite runs TypeScript directly via `node --test`.
-- **Python:** `python3 >= 3.8` (`python` on Windows, or set `TECTUM_PYTHON=/path/to/python3`) for Python extractor syntax checks and Python extractor tests.
+- **Python:** `python3 >= 3.8` (`python` on Windows, or set `TECTUM_PYTHON=/path/to/python3`) for Python extractor syntax checks and Python/libclang bridge tests.
+- **Clang (`libclang`):** Official LLVM/Apple `libclang` shared library (macOS: Xcode Command Line Tools; Ubuntu/Debian: `sudo apt-get install libclang-dev`; Windows: LLVM; or set `TECTUM_LIBCLANG=/path/to/libclang`) for the C++20/ObjC++/Metal AST extractor.
 - **Lean 4 (optional):** Only needed if you want to build and run the standalone formal-verification differential oracle under [`experiments/lean4-ratchet/`](experiments/lean4-ratchet/README.md). `tests/ratchet-drt.test.ts` automatically skips when Lean is not installed.
 
 ---

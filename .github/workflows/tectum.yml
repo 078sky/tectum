@@ -20,6 +20,8 @@ jobs:
         with:
           node-version: '24'
           cache: 'npm'
+      - name: Install libclang (for C++/ObjC++/Metal AST extractor)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libclang-dev
       - name: Install dependencies
         run: npm ci
       - name: Typecheck
@@ -28,10 +30,10 @@ jobs:
         run: npm run lint
       - name: Dead code & unused exports (Knip)
         run: npm run lint:dead
-      - name: Lint Python extractor (Ruff)
+      - name: Lint Python extractors (Ruff)
         uses: astral-sh/ruff-action@v3
         with:
-          args: check --target-version py38 --select F,B,S src/extractors/languages/python/
+          args: check --target-version py38 --select F,B,S src/extractors/languages/python/ src/extractors/languages/cpp/
       - name: Python extractor syntax compile (py_compile)
         run: npm run lint:py
       - name: Build
@@ -107,6 +109,8 @@ jobs:
         with:
           node-version: '20'
           cache: 'npm'
+      - name: Install libclang (for C++/ObjC++/Metal AST extractor)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libclang-dev
       - name: Install dependencies
         run: npm ci
       - name: Build

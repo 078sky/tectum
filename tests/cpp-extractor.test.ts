@@ -86,11 +86,11 @@ test("CppExtractor lexes/parses C++20, ObjC++, and Metal torture syntax cleanly 
   assert.ok(!stripped.includes("not comment"), stripped);
   assert.ok(stripped.includes("1'000'000"), stripped);
 
-  // Fail-closed syntax errors: unclosed block comment, unclosed raw string, unmatched brace, missing @end
-  assert.ok(ex.parseSource("int f() { /* unclosed\n return 1; }", "bad1.cpp").parseError?.includes("Unterminated block comment"));
-  assert.ok(ex.parseSource('const char* s = R"end(hello\nworld;', "bad2.cpp").parseError?.includes("Unterminated raw string"));
-  assert.ok(ex.parseSource("int broken() { if (true) { return 1; }", "bad3.cpp").parseError?.includes("Unbalanced braces"));
-  assert.ok(ex.parseSource("@interface Broken : NSObject\n- (void)go;\n", "bad4.mm").parseError?.includes("Missing @end"));
+  // Fail-closed syntax errors reported directly by libclang diagnostics: unclosed block comment, unclosed raw string, unmatched brace, missing @end
+  assert.ok(ex.parseSource("int f() { /* unclosed\n return 1; }", "bad1.cpp").parseError?.includes("unterminated /* comment"));
+  assert.ok(ex.parseSource('const char* s = R"end(hello\nworld;', "bad2.cpp").parseError?.includes("raw string missing terminating delimiter"));
+  assert.ok(ex.parseSource("int broken() { if (true) { return 1; }", "bad3.cpp").parseError?.includes("expected '}'"));
+  assert.ok(ex.parseSource("@interface Broken : NSObject\n- (void)go;\n", "bad4.mm").parseError?.includes("missing '@end'"));
 
   // Registry alias resolution for cpp / c++ / objcpp / metal
   assert.equal(extractorsForContract({ languages: ["cpp"] }).length, 1);
@@ -1658,6 +1658,7 @@ test("C++20 range-for & local-init param-taint forwarding links initializer_list
         "#pragma once",
         "@import Metal;",
         "#include <initializer_list>",
+        "#include <vector>",
         "struct PipeSpec { id<MTLComputePipelineState>* slot; NSString* name; };",
         "struct MetalCtx {",
         "  static id<MTLComputePipelineState> load_pipeline(id<MTLLibrary> lib, NSString* name);",
@@ -1669,7 +1670,7 @@ test("C++20 range-for & local-init param-taint forwarding links initializer_list
         "    return true;",
         "  }",
         "};",
-        "struct Worker { void run(); };",
+        "struct Worker { void run() const; };",
       ].join("\n"),
       "src/drivers/metal_ctx.mm": [
         '#include "metal_ctx_objc.h"',
@@ -1677,16 +1678,16 @@ test("C++20 range-for & local-init param-taint forwarding links initializer_list
         "  (void)[lib newFunctionWithName:name];",
         "  return nil;",
         "}",
-        "void Worker::run() {}",
+        "void Worker::run() const {}",
       ].join("\n"),
       "src/drivers/ops.h": [
         "#pragma once",
         '#include "metal_ctx_objc.h"',
-        "void init_ops(id<MTLLibrary> lib, const Worker* items, int n);",
+        "void init_ops(id<MTLLibrary> lib, const std::vector<Worker>& items, int n);",
       ].join("\n"),
       "src/drivers/ops.mm": [
         '#include "ops.h"',
-        "void init_ops(id<MTLLibrary> lib, const Worker* items, int n) {",
+        "void init_ops(id<MTLLibrary> lib, const std::vector<Worker>& items, int n) {",
         "  id<MTLComputePipelineState> a = nil, b = nil;",
         '  (void)MetalCtx::load_batch(lib, { {&a, @"k_batch_a"}, {&b, @"k_batch_b"} });',
         "  for (const Worker& w : items) { w.run(); }",
@@ -1695,7 +1696,7 @@ test("C++20 range-for & local-init param-taint forwarding links initializer_list
       ].join("\n"),
       "src/cli/main.mm": [
         '#include "../drivers/ops.h"',
-        "int main() { Worker w; init_ops(nil, &w, 1); return 0; }",
+        "int main() { std::vector<Worker> ws(1); init_ops(nil, ws, 1); return 0; }",
       ].join("\n"),
     });
     const contract = {
@@ -1808,7 +1809,23 @@ test("C++ preprocessor split-header (#if ... { ... #else ... { ... #endif) and #
 
     const initFn = info.functions.find((f) => f.name === "initialize")!;
     assert.ok(initFn.bodyLoc <= 15, `expected initialize bodyLoc <= 15, got ${initFn.bodyLoc}`);
-    assert.ok(initFn.calls.includes("live_after_if0"), JSON.stringify(initFn.calls));
+    // Without -DAPP_HAS_METAL, Clang's real preprocessor compiles out the APP_HAS_METAL branch.
+    assert.ok(!initFn.calls.includes("live_after_if0"), JSON.stringify(initFn.calls));
+
+    // With -DAPP_HAS_METAL in compile_commands.json, Clang activates the APP_HAS_METAL branch and resolves live_after_if0!
+    writeFiles(tmp, {
+      "compile_commands.json": JSON.stringify([
+        {
+          directory: tmp,
+          arguments: ["clang++", "-std=c++20", "-I", "src", "-DAPP_HAS_METAL", "-c", "src/runtime/cache.cpp"],
+          file: "src/runtime/cache.cpp",
+        },
+      ]),
+    });
+    const gMetal = buildRepoGraph(tmp, contract, { useCache: false });
+    const initMetal = gMetal.files["src/runtime/cache.cpp"]!.functions.find((f) => f.name === "initialize")!;
+    assert.ok(initMetal.bodyLoc <= 15, `expected initialize bodyLoc <= 15 with -DAPP_HAS_METAL, got ${initMetal.bodyLoc}`);
+    assert.ok(initMetal.calls.includes("live_after_if0"), JSON.stringify(initMetal.calls));
 
     const hdrType = g.files["src/runtime/cache.hpp"]!.types.find((t) => t.simpleName === "SplitHdr");
     assert.ok(hdrType, "SplitHdr with split #if/#else class header must parse");
@@ -2021,5 +2038,20 @@ test("C++ namespaced free functions trace multi-hop doors & transitive effects, 
     );
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("CppExtractor fails closed with actionable error when libclang is unavailable (TECTUM_LIBCLANG)", () => {
+  const prev = process.env.TECTUM_LIBCLANG;
+  process.env.TECTUM_LIBCLANG = "/nonexistent/path/to/libclang.so";
+  try {
+    const ex = createCppExtractor();
+    assert.throws(
+      () => ex.parseSource("int main() { return 0; }\n", "main.cpp"),
+      /libclang shared library not found/i,
+    );
+  } finally {
+    if (prev === undefined) delete process.env.TECTUM_LIBCLANG;
+    else process.env.TECTUM_LIBCLANG = prev;
   }
 });

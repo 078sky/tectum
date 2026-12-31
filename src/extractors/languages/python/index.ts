@@ -2,7 +2,6 @@
 /** Python LanguageExtractor powered by a single-spawn stdlib `ast` bridge (`python3`, 0 third-party deps). */
 
 import { spawnSync } from "node:child_process";
-import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,7 +10,7 @@ import { classifyLayer, isPlainObject, realpathClosest, safeRepoBase, strippedLa
 import { isTestFilePath } from "../../../core/glob.ts";
 import { cmpStr } from "../../../core/graph.ts";
 import { emptyFileInfo, type DependencyEdge, type DoorNode, type FileInfo, type JsonObject, type StateNode } from "../../../core/ir.ts";
-import { emptyBatchResult, hashFileBytesSha256, loadShardedFileCache, saveShardedFileCache, shardForRel, type BatchExtractionResult, type LanguageExtractor } from "../../protocol.ts";
+import { computeBridgeDirHash, emptyBatchResult, hashFileBytesSha256, loadShardedFileCache, saveShardedFileCache, shardForRel, type BatchExtractionResult, type LanguageExtractor } from "../../protocol.ts";
 import { buildPythonDataflow, resolveImportBase, type PyRawCall, type PyRawStateRef } from "./dataflow.ts";
 
 type PyBridgeFileInfo = FileInfo & {
@@ -30,20 +29,7 @@ const BRIDGE_SCRIPT =
   BRIDGE_CANDIDATES.find((p) => fs.existsSync(p)) ??
   BRIDGE_CANDIDATES[0]!;
 
-function computeBridgeHash(scriptPath: string): string {
-  if (!fs.existsSync(scriptPath)) return "missing";
-  const dir = path.dirname(scriptPath);
-  const hash = crypto.createHash("sha256");
-  const pyFiles = fs.readdirSync(dir).filter((f) => f.endsWith(".py")).sort(cmpStr);
-  for (const f of pyFiles) {
-    hash.update(f);
-    hash.update("\0");
-    hash.update(fs.readFileSync(path.join(dir, f)));
-  }
-  return hash.digest("hex").slice(0, 12);
-}
-
-const BRIDGE_HASH = computeBridgeHash(BRIDGE_SCRIPT);
+const BRIDGE_HASH = computeBridgeDirHash(BRIDGE_SCRIPT);
 const PY_RUNTIME_CACHE = new Map<string, { readonly bin: string; readonly version: string }>();
 
 function probePythonVersion(bin: string): readonly [number, number] | null {
