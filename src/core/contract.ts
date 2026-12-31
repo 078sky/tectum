@@ -49,6 +49,7 @@ export const KNOWN_EXCEPTION_KINDS = new Set([
   "duplicate_function_names",
   "single_writer",
   "write_only_state",
+  "write_only_fields",
   "orphan_modules",
   "unused_exports",
   "unused_methods",

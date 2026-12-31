@@ -11,7 +11,7 @@ import { loadShardedFileCache, saveShardedFileCache } from "../../protocol.ts";
 import type { WorkspaceIndex } from "./program.ts";
 
 const TS_CACHE_DIR = ".tectum/.cache/ts_ast_v1";
-const TS_CACHE_VERSION = 7;
+const TS_CACHE_VERSION = 9;
 const TECTUM_VERSION = readTectumVersion();
 
 export interface CachedStateDecl extends Omit<StateNode, "readers" | "writers"> {

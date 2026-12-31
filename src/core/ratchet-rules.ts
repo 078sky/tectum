@@ -27,7 +27,7 @@ export const SECTION_SPECS: Readonly<Record<string, SectionSpec>> = {
   },
   data_boundaries: {
     nonShrink: [],
-    layerNonShrink: ["forbid_untyped_dict_layers"],
+    layerNonShrink: ["forbid_untyped_dict_layers", "forbid_write_only_fields_layers"],
     nonGrow: [],
     flags: ["require_frozen_models", "forbid_multi_writer_state", "forbid_write_only_state"],
     maxNums: [],
@@ -126,7 +126,7 @@ function excKey(kind: string, entry: unknown): string {
     return `${strictStr(entry.name ?? entry.state ?? "")}\0${strictStr(entry.file ?? "")}`;
   }
   if (kind === "orphan_modules") return strictStr(entry.file ?? "");
-  if (kind === "unused_exports" || kind === "unused_methods") return `${strictStr(entry.file ?? "")}\0${strictStr(entry.symbol ?? "")}`;
+  if (kind === "unused_exports" || kind === "unused_methods" || kind === "write_only_fields") return `${strictStr(entry.file ?? "")}\0${strictStr(entry.symbol ?? "")}`;
   if (kind === "dead_default_flags") return `${strictStr(entry.file ?? "")}\0${strictStr(entry.symbol ?? "")}\0${strictStr(entry.param ?? "")}`;
   return sortedJson(entry);
 }
@@ -427,10 +427,11 @@ export function checkBoundariesAndNaming(
   }
   const oldHh = isPlainObject(oldData.hygiene) ? oldData.hygiene : null;
   const hasPublicSymbolWiringGate = Boolean(
-    oldHh &&
+    (oldHh &&
       ["forbid_unused_exports_layers", "forbid_unused_methods_layers"].some(
         (k) => Array.isArray(oldHh[k]) && (oldHh[k] as unknown[]).length > 0,
-      ),
+      )) ||
+      (oldDb && Array.isArray(oldDb.forbid_write_only_fields_layers) && oldDb.forbid_write_only_fields_layers.length > 0),
   );
   const hasNonEmptyAllowedPublicGlobs = (obj: unknown): boolean =>
     isPlainObject(obj) &&

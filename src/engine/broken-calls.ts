@@ -63,6 +63,40 @@ export function matchImportTargetFiles(
   return cands.filter((df) => fileMatchesModuleKey(df, rel, modKey, scanRoots));
 }
 
+export function resolveNamespaceImportTargets(
+  graph: GraphIR,
+  srcFile: string,
+  modAlias: string,
+  scanRoots: readonly string[],
+  includeTypeOnly: boolean,
+): string[] {
+  const info = ownGet(graph.files, srcFile);
+  if (!info || !modAlias) return [];
+  const depFiles = ownGet(graph.uses, srcFile) ?? [];
+  const out = new Set<string>();
+  for (const imp of info.imports) {
+    if (!includeTypeOnly && imp.typeOnly) continue;
+    const defIdx = imp.names.indexOf("default");
+    const bindsMod =
+      (imp.names.includes("*") && imp.asname === modAlias) ||
+      (defIdx >= 0 && (imp.asname === modAlias || imp.aliases[defIdx] === modAlias)) ||
+      (imp.names.length === 0 && (imp.asname || imp.module) === modAlias);
+    if (bindsMod) {
+      const expMod = expectedImportModule(srcFile, info.module, imp);
+      const targets = expMod ? matchImportTargetFiles(srcFile, expMod, depFiles, graph.files, scanRoots) : (includeTypeOnly ? depFiles : []);
+      for (const tdf of targets) out.add(tdf);
+      continue;
+    }
+    const subIdx = imp.names.findIndex((orig, i) => orig !== "*" && orig !== "default" && (imp.aliases[i] ?? orig) === modAlias);
+    if (subIdx >= 0) {
+      const expMod = expectedImportModule(srcFile, info.module, imp);
+      const subMod = expMod ? `${expMod}.${imp.names[subIdx]!}` : imp.names[subIdx]!;
+      for (const tdf of matchImportTargetFiles(srcFile, subMod, depFiles, graph.files, scanRoots)) out.add(tdf);
+    }
+  }
+  return [...out];
+}
+
 function mergeConditionalSig(prev: ResolvedFnSig, next: ResolvedFnSig): ResolvedFnSig {
   const kwNames = [...new Set([...prev.kwNames, ...next.kwNames])];
   const prevB = prev.boolDefaultFalseParams ?? [];

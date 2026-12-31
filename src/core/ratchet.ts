@@ -139,15 +139,17 @@ function checkHooksHygieneAndCaps(
   }
   const oldHh = isPlainObject(oldData.hygiene) ? oldData.hygiene : null;
   const newHh = isPlainObject(newData.hygiene) ? newData.hygiene : null;
+  const oldDb = isPlainObject(oldData.data_boundaries) ? oldData.data_boundaries : null;
   const hasEntryDoorGate = Boolean(
-    oldHh &&
+    (oldHh &&
       (oldHh.strict_entry_doors === true ||
         [
           "forbid_orphan_modules_layers",
           "forbid_unused_exports_layers",
           "forbid_unused_methods_layers",
           "forbid_dead_default_flags_layers",
-        ].some((k) => Array.isArray(oldHh[k]) && (oldHh[k] as unknown[]).length > 0)),
+        ].some((k) => Array.isArray(oldHh[k]) && (oldHh[k] as unknown[]).length > 0))) ||
+      (oldDb && Array.isArray(oldDb.forbid_write_only_fields_layers) && oldDb.forbid_write_only_fields_layers.length > 0),
   );
   if (hasEntryDoorGate) {
     errs.push(

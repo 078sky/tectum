@@ -221,8 +221,10 @@ function buildTsDependencyEdges(
     const tmap = new Map<string, { readonly syms: Set<string>; value: boolean }>();
     const extraPriv: PrivateImportFact[] = [];
     const seenPriv = new Set(info.privateImports.map((p) => `${p.line}:${p.module}:${p.name}`));
+    const internalSpecs = new Set<string>();
     for (const imp of info.imports) {
       const dst = resolveFor(src, imp.module);
+      if (dst && imp.module) internalSpecs.add(imp.module);
       if (!dst || dst === src) continue;
       detectBarrelDeepImports(src, dst, imp.line, knownFiles, extraPriv);
       for (const nm of imp.names) {
@@ -257,8 +259,12 @@ function buildTsDependencyEdges(
         }
       }
     }
-    if (extraPriv.length > 0) {
-      files[src] = { ...info, privateImports: [...info.privateImports, ...extraPriv] };
+    if (extraPriv.length > 0 || internalSpecs.size > 0) {
+      files[src] = {
+        ...info,
+        ...(extraPriv.length > 0 ? { privateImports: [...info.privateImports, ...extraPriv] } : {}),
+        ...(internalSpecs.size > 0 ? { internalImportSpecs: [...internalSpecs].sort(cmpStr) } : {}),
+      };
     }
     for (const dst of [...tmap.keys()].sort(cmpStr)) {
       const entry = tmap.get(dst)!;

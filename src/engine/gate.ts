@@ -20,14 +20,16 @@ import { escapeRegex, isTestFilePath, matchGlob, normalizeBoundaryRoot, stripTsS
 import { cmpStr } from "../core/graph.ts";
 import type { DependencyEdge, GateResult, GraphIR, JsonObject, TruncatedScc, Violation } from "../core/ir.ts";
 import type { LanguageExtractor } from "../extractors/protocol.ts";
+import { computeAdvisories } from "./analysis/advisories.ts";
+import { checkWriteOnlyFields } from "./analysis/field-checks.ts";
 import { applyBaselineReconciliation } from "./baseline-reconcile.ts";
 import { buildRepoGraph } from "./build-map.ts";
 import { checkEffectRules, checkLayerCycles, checkLayerEdges, reconcileTruncatedSccs } from "./gate-checks.ts";
-import { checkGatewayRules, checkOrphanModules, checkUnusedMethods, checkWriteOnlyState } from "./gateway-checks.ts";
+import { checkGatewayRules, checkOrphanModules, checkWriteOnlyState } from "./gateway-checks.ts";
 import { checkNamingAndCapabilities } from "./naming-checks.ts";
 import { collectPythonStarReexportedDecls, isPythonNonTypeConstAlias } from "./py-reexports.ts";
 import { checkDataBoundaries, checkDedupRules, checkHygieneAndFunctionCaps, checkStructuralHygiene } from "./quality-checks.ts";
-import { checkDeadDefaultFlags, checkUnusedExports, computeLiveMainFiles } from "./wiring-checks.ts";
+import { checkDeadDefaultFlags, checkUnusedExports, checkUnusedMethods, computeLiveMainFiles } from "./wiring-checks.ts";
 
 function ownGet<T>(rec: Readonly<Record<string, T>>, key: string): T | undefined {
   return Object.hasOwn(rec, key) ? rec[key] : undefined;
@@ -379,12 +381,13 @@ function indexExceptions(
   const exDfn = indexFieldMap(exceptionLists.duplicate_function_names ?? [], "duplicate_function_names", ["name", "file"], true, addV);
   const exSw = indexStateMap(exceptionLists.single_writer ?? [], "single_writer", addV);
   const exWos = indexStateMap(exceptionLists.write_only_state ?? [], "write_only_state", addV);
+  const exWof = indexFieldMap(exceptionLists.write_only_fields ?? [], "write_only_fields", ["file", "symbol"], true, addV);
   const exOrphan = indexFieldMap(exceptionLists.orphan_modules ?? [], "orphan_modules", ["file"], true, addV);
   const exUnused = indexFieldMap(exceptionLists.unused_exports ?? [], "unused_exports", ["file", "symbol"], true, addV);
   const exUnusedMethods = indexFieldMap(exceptionLists.unused_methods ?? [], "unused_methods", ["file", "symbol"], true, addV);
   const exDdf = indexFieldMap(exceptionLists.dead_default_flags ?? [], "dead_default_flags", ["file", "symbol", "param"], true, addV);
   return {
-    exLayer, exEffect, exGw, exDconst, exDfn, exSw, exWos, exOrphan, exUnused, exUnusedMethods, exDdf,
+    exLayer, exEffect, exGw, exDconst, exDfn, exSw, exWos, exWof, exOrphan, exUnused, exUnusedMethods, exDdf,
     exCycleList, exCycleUsed, exCycleByKey,
     allowedCycleUsed, allowedCycleByKey,
     exNamingList, exNamingUsed, exNamingMap,
@@ -462,11 +465,12 @@ export function evaluateContract(
   const liveMainFiles = isPlainObject(contract.hygiene) && contract.hygiene.strict_entry_doors === true
     ? computeLiveMainFiles(graph, contract, isTestOnlyFile)
     : undefined;
-  checkUnusedExports(graph, contract, ex.exUnused.map, ex.exUnused.used, addV, isTestOnlyFile, liveMainFiles);
-  checkUnusedMethods(graph, contract, ex.exUnusedMethods.map, ex.exUnusedMethods.used, addV, isTestOnlyFile, liveMainFiles);
+  checkUnusedExports(graph, contract, ex.exUnused.map, ex.exUnused.used, addV, isTestOnlyFile);
+  checkUnusedMethods(graph, contract, ex.exUnusedMethods.map, ex.exUnusedMethods.used, addV, isTestOnlyFile);
   checkDeadDefaultFlags(graph, contract, ex.exDdf.map, ex.exDdf.used, addV, isTestOnlyFile, liveMainFiles);
   checkDataBoundaries(graph, contract, ex.exSw.map, ex.exSw.used, addV, isTestOnlyFile);
   checkWriteOnlyState(graph, contract, ex.exWos.map, ex.exWos.used, addV, isTestOnlyFile);
+  checkWriteOnlyFields(graph, contract, ex.exWof.map, ex.exWof.used, addV, isTestOnlyFile, liveMainFiles);
   checkDedupRules(
     graph, contract, layerRank,
     {
@@ -491,8 +495,9 @@ export function evaluateContract(
     ["exceptions.type_duplicates", ex.exTdupList, ex.exTdupUsed], ["exceptions.function_clones", ex.exFcloneList, ex.exFcloneUsed],
     ["exceptions.duplicate_constants", ex.exDconst.list, ex.exDconst.used], ["exceptions.duplicate_function_names", ex.exDfn.list, ex.exDfn.used],
     ["exceptions.single_writer", ex.exSw.list, ex.exSw.used], ["exceptions.write_only_state", ex.exWos.list, ex.exWos.used],
-    ["exceptions.orphan_modules", ex.exOrphan.list, ex.exOrphan.used], ["exceptions.unused_exports", ex.exUnused.list, ex.exUnused.used],
-    ["exceptions.unused_methods", ex.exUnusedMethods.list, ex.exUnusedMethods.used], ["exceptions.dead_default_flags", ex.exDdf.list, ex.exDdf.used],
+    ["exceptions.write_only_fields", ex.exWof.list, ex.exWof.used], ["exceptions.orphan_modules", ex.exOrphan.list, ex.exOrphan.used],
+    ["exceptions.unused_exports", ex.exUnused.list, ex.exUnused.used], ["exceptions.unused_methods", ex.exUnusedMethods.list, ex.exUnusedMethods.used],
+    ["exceptions.dead_default_flags", ex.exDdf.list, ex.exDdf.used],
   ];
   for (const [label, lst, used] of excBuckets) {
     lst.forEach((e, i) => {
@@ -513,6 +518,7 @@ export function evaluateContract(
     reconcileTruncatedSccs(graph, truncatedSccs, undefined, (rule, detail) => violations.push({ rule, detail }));
   }
 
+  const advisories = computeAdvisories(graph, contract, isTestOnlyFile);
   return {
     ok: finalViolations.length === 0,
     filesChecked: fileCount,
@@ -523,14 +529,16 @@ export function evaluateContract(
     ...(baselinedCount > 0 ? { baselinedViolations: baselinedCount } : {}),
     ...(truncatedSccs.length > 0 ? { truncatedSccs } : {}),
     ...(unscannedSourceDirs.length > 0 ? { unscannedSourceDirs } : {}),
+    ...(advisories.length > 0 ? { advisories } : {}),
     debtCounts: {
       layer_edges: ex.exLayer.used.size, cycles: ex.exCycleUsed.size, effects: ex.exEffect.used.size,
       gateways: ex.exGw.used.size, naming: ex.exNamingUsed.size, type_duplicates: ex.exTdupUsed.size,
       function_clones: ex.exFcloneUsed.size, duplicate_constants: ex.exDconst.used.size,
       duplicate_function_names: ex.exDfn.used.size,
       single_writer: ex.exSw.used.size, write_only_state: ex.exWos.used.size,
-      orphan_modules: ex.exOrphan.used.size, unused_exports: ex.exUnused.used.size,
-      unused_methods: ex.exUnusedMethods.used.size, dead_default_flags: ex.exDdf.used.size,
+      write_only_fields: ex.exWof.used.size, orphan_modules: ex.exOrphan.used.size,
+      unused_exports: ex.exUnused.used.size, unused_methods: ex.exUnusedMethods.used.size,
+      dead_default_flags: ex.exDdf.used.size,
     },
     violations: finalViolations,
   };

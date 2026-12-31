@@ -569,6 +569,12 @@ export function extractTsFileFacts(
           ...(tsCalls.mainNonCallFnRefs.length > 0 ? { mainNonCallFnRefs: tsCalls.mainNonCallFnRefs } : {}),
           ...(tsCalls.memberRefs.length > 0 ? { memberRefs: tsCalls.memberRefs } : {}),
           ...(tsCalls.mainMemberRefs.length > 0 ? { mainMemberRefs: tsCalls.mainMemberRefs } : {}),
+          ...(Object.keys(tsCalls.fnLocalRefs).length > 0 ? { fnLocalRefs: tsCalls.fnLocalRefs } : {}),
+          ...(Object.keys(tsCalls.fnNonCallRefs).length > 0 ? { fnNonCallRefs: tsCalls.fnNonCallRefs } : {}),
+          ...(Object.keys(tsCalls.fnMemberRefs).length > 0 ? { fnMemberRefs: tsCalls.fnMemberRefs } : {}),
+          ...(Object.keys(tsCalls.fnSubscriptKeys).length > 0 ? { fnSubscriptKeys: tsCalls.fnSubscriptKeys } : {}),
+          ...(Object.keys(tsCalls.fnTypeRefs).length > 0 ? { fnTypeRefs: tsCalls.fnTypeRefs } : {}),
+          ...(tsCalls.serializerScopes.length > 0 ? { serializerScopes: tsCalls.serializerScopes } : {}),
           ...(tsCalls.defaultExportFn ? { defaultExportFn: tsCalls.defaultExportFn } : {}),
           ...(tsCalls.localExportAliases ? { localExportAliases: tsCalls.localExportAliases } : {}),
         }

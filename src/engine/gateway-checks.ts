@@ -9,14 +9,8 @@ import type { DependencyEdge, GraphIR, JsonObject } from "../core/ir.ts";
 import { reportScopedFileMatch, validateScopedRuleExceptions } from "./gate-checks.ts";
 
 const TS_BARREL_RE = /(?:^|\/)index\.(?:[cm]?ts|tsx|[cm]?js|jsx)$/;
-const TRIVIAL_METHOD_BASES = new Set(["object", "ABC", "Generic", "BaseModel"]);
-const LIFECYCLE_METHOD_NAMES = new Set([
-  "constructor", "toString", "valueOf", "toJSON",
-  "close", "enter", "exit", "dispose", "destroy", "cleanup", "shutdown",
-  "then", "catch", "finally", "next", "return", "throw",
-]);
 
-function normalizeBaseTypeName(base: string): string {
+export function normalizeBaseTypeName(base: string): string {
   const noGen = base.replace(/[<[].*$/, "").trim();
   return noGen.slice(noGen.lastIndexOf(".") + 1);
 }
@@ -51,7 +45,11 @@ export function buildPublicApiAllowedPredicate(contract: JsonObject): (rel: stri
   return (rel: string): boolean => rules.some((r) => rel.startsWith(r.prefix) && r.globs.some((g) => matchGlob(rel, g)));
 }
 
-export function collectStrictLibraryLayers(hh: JsonObject, checkedLayers: ReadonlySet<string>): Set<string> {
+export function collectStrictLibraryLayers(
+  hh: JsonObject,
+  checkedLayers: ReadonlySet<string>,
+  db?: JsonObject,
+): Set<string> {
   const out = new Set<string>(checkedLayers);
   for (const k of [
     "forbid_orphan_modules_layers",
@@ -63,6 +61,10 @@ export function collectStrictLibraryLayers(hh: JsonObject, checkedLayers: Readon
     if (Array.isArray(raw)) {
       for (const lid of raw) if (typeof lid === "string") out.add(lid);
     }
+  }
+  const rawWof = db?.forbid_write_only_fields_layers;
+  if (Array.isArray(rawWof)) {
+    for (const lid of rawWof) if (typeof lid === "string") out.add(lid);
   }
   return out;
 }
@@ -362,102 +364,5 @@ export function checkOrphanModules(
       ? `Wire '${rel}' into production code (currently imported only by tests: ${testImporters.slice(0, 3).join(", ")}), mark it in entry_doors, or delete it.`
       : `Wire '${rel}' into production code, mark it in entry_doors if dynamically loaded, or delete the unused module.`;
     addV("orphan_module", `${rel} (${info.layer}) is unreachable from any production entrypoint or non-checked layer | FIX: ${fixNote}`);
-  }
-}
-
-export function checkUnusedMethods(
-  graph: GraphIR,
-  contract: JsonObject,
-  exUnusedMethods: ReadonlyMap<string, number>,
-  exUnusedMethodsUsed: Set<number>,
-  addV: (rule: string, detail: string) => void,
-  isTestOnlyFile?: (rel: string) => boolean,
-  liveMainFiles?: ReadonlySet<string>,
-): void {
-  const hh = contract.hygiene;
-  if (!isPlainObject(hh) || !("forbid_unused_methods_layers" in hh)) return;
-  const knownLayers = knownLayerIds(contract);
-  const rawLayers = hh.forbid_unused_methods_layers;
-  if (!Array.isArray(rawLayers) || rawLayers.some((x) => typeof x !== "string" || !knownLayers.has(x))) {
-    addV("hygiene", "hygiene.forbid_unused_methods_layers must be a list of known layer IDs (fail-closed)");
-    return;
-  }
-  if (rawLayers.length === 0) return;
-
-  const checkedLayers = new Set<string>(rawLayers as string[]);
-  const strictEntryDoors = hh.strict_entry_doors === true;
-  const strictLibLayers = strictEntryDoors ? collectStrictLibraryLayers(hh, checkedLayers) : checkedLayers;
-  const isTestOnly = (rel: string): boolean => (isTestOnlyFile ? isTestOnlyFile(rel) : isTestFilePath(rel));
-  const entryDoors = getEntryDoorGlobs(contract);
-  const isPublicApiAllowed = buildPublicApiAllowedPredicate(contract);
-  const allFiles = Object.keys(graph.files).sort(cmpStr);
-
-  const doorFnKeys = new Set<string>();
-  if (!strictEntryDoors) {
-    for (const d of graph.doors) {
-      if (d.kind === "entrypoint" && d.symbol === "__main__") continue;
-      if (d.symbol) doorFnKeys.add(`${d.file}\0${d.symbol}`);
-    }
-  }
-
-  const prodMemberRefs = new Set<string>();
-  for (const src of allFiles) {
-    if (isTestOnly(src)) continue;
-    const info = ownGet(graph.files, src)!;
-    for (const m of info.memberRefs ?? []) prodMemberRefs.add(m);
-    const isNonEntryLib = isNonEntryLibraryFile(src, graph, entryDoors, strictLibLayers);
-    if (!strictEntryDoors || !isNonEntryLib || liveMainFiles?.has(src)) {
-      for (const m of info.mainMemberRefs ?? []) prodMemberRefs.add(m);
-    }
-    if (!isNonEntryLib) {
-      for (const m of info.mainGuardMemberRefs ?? []) prodMemberRefs.add(m);
-    }
-  }
-
-  const testCallsByMethod = new Map<string, Set<string>>();
-  for (const ce of graph.callEdges) {
-    if (!isTestOnly(ce.fromFile)) continue;
-    const k = `${ce.toFile}\0${ce.toFn}`;
-    let s = testCallsByMethod.get(k);
-    if (!s) { s = new Set(); testCallsByMethod.set(k, s); }
-    s.add(ce.fromFile);
-  }
-
-  for (const rel of allFiles) {
-    if (isTestOnly(rel) || isSkippedExportFile(rel) || isPublicApiAllowed(rel)) continue;
-    if (entryDoors.some((g) => matchGlob(rel, g))) continue;
-    const info = ownGet(graph.files, rel)!;
-    if (!info.layer || !checkedLayers.has(info.layer)) continue;
-
-    const classByName = new Map<string, (typeof info.types)[number]>();
-    for (const t of info.types) {
-      if (t.kind === "class" && !t.local) classByName.set(t.name, t);
-    }
-
-    for (const fn of info.functions) {
-      if (fn.topLevel || !fn.owner || !fn.ownerPublic || fn.access !== "public") continue;
-      if (fn.hasCustomDecorator || fn.isAccessor) continue;
-      if ((fn.name.startsWith("__") && fn.name.endsWith("__")) || fn.name.startsWith("[")) continue;
-      if (LIFECYCLE_METHOD_NAMES.has(fn.name) || fn.name.startsWith("visit_")) continue;
-      const cls = classByName.get(fn.owner);
-      if (!cls) continue;
-      if (cls.bases.some((b) => { const nb = normalizeBaseTypeName(b); return nb.length > 0 && !TRIVIAL_METHOD_BASES.has(nb); })) continue;
-      if (doorFnKeys.has(`${rel}\0${fn.name}`) || doorFnKeys.has(`${rel}\0${fn.owner}.${fn.name}`)) continue;
-      if (prodMemberRefs.has(fn.name)) continue;
-
-      const sym = `${fn.owner}.${fn.name}`;
-      const exIdx = exUnusedMethods.get(`${rel}\0${sym}`);
-      if (exIdx !== undefined) { exUnusedMethodsUsed.add(exIdx); continue; }
-      const uniqTests = [...new Set([
-        ...(testCallsByMethod.get(`${rel}\0${sym}`) ?? []),
-        ...(testCallsByMethod.get(`${rel}\0${fn.name}`) ?? []),
-      ])].sort(cmpStr);
-      const testHint = uniqTests.length > 0 ? ` (referenced only by tests: ${uniqTests.slice(0, 3).join(", ")})` : "";
-      const privHint = info.language === "python" ? `'_${fn.name}'` : `'private ${fn.name}'`;
-      addV(
-        "unused_method",
-        `${rel}:${fn.line} (${info.layer}) public method '${sym}' has 0 production callers/references${testHint} | FIX: Wire '${sym}' into production code, make it private (${privHint}), or delete the dead method.`,
-      );
-    }
   }
 }

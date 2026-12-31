@@ -154,6 +154,7 @@ export interface CallSiteFact {
   readonly kwArgs: readonly string[];
   readonly unpackLen: number | null;
   readonly inFn?: boolean;
+  readonly scope?: string;
   readonly posArgCount?: number;
   readonly hasVarArgs?: boolean;
   readonly hasVarKw?: boolean;
@@ -285,6 +286,13 @@ export interface FileInfo {
   readonly memberRefs?: readonly string[];
   readonly mainMemberRefs?: readonly string[];
   readonly mainGuardMemberRefs?: readonly string[];
+  readonly fnLocalRefs?: Readonly<Record<string, readonly string[]>>;
+  readonly fnNonCallRefs?: Readonly<Record<string, readonly string[]>>;
+  readonly fnMemberRefs?: Readonly<Record<string, readonly string[]>>;
+  readonly fnSubscriptKeys?: Readonly<Record<string, readonly string[]>>;
+  readonly fnTypeRefs?: Readonly<Record<string, readonly string[]>>;
+  readonly serializerScopes?: readonly string[];
+  readonly internalImportSpecs?: readonly string[];
   readonly defaultExportFn?: string;
   readonly localExportAliases?: Readonly<Record<string, string>>;
 }
@@ -309,6 +317,11 @@ export interface Violation {
   readonly detail: string;
 }
 
+export interface CheckAdvisory {
+  readonly kind: string;
+  readonly detail: string;
+}
+
 export interface TruncatedScc {
   readonly kind: "value" | "type" | "strict";
   readonly members: readonly string[];
@@ -326,6 +339,7 @@ export interface GateResult {
   readonly baselinedViolations?: number;
   readonly truncatedSccs?: readonly TruncatedScc[];
   readonly unscannedSourceDirs?: readonly string[];
+  readonly advisories?: readonly CheckAdvisory[];
   readonly debtCounts: Readonly<Record<string, number>>;
   readonly violations: readonly Violation[];
 }

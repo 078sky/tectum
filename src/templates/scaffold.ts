@@ -6,6 +6,7 @@ import path from "node:path";
 
 import { isTestFilePath } from "../core/glob.ts";
 import type { JsonObject } from "../core/ir.ts";
+import { detectEntryDoorCandidates } from "./scaffold-detect.ts";
 
 export type TectumLang = "typescript" | "python";
 
@@ -284,10 +285,28 @@ function buildStarterLayers(roots: readonly string[]): JsonObject[] {
   return layers;
 }
 
+function defaultScanExcludes(languages: readonly TectumLang[]): string[] {
+  const hasTs = languages.includes("typescript");
+  const hasPy = languages.includes("python");
+  return [...new Set([
+    "**/node_modules/**", "**/vendor/**", "**/_vendor/**", "**/third_party/**", "**/third-party/**",
+    "**/3rdparty/**", "**/extern/**", "**/external/**", "**/.yarn/**", "**/yarn/releases/**",
+    ...(hasTs ? ["**/dist/**", "**/build/**", "**/.next/**", "**/*.d.ts", "**/*.min.js", "**/*.min.cjs", "**/*.min.mjs", "**/*.bundle.js"] : []),
+    ...(hasPy ? ["**/.venv/**", "**/venv/**", "**/__pycache__/**", "**/.pytest_cache/**"] : []),
+    "**/.tectum/**", "**/.claude/**",
+  ])];
+}
+
 function defaultContractForLanguages(
   languages: readonly TectumLang[],
   srcRoots: string | readonly string[] = "src",
-  opts: { readonly strict?: boolean; readonly scanExtensions?: readonly string[]; readonly testRoots?: readonly string[]; readonly includeTests?: boolean } = {},
+  opts: {
+    readonly strict?: boolean;
+    readonly scanExtensions?: readonly string[];
+    readonly testRoots?: readonly string[];
+    readonly includeTests?: boolean;
+    readonly entryDoors?: readonly string[];
+  } = {},
 ): JsonObject {
   const hasTs = languages.includes("typescript");
   const hasPy = languages.includes("python");
@@ -318,22 +337,7 @@ function defaultContractForLanguages(
   const scanExtensions = opts.scanExtensions && opts.scanExtensions.length > 0
     ? [...opts.scanExtensions]
     : [...(hasTs ? [".ts", ".tsx", ".mts", ".cts"] : []), ...(hasPy ? [".py"] : [])];
-  const excludes = [
-    "**/node_modules/**",
-    "**/vendor/**",
-    "**/_vendor/**",
-    "**/third_party/**",
-    "**/third-party/**",
-    "**/3rdparty/**",
-    "**/extern/**",
-    "**/external/**",
-    "**/.yarn/**",
-    "**/yarn/releases/**",
-    ...(hasTs ? ["**/dist/**", "**/build/**", "**/.next/**", "**/*.d.ts", "**/*.min.js", "**/*.min.cjs", "**/*.min.mjs", "**/*.bundle.js"] : []),
-    ...(hasPy ? ["**/.venv/**", "**/venv/**", "**/__pycache__/**", "**/.pytest_cache/**"] : []),
-    "**/.tectum/**",
-    "**/.claude/**",
-  ];
+  const excludes = defaultScanExcludes(languages);
   return {
     schema_version: 2,
     description: `Tectum architecture, dataflow, and SSOT contract (${languages.join("+")}${strict ? ", strict" : ""}).`,
@@ -341,8 +345,9 @@ function defaultContractForLanguages(
     scan_roots: scanRoots,
     ...(testRoots.length > 0 ? { test_roots: testRoots } : {}),
     scan_extensions: scanExtensions,
-    scan_excludes: [...new Set(excludes)],
+    scan_excludes: excludes,
     layers,
+    ...(strict && opts.entryDoors && opts.entryDoors.length > 0 ? { entry_doors: [...opts.entryDoors] } : {}),
     ...(singleRoot ? { strict_type_cycle_layers: ["L0_Models", "L0_Core"] } : {}),
     allowed_cycles: [],
     data_boundaries: {
@@ -402,6 +407,7 @@ function defaultContractForLanguages(
       duplicate_function_names: [],
       single_writer: [],
       write_only_state: [],
+      write_only_fields: [],
       orphan_modules: [],
       unused_exports: [],
       unused_methods: [],
@@ -477,6 +483,7 @@ export function initProject(
   readonly skipped: string[];
   readonly scanRoots: string[];
   readonly testRoots: string[];
+  readonly entryDoors: string[];
   readonly lang: TectumLang | "typescript+python";
   readonly languages: TectumLang[];
 } {
@@ -497,6 +504,8 @@ export function initProject(
     ...(languages.includes("typescript") ? detectTsScanExtensions(repoRoot, [...scanRoots, ...testRoots]) : []),
     ...(languages.includes("python") ? [".py"] : []),
   ];
+  const scanExcludes = defaultScanExcludes(languages);
+  const entryDoors = opts.strict === true ? detectEntryDoorCandidates(repoRoot, languages, scanRoots, scanExtensions, scanExcludes) : [];
   const force = opts.force ?? false;
   const created: string[] = [];
   const skipped: string[] = [];
@@ -513,7 +522,7 @@ export function initProject(
     created.push(rel);
   };
 
-  writeIf(".tectum/contract.json", `${JSON.stringify(defaultContractForLanguages(languages, scanRoots, { strict: opts.strict === true, scanExtensions, testRoots, includeTests: hasExistingTests }), null, 2)}\n`);
+  writeIf(".tectum/contract.json", `${JSON.stringify(defaultContractForLanguages(languages, scanRoots, { strict: opts.strict === true, scanExtensions, testRoots, includeTests: hasExistingTests, entryDoors }), null, 2)}\n`);
   writeIf(".tectum/.gitignore", ".cache/\n");
   writeIf(".githooks/pre-commit", hookScript("pre-commit"), true);
   writeIf(".githooks/pre-applypatch", hookScript("pre-commit"), true);
@@ -531,5 +540,5 @@ export function initProject(
       "",
     ].join("\n"),
   );
-  return { created, skipped, scanRoots, testRoots, lang, languages };
+  return { created, skipped, scanRoots, testRoots, entryDoors, lang, languages };
 }

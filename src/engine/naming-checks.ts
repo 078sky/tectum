@@ -255,19 +255,21 @@ function checkDoorsAndCapabilities(
       addV("entry_door_zero_match", `contract.entry_doors glob '${g}' matches 0 scanned files (fail-closed)`);
     }
   }
-  for (const rel of allFiles) {
-    const info = graph.files[rel]!;
-    if (entryDoors.some((g) => matchGlob(rel, g)) && !info.capabilities.some((c) => c.id && capIdRe.test(c.id))) {
-      addV("capability_missing", `${rel} is an entry door without any valid '@capability: <id>' tag | FIX: Tag the file with a declared capability from contract.capabilities.`);
-    }
-  }
-
   const rawCaps = "capabilities" in contract ? contract.capabilities : {};
   let capDict: JsonObject = {};
   if (!isPlainObject(rawCaps) || Object.values(rawCaps).some((v) => !isPlainObject(v))) {
     addV("contract_schema", "contract.capabilities must be a JSON object mapping id -> object (fail-closed)");
   } else {
     capDict = rawCaps;
+  }
+
+  if (Object.keys(capDict).length > 0) {
+    for (const rel of allFiles) {
+      const info = graph.files[rel]!;
+      if (entryDoors.some((g) => matchGlob(rel, g)) && !info.capabilities.some((c) => c.id && capIdRe.test(c.id))) {
+        addV("capability_missing", `${rel} is an entry door without any valid '@capability: <id>' tag | FIX: Tag the file with a declared capability from contract.capabilities.`);
+      }
+    }
   }
 
   for (const [cid, locs] of [...capHits.entries()].sort((a, b) => cmpStr(a[0], b[0]))) {

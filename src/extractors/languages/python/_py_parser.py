@@ -527,7 +527,11 @@ def parse_py_file(src: str, rel_path: str, keep_stripped: bool) -> dict[str, Any
         "localStates": local_states, "pyStateCandidates": state_candidates,
         "pyCalls": py_calls, "pyStateRefs": py_state_refs,
     })
-    for ref_key in ("localFnRefs", "mainLocalFnRefs", "nonCallFnRefs", "mainNonCallFnRefs", "memberRefs", "mainMemberRefs", "mainGuardMemberRefs"):
+    for ref_key in (
+        "localFnRefs", "mainLocalFnRefs", "nonCallFnRefs", "mainNonCallFnRefs",
+        "memberRefs", "mainMemberRefs", "mainGuardMemberRefs",
+        "fnLocalRefs", "fnNonCallRefs", "fnMemberRefs", "fnSubscriptKeys", "fnTypeRefs", "serializerScopes",
+    ):
         vals = call_info.get(ref_key)
         if vals:
             base[ref_key] = vals

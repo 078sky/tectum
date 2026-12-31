@@ -29,6 +29,7 @@ export {
   type CallEdge,
   type CallSiteFact,
   type CapabilityTag,
+  type CheckAdvisory,
   type CoupledTag,
   type DependencyEdge,
   type DoorKind,

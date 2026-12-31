@@ -16,9 +16,18 @@ export interface TsCallsAndRefs {
   readonly mainNonCallFnRefs: string[];
   readonly memberRefs: string[];
   readonly mainMemberRefs: string[];
+  readonly fnLocalRefs: Record<string, string[]>;
+  readonly fnNonCallRefs: Record<string, string[]>;
+  readonly fnMemberRefs: Record<string, string[]>;
+  readonly fnSubscriptKeys: Record<string, string[]>;
+  readonly fnTypeRefs: Record<string, string[]>;
+  readonly serializerScopes: string[];
   readonly defaultExportFn?: string;
   readonly localExportAliases?: Record<string, string>;
 }
+
+const TS_SER_OBJECT_METHODS = new Set(["keys", "entries", "values", "assign"]);
+const TS_SER_INST_METHODS = new Set(["toJSON", "toDict", "to_dict"]);
 
 function collectBindingNames(name: ts.BindingName, out: Set<string>): void {
   if (ts.isIdentifier(name)) {
@@ -104,12 +113,14 @@ function extractBoolDefaultFalseParams(fnNode: ts.SignatureDeclaration, sf: ts.S
 function collectTopFnsAndSigs(sf: ts.SourceFile): {
   readonly fnSigs: Record<string, FnSigFact>;
   readonly topFnNames: Set<string>;
+  readonly topClassNames: Set<string>;
   readonly topFnNodes: Map<ts.Node, string>;
   readonly defaultExportFn?: string;
   readonly localExportAliases: Record<string, string>;
 } {
   const fnSigs: Record<string, FnSigFact> = {};
   const topFnNames = new Set<string>();
+  const topClassNames = new Set<string>();
   const topFnNodes = new Map<ts.Node, string>();
   const localExportAliases: Record<string, string> = {};
   let defaultExportFn: string | undefined;
@@ -131,7 +142,9 @@ function collectTopFnsAndSigs(sf: ts.SourceFile): {
 
   for (const st of sf.statements) {
     const sl = lineOf(sf, st.getStart(sf));
-    if (ts.isFunctionDeclaration(st) && st.body) {
+    if (ts.isClassDeclaration(st) && st.name) {
+      topClassNames.add(st.name.text);
+    } else if (ts.isFunctionDeclaration(st) && st.body) {
       const isDef = hasMod(st, ts.SyntaxKind.DefaultKeyword);
       const name = st.name ? st.name.text : (isDef ? "default" : "");
       if (name) {
@@ -214,10 +227,10 @@ function collectTopFnsAndSigs(sf: ts.SourceFile): {
   if (!defaultExportFn && pendingDefaultIdent && topFnNames.has(pendingDefaultIdent)) {
     defaultExportFn = pendingDefaultIdent;
   }
-  return { fnSigs, topFnNames, topFnNodes, localExportAliases, ...(defaultExportFn ? { defaultExportFn } : {}) };
+  return { fnSigs, topFnNames, topClassNames, topFnNodes, localExportAliases, ...(defaultExportFn ? { defaultExportFn } : {}) };
 }
 
-function buildTsCallSite(n: ts.CallExpression, sf: ts.SourceFile, mod: string, name: string, inFn: boolean): CallSiteFact {
+function buildTsCallSite(n: ts.CallExpression, sf: ts.SourceFile, mod: string, name: string, inFn: boolean, scope: string): CallSiteFact {
   let posArgCount = 0;
   let hasVarArgs = false;
   const falsePosIndices: number[] = [];
@@ -274,6 +287,7 @@ function buildTsCallSite(n: ts.CallExpression, sf: ts.SourceFile, mod: string, n
     kwArgs: [],
     unpackLen: null,
     inFn,
+    scope,
     posArgCount,
     ...(hasVarArgs ? { hasVarArgs: true } : {}),
     ...(falsePosIndices.length > 0 ? { falsePosIndices } : {}),
@@ -310,6 +324,7 @@ function collectImportedBindings(imports: readonly ImportFact[]): {
 interface CallWalkCtx {
   readonly sf: ts.SourceFile;
   readonly topFnNames: ReadonlySet<string>;
+  readonly topClassNames: ReadonlySet<string>;
   readonly topFnNodes: ReadonlyMap<ts.Node, string>;
   readonly importedDirect: ReadonlySet<string>;
   readonly importedMods: ReadonlySet<string>;
@@ -320,12 +335,52 @@ interface CallWalkCtx {
   readonly mainNonCallFnRefs: Set<string>;
   readonly memberRefs: Set<string>;
   readonly mainMemberRefs: Set<string>;
+  readonly fnLocalRefs: Map<string, Set<string>>;
+  readonly fnNonCallRefs: Map<string, Set<string>>;
+  readonly fnMemberRefs: Map<string, Set<string>>;
+  readonly fnSubscriptKeys: Map<string, Set<string>>;
+  readonly fnTypeRefs: Map<string, Set<string>>;
+  readonly serializerScopes: Set<string>;
   readonly scopes: Set<string>[];
   readonly calleeNodes: Set<ts.Node>;
   fnDepth: number;
+  clsDepth: number;
   activeTopFn: string | null;
+  activeTopClass: string | null;
+  activeTopMethod: string | null;
   activeClass: string | null;
   activeMethod: string | null;
+}
+
+function curScope(ctx: CallWalkCtx): string {
+  if (ctx.activeTopFn !== null) return ctx.activeTopFn;
+  if (ctx.activeTopClass !== null && ctx.activeTopMethod !== null) return `${ctx.activeTopClass}.${ctx.activeTopMethod}`;
+  return "<module>";
+}
+
+function putScope(map: Map<string, Set<string>>, scope: string, val: string): void {
+  let s = map.get(scope);
+  if (!s) { s = new Set(); map.set(scope, s); }
+  s.add(val);
+}
+
+function collectTypeRefNames(ctx: CallWalkCtx, typeNode: ts.TypeNode | undefined, depth = 0): void {
+  if (!typeNode || depth > MAX_AST_DEPTH) return;
+  if (ts.isTypeReferenceNode(typeNode)) {
+    const tn = typeNode.typeName;
+    const nm = ts.isIdentifier(tn) ? tn.text : ts.isQualifiedName(tn) ? tn.right.text : "";
+    if (nm) putScope(ctx.fnTypeRefs, curScope(ctx), nm);
+  }
+  ts.forEachChild(typeNode, (c) => { if (ts.isTypeNode(c)) collectTypeRefNames(ctx, c, depth + 1); });
+}
+
+function freezeScopeMap(map: ReadonlyMap<string, ReadonlySet<string>>): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  for (const k of [...map.keys()].sort(cmpStr)) {
+    const vals = [...map.get(k)!].sort(cmpStr);
+    if (vals.length > 0) out[k] = vals;
+  }
+  return out;
 }
 
 function isPlainWriteTarget(node: ts.Node): boolean {
@@ -337,12 +392,15 @@ function isPlainWriteTarget(node: ts.Node): boolean {
   );
 }
 
-function addLocalRef(ctx: CallWalkCtx, nm: string): void {
+function addLocalRef(ctx: CallWalkCtx, nm: string, isCls = false): void {
+  putScope(ctx.fnLocalRefs, curScope(ctx), nm);
+  if (isCls) return;
   if (ctx.activeTopFn === "main") ctx.mainLocalFnRefs.add(nm);
   else ctx.localFnRefs.add(nm);
 }
 
 function addNonCallRef(ctx: CallWalkCtx, ref: string): void {
+  putScope(ctx.fnNonCallRefs, curScope(ctx), ref);
   if (ctx.activeTopFn === "main") ctx.mainNonCallFnRefs.add(ref);
   else ctx.nonCallFnRefs.add(ref);
 }
@@ -354,6 +412,7 @@ function addMemberAccess(ctx: CallWalkCtx, objU: ts.Expression, propName: string
     propName === ctx.activeMethod &&
     (objU.kind === ts.SyntaxKind.ThisKeyword || (ctx.activeClass !== null && ts.isIdentifier(objU) && objU.text === ctx.activeClass));
   if (selfRec) return;
+  putScope(ctx.fnMemberRefs, curScope(ctx), propName);
   if (ctx.activeTopFn === "main") ctx.mainMemberRefs.add(propName);
   else ctx.memberRefs.add(propName);
 }
@@ -371,16 +430,34 @@ function walkExprOrBindingNode(ctx: CallWalkCtx, n: ts.Node, depth: number): boo
       mod = (unwrapExprAll(exprU.expression) as ts.Identifier).text;
       nm = exprU.name.text;
     }
+    if (ts.isPropertyAccessExpression(exprU)) {
+      const mName = exprU.name.text;
+      if ((mod === "JSON" && mName === "stringify") || (mod === "Object" && TS_SER_OBJECT_METHODS.has(mName)) || TS_SER_INST_METHODS.has(mName)) {
+        ctx.serializerScopes.add(curScope(ctx));
+      }
+      if (mName === "get" && n.arguments.length >= 1) {
+        const a0 = unwrapExprAll(n.arguments[0]!);
+        if ((ts.isStringLiteral(a0) || ts.isNoSubstitutionTemplateLiteral(a0)) && a0.text) {
+          putScope(ctx.fnSubscriptKeys, curScope(ctx), a0.text);
+        }
+      }
+    }
     if (nm && !isShadowedIn(ctx, mod || nm)) {
       ctx.calleeNodes.add(exprU);
       if (ts.isPropertyAccessExpression(exprU)) ctx.calleeNodes.add(unwrapExprAll(exprU.expression));
       if (!mod && ctx.topFnNames.has(nm) && nm !== ctx.activeTopFn) addLocalRef(ctx, nm);
+      else if (!mod && ctx.topClassNames.has(nm)) addLocalRef(ctx, nm, true);
       if ((!mod && (ctx.topFnNames.has(nm) || ctx.importedDirect.has(nm))) || (mod && ctx.importedMods.has(mod))) {
-        ctx.callSites.push(buildTsCallSite(n, ctx.sf, mod, nm, ctx.fnDepth > 0));
+        ctx.callSites.push(buildTsCallSite(n, ctx.sf, mod, nm, ctx.fnDepth > 0, curScope(ctx)));
       }
     }
     walkTsCallNode(ctx, n.expression, depth + 1);
     for (const a of n.arguments) walkTsCallNode(ctx, a, depth + 1);
+    return true;
+  }
+  if (ts.isSpreadAssignment(n)) {
+    ctx.serializerScopes.add(curScope(ctx));
+    walkTsCallNode(ctx, n.expression, depth + 1);
     return true;
   }
   if (ts.isPropertyAccessExpression(n)) {
@@ -397,6 +474,7 @@ function walkExprOrBindingNode(ctx: CallWalkCtx, n: ts.Node, depth: number): boo
     const argU = unwrapExprAll(n.argumentExpression);
     if ((ts.isStringLiteral(argU) || ts.isNoSubstitutionTemplateLiteral(argU)) && argU.text) {
       addMemberAccess(ctx, unwrapExprAll(n.expression), argU.text, n);
+      if (!isPlainWriteTarget(n)) putScope(ctx.fnSubscriptKeys, curScope(ctx), argU.text);
     }
     walkTsCallNode(ctx, n.expression, depth + 1);
     walkTsCallNode(ctx, n.argumentExpression, depth + 1);
@@ -411,6 +489,7 @@ function walkExprOrBindingNode(ctx: CallWalkCtx, n: ts.Node, depth: number): boo
     const nm = n.name.text;
     if (!isShadowedIn(ctx, nm)) {
       if (ctx.topFnNames.has(nm) && nm !== ctx.activeTopFn) { addLocalRef(ctx, nm); addNonCallRef(ctx, nm); }
+      else if (ctx.topClassNames.has(nm)) addLocalRef(ctx, nm, true);
       else if (ctx.importedDirect.has(nm)) addNonCallRef(ctx, nm);
     }
     return true;
@@ -421,6 +500,7 @@ function walkExprOrBindingNode(ctx: CallWalkCtx, n: ts.Node, depth: number): boo
         ? (!ts.isComputedPropertyName(n.propertyName) ? stripQuotes(n.propertyName.getText(ctx.sf)) : "")
         : (ts.isIdentifier(n.name) ? n.name.text : "");
       if (key && key !== ctx.activeMethod) {
+        putScope(ctx.fnMemberRefs, curScope(ctx), key);
         if (ctx.activeTopFn === "main") ctx.mainMemberRefs.add(key);
         else ctx.memberRefs.add(key);
       }
@@ -430,19 +510,31 @@ function walkExprOrBindingNode(ctx: CallWalkCtx, n: ts.Node, depth: number): boo
     if (ts.isObjectBindingPattern(n.name) || ts.isArrayBindingPattern(n.name)) walkTsCallNode(ctx, n.name, depth + 1);
     return true;
   }
+  if (ts.isAsExpression(n) || ts.isSatisfiesExpression(n) || ts.isTypeAssertionExpression(n)) {
+    collectTypeRefNames(ctx, n.type, depth + 1);
+    walkTsCallNode(ctx, n.expression, depth + 1);
+    return true;
+  }
   if (ts.isVariableDeclaration(n) || ts.isPropertyDeclaration(n)) {
+    if (n.type) collectTypeRefNames(ctx, n.type, depth + 1);
     if (ts.isComputedPropertyName(n.name)) walkTsCallNode(ctx, n.name.expression, depth + 1);
     if (ts.isObjectBindingPattern(n.name) || ts.isArrayBindingPattern(n.name)) walkTsCallNode(ctx, n.name, depth + 1);
     if (n.initializer) {
       if (ts.isPropertyDeclaration(n)) {
         const initU = unwrapExprAll(n.initializer);
+        const prevMethod = ctx.activeMethod;
+        const prevTopMethod = ctx.activeTopMethod;
         if (ts.isArrowFunction(initU) || ts.isFunctionExpression(initU)) {
-          const prevMethod = ctx.activeMethod;
-          ctx.activeMethod = !ts.isComputedPropertyName(n.name) ? stripQuotes(n.name.getText(ctx.sf)) : null;
-          walkTsCallNode(ctx, n.initializer, depth + 1);
-          ctx.activeMethod = prevMethod;
-          return true;
+          const pn = !ts.isComputedPropertyName(n.name) ? stripQuotes(n.name.getText(ctx.sf)) : null;
+          ctx.activeMethod = pn;
+          if (ctx.fnDepth === 0 && ctx.clsDepth === 1 && ctx.activeTopClass !== null) ctx.activeTopMethod = pn;
+        } else if (!hasMod(n, ts.SyntaxKind.StaticKeyword) && ctx.fnDepth === 0 && ctx.clsDepth === 1 && ctx.activeTopClass !== null) {
+          ctx.activeTopMethod = "constructor";
         }
+        walkTsCallNode(ctx, n.initializer, depth + 1);
+        ctx.activeMethod = prevMethod;
+        ctx.activeTopMethod = prevTopMethod;
+        return true;
       }
       walkTsCallNode(ctx, n.initializer, depth + 1);
     }
@@ -451,6 +543,7 @@ function walkExprOrBindingNode(ctx: CallWalkCtx, n: ts.Node, depth: number): boo
   if (ts.isIdentifier(n)) {
     if (!ctx.calleeNodes.has(n) && !isShadowedIn(ctx, n.text)) {
       if (ctx.topFnNames.has(n.text) && n.text !== ctx.activeTopFn) { addLocalRef(ctx, n.text); addNonCallRef(ctx, n.text); }
+      else if (ctx.topClassNames.has(n.text)) addLocalRef(ctx, n.text, true);
       else if (ctx.importedDirect.has(n.text)) addNonCallRef(ctx, n.text);
     }
     return true;
@@ -491,11 +584,21 @@ function walkTsCallNode(ctx: CallWalkCtx, n: ts.Node, depth: number): void {
   if (ts.isClassDeclaration(n) || ts.isClassExpression(n)) {
     const prevClass = ctx.activeClass;
     const prevMethod = ctx.activeMethod;
+    const prevTopClass = ctx.activeTopClass;
+    const prevTopMethod = ctx.activeTopMethod;
     ctx.activeClass = n.name?.text ?? null;
     ctx.activeMethod = null;
-    ts.forEachChild(n, (c) => walkTsCallNode(ctx, c, depth + 1));
+    if (ctx.fnDepth === 0 && ctx.clsDepth === 0) {
+      ctx.activeTopClass = n.name?.text ?? null;
+      ctx.activeTopMethod = null;
+    }
+    ctx.clsDepth += 1;
+    ts.forEachChild(n, (c) => { if (c !== n.name) walkTsCallNode(ctx, c, depth + 1); });
+    ctx.clsDepth -= 1;
     ctx.activeClass = prevClass;
     ctx.activeMethod = prevMethod;
+    ctx.activeTopClass = prevTopClass;
+    ctx.activeTopMethod = prevTopMethod;
     return;
   }
   if (
@@ -506,20 +609,30 @@ function walkTsCallNode(ctx: CallWalkCtx, n: ts.Node, depth: number): void {
     const bound = collectFunctionScopeBindings(n);
     const prevTop = ctx.activeTopFn;
     const prevMethod = ctx.activeMethod;
-    if (ctx.topFnNodes.has(n)) ctx.activeTopFn = ctx.topFnNodes.get(n)!;
-    if (ts.isMethodDeclaration(n) || ts.isGetAccessorDeclaration(n) || ts.isSetAccessorDeclaration(n)) {
-      ctx.activeMethod = !ts.isComputedPropertyName(n.name) ? stripQuotes(n.name.getText(ctx.sf)) : null;
-    } else if (ts.isConstructorDeclaration(n)) {
+    const prevTopMethod = ctx.activeTopMethod;
+    if (ctx.fnDepth === 0 && ctx.topFnNodes.has(n)) ctx.activeTopFn = ctx.topFnNodes.get(n)!;
+    const isClsMem = Boolean(n.parent && ts.isClassLike(n.parent));
+    if (isClsMem && (ts.isMethodDeclaration(n) || ts.isGetAccessorDeclaration(n) || ts.isSetAccessorDeclaration(n))) {
+      const mn = !ts.isComputedPropertyName(n.name) ? stripQuotes(n.name.getText(ctx.sf)) : null;
+      ctx.activeMethod = mn;
+      if (ctx.fnDepth === 0 && ctx.clsDepth === 1 && ctx.activeTopClass !== null) ctx.activeTopMethod = mn;
+    } else if (isClsMem && ts.isConstructorDeclaration(n)) {
       ctx.activeMethod = null;
+      if (ctx.fnDepth === 0 && ctx.clsDepth === 1 && ctx.activeTopClass !== null) ctx.activeTopMethod = "constructor";
     }
     ctx.fnDepth += 1;
-    for (const p of n.parameters) if (p.initializer) walkTsCallNode(ctx, p.initializer, depth + 1);
+    for (const p of n.parameters) {
+      if (p.type) collectTypeRefNames(ctx, p.type, depth + 1);
+      if (ts.isObjectBindingPattern(p.name) || ts.isArrayBindingPattern(p.name)) walkTsCallNode(ctx, p.name, depth + 1);
+      if (p.initializer) walkTsCallNode(ctx, p.initializer, depth + 1);
+    }
     ctx.scopes.push(bound);
     if (n.body) walkTsCallNode(ctx, n.body, depth + 1);
     ctx.scopes.pop();
     ctx.fnDepth -= 1;
     ctx.activeTopFn = prevTop;
     ctx.activeMethod = prevMethod;
+    ctx.activeTopMethod = prevTopMethod;
     return;
   }
   if (ts.isBlock(n)) {
@@ -557,38 +670,25 @@ function walkTsCallNode(ctx: CallWalkCtx, n: ts.Node, depth: number): void {
 }
 
 export function collectTsCallsAndRefs(sf: ts.SourceFile, imports: readonly ImportFact[]): TsCallsAndRefs {
-  const { fnSigs, topFnNames, topFnNodes, defaultExportFn, localExportAliases } = collectTopFnsAndSigs(sf);
+  const { fnSigs, topFnNames, topClassNames, topFnNodes, defaultExportFn, localExportAliases } = collectTopFnsAndSigs(sf);
   const { importedDirect, importedMods } = collectImportedBindings(imports);
   const ctx: CallWalkCtx = {
-    sf,
-    topFnNames,
-    topFnNodes,
-    importedDirect,
-    importedMods,
-    callSites: [],
-    localFnRefs: new Set(),
-    mainLocalFnRefs: new Set(),
-    nonCallFnRefs: new Set(),
-    mainNonCallFnRefs: new Set(),
-    memberRefs: new Set(),
-    mainMemberRefs: new Set(),
-    scopes: [],
-    calleeNodes: new Set(),
-    fnDepth: 0,
-    activeTopFn: null,
-    activeClass: null,
-    activeMethod: null,
+    sf, topFnNames, topClassNames, topFnNodes, importedDirect, importedMods,
+    callSites: [], localFnRefs: new Set(), mainLocalFnRefs: new Set(), nonCallFnRefs: new Set(),
+    mainNonCallFnRefs: new Set(), memberRefs: new Set(), mainMemberRefs: new Set(),
+    fnLocalRefs: new Map(), fnNonCallRefs: new Map(), fnMemberRefs: new Map(), fnSubscriptKeys: new Map(),
+    fnTypeRefs: new Map(), serializerScopes: new Set(), scopes: [], calleeNodes: new Set(),
+    fnDepth: 0, clsDepth: 0, activeTopFn: null, activeTopClass: null, activeTopMethod: null, activeClass: null, activeMethod: null,
   };
   for (const st of sf.statements) walkTsCallNode(ctx, st, 0);
   return {
-    fnSigs,
-    callSites: ctx.callSites,
-    localFnRefs: [...ctx.localFnRefs].sort(cmpStr),
-    mainLocalFnRefs: [...ctx.mainLocalFnRefs].sort(cmpStr),
-    nonCallFnRefs: [...ctx.nonCallFnRefs].sort(cmpStr),
-    mainNonCallFnRefs: [...ctx.mainNonCallFnRefs].sort(cmpStr),
-    memberRefs: [...ctx.memberRefs].sort(cmpStr),
-    mainMemberRefs: [...ctx.mainMemberRefs].sort(cmpStr),
+    fnSigs, callSites: ctx.callSites,
+    localFnRefs: [...ctx.localFnRefs].sort(cmpStr), mainLocalFnRefs: [...ctx.mainLocalFnRefs].sort(cmpStr),
+    nonCallFnRefs: [...ctx.nonCallFnRefs].sort(cmpStr), mainNonCallFnRefs: [...ctx.mainNonCallFnRefs].sort(cmpStr),
+    memberRefs: [...ctx.memberRefs].sort(cmpStr), mainMemberRefs: [...ctx.mainMemberRefs].sort(cmpStr),
+    fnLocalRefs: freezeScopeMap(ctx.fnLocalRefs), fnNonCallRefs: freezeScopeMap(ctx.fnNonCallRefs),
+    fnMemberRefs: freezeScopeMap(ctx.fnMemberRefs), fnSubscriptKeys: freezeScopeMap(ctx.fnSubscriptKeys),
+    fnTypeRefs: freezeScopeMap(ctx.fnTypeRefs), serializerScopes: [...ctx.serializerScopes].sort(cmpStr),
     ...(defaultExportFn ? { defaultExportFn } : {}),
     ...(Object.keys(localExportAliases).length > 0 ? { localExportAliases } : {}),
   };

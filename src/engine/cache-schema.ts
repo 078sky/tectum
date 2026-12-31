@@ -30,6 +30,10 @@ function isOptionalStringArray(val: unknown): boolean {
   return val === undefined || (Array.isArray(val) && val.every((x) => typeof x === "string"));
 }
 
+function isOptionalStringListRecord(val: unknown): boolean {
+  return val === undefined || isValidStringListRecord(val);
+}
+
 function isValidFileInfo(val: unknown): val is FileInfo {
   if (!isPlainObject(val)) return false;
   if (typeof val.path !== "string" || typeof val.language !== "string") return false;
@@ -47,7 +51,14 @@ function isValidFileInfo(val: unknown): val is FileInfo {
     !isOptionalStringArray(val.mainNonCallFnRefs) ||
     !isOptionalStringArray(val.memberRefs) ||
     !isOptionalStringArray(val.mainMemberRefs) ||
-    !isOptionalStringArray(val.mainGuardMemberRefs)
+    !isOptionalStringArray(val.mainGuardMemberRefs) ||
+    !isOptionalStringArray(val.serializerScopes) ||
+    !isOptionalStringArray(val.internalImportSpecs) ||
+    !isOptionalStringListRecord(val.fnLocalRefs) ||
+    !isOptionalStringListRecord(val.fnNonCallRefs) ||
+    !isOptionalStringListRecord(val.fnMemberRefs) ||
+    !isOptionalStringListRecord(val.fnSubscriptKeys) ||
+    !isOptionalStringListRecord(val.fnTypeRefs)
   ) {
     return false;
   }
