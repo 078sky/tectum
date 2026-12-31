@@ -45,6 +45,7 @@ Key boundaries enforced on every PR:
 - **Strict 6-layer DAG:** `L0_Core -> L1_Extractors -> L2_Engine -> L3_Guards / L3_Templates -> L4_CLI`.
 - **Zero external dependencies in `L0_Core`:** `typescript` and `child_process` imports are forbidden in `src/core/`.
 - **Isolated language adapters (`isolated_siblings`):** Extractors under `src/extractors/languages/*` cannot import each other.
+- **Official compiler / standard AST only:** Every language extractor MUST parse through the language's official compiler or standard AST library (`typescript` Compiler API for TS/JS, `python3` stdlib `ast` for Python, `libclang`/`clang` + `xcrun metal` for C++/ObjC++/Metal, `go/parser` for Go, `syn`/`rustc` for Rust, `SwiftSyntax`/`swiftc` for Swift) and fail closed if that toolchain is unavailable. Homemade lexers, custom token/regex parsers, and project-specific heuristics are not accepted.
 - **Size, dataflow & hygiene budgets:** `max_function_loc: 150`, `max_file_loc: 700`, `max_dir_files: 15`, `forbid_multi_writer_state`, `forbid_silent_except`, `forbid_missing_context_manager`, `forbid_broken_calls`, `forbid_private_imports`, `forbid_hardcoded_user_paths`, and structural dedup.
 - **Anti-weakening ratchet:** Never weaken `.tectum/contract.json` or add entries to `exceptions` to make a check pass.
 
@@ -68,5 +69,5 @@ Every new contract rule, extractor fix, or guard defense must include a **RED-pr
    git config core.hooksPath .githooks
    ```
    *(Note: `.githooks/pre-commit` blocks direct commits on `main`/`master` and rejects partial-index drift on scanned files — stage or stash changes before committing.)*
-3. Keep changes focused, readable, and free of brittle one-off regex bloat. If adding a new language extractor, follow the complete checklist in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#adding-a-new-language).
+3. Keep changes focused, readable, and free of brittle one-off regex bloat or project-specific heuristics. If adding or revising a language extractor, use the language's official compiler / standard AST API and follow the complete checklist in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#adding-a-new-language).
 4. Run `npm run check` and confirm `0` violations and all tests pass before opening your PR.

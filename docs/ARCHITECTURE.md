@@ -16,7 +16,7 @@ L1_Extractors   src/extractors/{protocol,registry}.ts
                   ├── typescript/{index,program,symbols,dataflow,hygiene,comments,ast-utils,cjs-exports,effects,ts-cache,ts-lightweight}.ts
                   ├── python/{index,dataflow}.ts + stdlib AST bridge:
                   │   {ast-bridge,_py_parser,_py_types,_py_calls,_py_dataflow,_py_hygiene,_py_strip}.py
-                  └── cpp/{index,dialect,lexer,body-hygiene,body-analysis,parser-objc,parser-types,parser-class,parser,resolve}.ts
+                  └── cpp/{index,dialect,lexer,pp-balance,body-hygiene,body-effects,body-analysis,parser-objc,parser-types,parser-class,parser,resolve,resolve-calls}.ts
                   │
                   ▼
 L0_Core         src/core/{ir,glob,graph,dedup,contract,contract-fs,ratchet,ratchet-layers,ratchet-rules}.ts
@@ -28,7 +28,8 @@ L0_Core         src/core/{ir,glob,graph,dedup,contract,contract-fs,ratchet,ratch
 ## Key Invariants
 
 - **Zero external dependencies in `L0_Core`:** Unified `GraphIR` types, POSIX glob matching, iterative Tarjan SCC + Johnson cycle enumeration, shingle/type/constant dedup, fail-closed contract loading and safe symlink-aware FS walking (`contract.ts`, `contract-fs.ts`), and the modular anti-weakening ratchet (`ratchet.ts`, `ratchet-layers.ts`, `ratchet-rules.ts`) all run in pure TypeScript with `0` third-party dependencies.
-- **Isolated Language Adapters (`isolated_siblings`):** `src/extractors/languages/typescript/` (TypeScript Compiler API + sharded incremental AST cache), `src/extractors/languages/python/` (chunked-batch `python3` stdlib `ast` bridge), and `src/extractors/languages/cpp/` (unified C++20 + Objective-C++ + Metal Shading Language parser, `compile_commands.json`/CMake/module/shader resolver, and sharded incremental cache) cannot import each other; all emit the unified `GraphIR` schema.
+- **Isolated Language Adapters (`isolated_siblings`):** `src/extractors/languages/typescript/` (TypeScript Compiler API + sharded incremental AST cache), `src/extractors/languages/python/` (chunked-batch `python3` stdlib `ast` bridge), and `src/extractors/languages/cpp/` (currently a legacy custom C++20/ObjC++/Metal token parser slated for replacement with `libclang`/`clang` + `metal` compiler AST) cannot import each other; all emit the unified `GraphIR` schema.
+- **Official Compiler / Standard AST Only (No Homemade Language Parsers):** Every language extractor MUST use the language's official compiler or standard AST library (e.g., `typescript` Compiler API for TS/JS, `python3` stdlib `ast` via single-spawn bridge for Python, `libclang`/`clang` + `xcrun metal` for C++/ObjC++/Metal, `go/parser` for Go, `syn`/`rustc` for Rust, `SwiftSyntax`/`swiftc` for Swift) and fail closed when that toolchain is unavailable. Homemade lexers, token/regex parsers, and repo-specific symbol/macro heuristics are forbidden — Tectum must produce standard, project-agnostic results across any codebase in that language. For languages with mandatory preprocessing or type-dependent name resolution (such as C++/ObjC++/Metal), syntax-only parsers without a preprocessor are also insufficient.
 - **Modular Engine & Guards:** Contract evaluation (`gate.ts`, `gate-checks.ts`, `naming-checks.ts`, `quality-checks.ts`, `broken-calls.ts`, `baseline-reconcile.ts`), budgeted map views (`views.ts`, `views-area.ts`, `views-query.ts`), and git/agent guards (`git-guard.ts`, `git-guard-diff.ts`, `stamp-store.ts`, `agent-guard.ts`, `agent-guard-git.ts`) are split along cohesive responsibilities to keep every module readable under `max_file_loc: 700`, `max_function_loc: 150`, and `max_dir_files: 15`.
 - **Programmatic Extensibility:** `buildRepoGraph()` and `evaluateContract()` accept an optional `extractors?: readonly LanguageExtractor[]` parameter so external callers can plug in custom extractors without modifying the built-in registry.
 - **Optional Lean 4 Formal-Verification Prototype:** [`experiments/lean4-ratchet/`](../experiments/lean4-ratchet/README.md) contains a standalone 0-`sorry` Lean 4 model of 5 core ratchet monotonicity properties plus a local differential oracle (`tests/ratchet-drt.test.ts` runs 1,000 randomized contract diffs when Lean is built locally and skips cleanly in default CI).
@@ -37,8 +38,13 @@ L0_Core         src/core/{ir,glob,graph,dedup,contract,contract-fs,ratchet,ratch
 
 ## Adding a New Language
 
-Adding built-in support for a new language (e.g., Go or Rust) requires updating each of the following touchpoints:
+Adding built-in support for a new language (e.g., Go, Rust, Swift, or C++) requires updating each of the following touchpoints:
 
+0. **Use the language's official compiler or standard AST API (mandatory — zero homemade parsers):**
+   - Pick the canonical compiler/stdlib AST backend for the language (e.g., `typescript` Compiler API for TS/JS, `python3` stdlib `ast` for Python, `libclang`/`clang` + `xcrun metal` for C++/ObjC++/Metal, `go/parser` + `go/types` for Go, `syn`/`rustc` for Rust, `SwiftSyntax`/`swiftc` for Swift).
+   - Connect via either an official JS/TS compiler package or a single-spawn persistent/chunked bridge to the language's standard toolchain (the same pattern as `src/extractors/languages/python/ast-bridge.py`), backed by Tectum's sharded incremental cache.
+   - Fail closed with a clear actionable error when the required language toolchain is missing (never silently degrade to regexes).
+   - **Never** write a homemade lexer/token parser, hand-rolled preprocessor, or project-specific name/library/macro allowlist — the extractor must work identically on any standard codebase in that language.
 1. **Implement `LanguageExtractor` (`src/extractors/languages/<lang>/index.ts`):**
    - Satisfy the `LanguageExtractor` interface in `src/extractors/protocol.ts` (`name`, `extensions`, `parserLabel`, `extractBatch`, `parseSource`, `stripCommentsAndStrings`, and optional `stripBatch`).
    - Construct each `FileInfo` with `emptyFileInfo()` from `src/core/ir.ts` and tag the entrypoint with `// @capability: extractors.<lang>`.

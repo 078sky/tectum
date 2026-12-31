@@ -212,7 +212,7 @@ const contract = loadContract(".");
 const result = evaluateContract(".", contract, { extractors: [goExtractor] });
 ```
 
-- **Built-in language adapter (PRs welcome):** Add an isolated adapter under `src/extractors/languages/<lang>/index.ts`, register it in `src/extractors/registry.ts`, and include RED-proof tests — see the 8-step guide in [`docs/ARCHITECTURE.md#adding-a-new-language`](https://github.com/078sky/tectum/blob/main/docs/ARCHITECTURE.md#adding-a-new-language).
+- **Built-in language adapter (PRs welcome):** Add an isolated adapter under `src/extractors/languages/<lang>/index.ts` backed by the language's official compiler or standard AST API (never a homemade lexer/regex parser), register it in `src/extractors/registry.ts`, and include RED-proof tests — see the checklist in [`docs/ARCHITECTURE.md#adding-a-new-language`](https://github.com/078sky/tectum/blob/main/docs/ARCHITECTURE.md#adding-a-new-language).
 
 ### How `tectum` Fits Your Stack
 
