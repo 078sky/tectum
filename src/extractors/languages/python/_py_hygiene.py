@@ -179,6 +179,30 @@ def detect_fn_effects(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[list[
     return calls[:40], sorted(effects)
 
 
+def _collect_transferred_return(expr: ast.AST | None, returned_vars: set[str], safe_calls: set[int]) -> None:
+    if expr is None:
+        return
+    if isinstance(expr, ast.Name):
+        returned_vars.add(expr.id)
+    elif isinstance(expr, ast.Call):
+        if _is_unclosed_open_call(expr) is not None:
+            safe_calls.add(id(expr))
+        elif (isinstance(expr.func, ast.Name) and expr.func.id[:1].isupper()) or (
+            isinstance(expr.func, ast.Attribute) and expr.func.attr[:1].isupper()
+        ):
+            for arg in (*expr.args, *(kw.value for kw in expr.keywords)):
+                _collect_transferred_return(arg, returned_vars, safe_calls)
+    elif isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
+        for elt in expr.elts:
+            _collect_transferred_return(elt, returned_vars, safe_calls)
+    elif isinstance(expr, ast.Dict):
+        for v in expr.values:
+            _collect_transferred_return(v, returned_vars, safe_calls)
+    elif isinstance(expr, ast.IfExp):
+        _collect_transferred_return(expr.body, returned_vars, safe_calls)
+        _collect_transferred_return(expr.orelse, returned_vars, safe_calls)
+
+
 def _collect_safe_resource_calls(nodes: list[ast.AST], class_has_cleanup: bool, allow_returned: bool) -> set[int]:
     safe_calls: set[int] = set()
     closed_vars: set[str] = set()
@@ -215,11 +239,7 @@ def _collect_safe_resource_calls(nodes: list[ast.AST], class_has_cleanup: bool, 
                         elif isinstance(sub, ast.Call):
                             safe_calls.add(id(sub))
         elif allow_returned and isinstance(n, ast.Return) and n.value is not None:
-            for sub in ast.walk(n.value):
-                if isinstance(sub, ast.Name):
-                    returned_vars.add(sub.id)
-                elif isinstance(sub, ast.Call):
-                    safe_calls.add(id(sub))
+            _collect_transferred_return(n.value, returned_vars, safe_calls)
         elif class_has_cleanup and isinstance(n, (ast.Assign, ast.AnnAssign)) and n.value is not None:
             tgts = n.targets if isinstance(n, ast.Assign) else [n.target]
             for t in tgts:

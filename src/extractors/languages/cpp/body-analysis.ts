@@ -24,7 +24,7 @@ import {
 } from "./body-hygiene.ts";
 import { CPP_CONTROL_KEYWORDS, CPP_PRIMITIVE_TYPES, CPP_STORAGE_AND_QUALIFIERS, unwrapCppTypeName } from "./dialect.ts";
 import { type CppToken, decodeCppStringLiteral } from "./lexer.ts";
-import { collectSkippedPpIndices, findMatchingAngle, findMatchingDelim, findMatchingParen, findTopLevelTernaryQuestion } from "./pp-balance.ts";
+import { collectSkippedPpRegion, findMatchingAngle, findMatchingDelim, findMatchingParen, findTopLevelTernaryQuestion } from "./pp-balance.ts";
 
 export interface CppRawCall {
   readonly fromFn: string;
@@ -610,8 +610,8 @@ export function analyzeCppFunctionBody(
 ): BodyAnalysisResult {
   const { fnName, ownerType = null, isTestFile, swallowSpans, fileConstStrings, paramNames = [], params } = opts;
   const effParams = params ?? paramNames.map((name) => ({ name, type: "unknown" }));
-  const skippedPp = collectSkippedPpIndices(tokens, bodyStart + 1, bodyEnd - 1);
-  const bodyLoc = Math.max(1, tokens[bodyEnd]!.endLine - tokens[bodyStart]!.line + 1);
+  const { skipped: skippedPp, skippedLines } = collectSkippedPpRegion(tokens, bodyStart + 1, bodyEnd - 1, tokens[bodyStart]!.line, tokens[bodyEnd]!.endLine);
+  const bodyLoc = Math.max(1, tokens[bodyEnd]!.endLine - tokens[bodyStart]!.line + 1 - skippedLines);
   const { maxNesting, loopDepthAt, bodyStmts } = recordControlNesting(tokens, bodyStart, bodyEnd, skippedPp);
   const paramIndexByName = new Map<string, number>();
   for (let pi = 0; pi < effParams.length; pi++) {

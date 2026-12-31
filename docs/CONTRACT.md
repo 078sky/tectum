@@ -72,8 +72,8 @@ Array of glob prefixes ending in `/*` (for example, `["src/extractors/languages/
 
 Tectum runs iterative Tarjan SCC + Johnson elementary-cycle enumeration:
 
-- **Runtime value cycles** are always forbidden across the entire repository (`cycle`) unless explicitly listed in `allowed_cycles` or `exceptions.cycles`.
-- **Type-only cycles** (`import type` in TS/JS, `if TYPE_CHECKING:` in Python) are forbidden whenever a cycle touches a file matching `frozen` or lies within `strict_type_cycle_layers`.
+- **Runtime value cycles** (top-level eager imports) are always forbidden across the entire repository (`cycle`) unless explicitly listed in `allowed_cycles` or `exceptions.cycles` — no separate flag is needed.
+- **Type-only & lazy-import cycles** (`import type` in TS/JS, `if TYPE_CHECKING:` or function-scoped lazy `def ...: import ...` in Python) are forbidden whenever a cycle touches a file matching `frozen` or lies within `strict_type_cycle_layers` (use `hygiene.forbid_inline_imports_layers` to ban function-scoped imports directly).
 - Each entry in `allowed_cycles` (and `exceptions.cycles`) has:
   - `files` (`string[]`, `>= 2` paths)
   - `kind` (`"type"`, optional): permits only a type-only cycle; escalating to a runtime value cycle fails `cycle`.
@@ -215,6 +215,7 @@ Array of regex guardrails over arbitrary repo files:
 | `forbid_silent_except` | `boolean` | `false` | `silent_except` | Flags broad silent `catch` / `except` blocks in non-test files unless annotated with `allow-swallow`. |
 | `forbid_inline_imports_layers` | `string[]` | `[]` | `inline_import` | Layer IDs forbidding function-scoped / inline imports. |
 | `forbid_missing_context_manager` | `boolean` | `false` | `missing_context_manager`, `unclosed_resource` | Flags resource-acquiring classes without cleanup and unclosed resources in non-test files. |
+| `forbid_unclosed_resources` | `boolean` | `false` | `unclosed_resource` | Independently flags unclosed resources in non-test files (also enabled by `forbid_missing_context_manager`). |
 | `forbid_private_imports` | `boolean` | `false` | `private_import` | Flags imports of `_private` symbols in non-test files. |
 | `forbid_sys_path_mutation` | `boolean` | `false` | `sys_path_mutation` | Flags `sys.path` mutations in non-test Python files. |
 | `forbid_hardcoded_user_paths` | `boolean` | `false` (`true` in `init`) | `hardcoded_user_path` | Flags hardcoded `/Users/<name>/`, `/home/<name>/`, `C:\Users\<name>\`, or `file:///(Users\|home\|mnt\|root)/...` paths in non-test source files and non-code files matched by `coupled_extra_globs`. |

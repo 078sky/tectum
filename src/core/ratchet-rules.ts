@@ -57,7 +57,7 @@ export const SECTION_SPECS: Readonly<Record<string, SectionSpec>> = {
     nonGrow: [],
     flags: [
       "forbid_empty_layers", "forbid_missing_literal_layer_globs", "forbid_silent_except",
-      "forbid_broken_calls", "forbid_missing_context_manager", "forbid_private_imports",
+      "forbid_broken_calls", "forbid_missing_context_manager", "forbid_unclosed_resources", "forbid_private_imports",
       "forbid_sys_path_mutation", "forbid_hardcoded_user_paths", "forbid_low_cohesion_modules",
       "strict_entry_doors", "forbid_unscanned_source_dirs",
       "forbid_undefined_names", "forbid_broken_imports",

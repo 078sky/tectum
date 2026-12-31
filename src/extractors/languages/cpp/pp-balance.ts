@@ -59,9 +59,21 @@ export function skipDeadIfZeroBranch(
   return { index: endIdx, landedOn: "eof" };
 }
 
-/** Collect token indices inside inactive `#if 0` blocks or unmatched `#else/#elif..#endif` split-header branches within `[start, end]`. */
-export function collectSkippedPpIndices(tokens: readonly CppToken[], start: number, end: number): Set<number> {
+/** Collect skipped token indices and line count inside inactive `#if 0` blocks or unmatched `#else/#elif..#endif` split-header branches within `[start, end]`. */
+export function collectSkippedPpRegion(
+  tokens: readonly CppToken[],
+  start: number,
+  end: number,
+  bodyStartLine: number,
+  bodyEndLine: number,
+): { readonly skipped: Set<number>; readonly skippedLines: number } {
   const skipped = new Set<number>();
+  let skippedLines = 0;
+  const addSpan = (sLine: number, eLine: number): void => {
+    const lo = Math.max(sLine, bodyStartLine + 1);
+    const hi = Math.min(eLine, bodyEndLine - 1);
+    if (hi >= lo) skippedLines += hi - lo + 1;
+  };
   let ppDepth = 0;
   for (let i = start; i <= end; i++) {
     const t = tokens[i]!;
@@ -71,21 +83,24 @@ export function collectSkippedPpIndices(tokens: readonly CppToken[], start: numb
       ppDepth += 1;
     } else if (kind === "if0") {
       const target = skipDeadIfZeroBranch(tokens, i, end);
-      const markEnd = target.landedOn === "else" || target.landedOn === "elif" ? target.index - 1 : target.index;
+      const hasAlt = target.landedOn === "else" || target.landedOn === "elif";
+      const markEnd = hasAlt ? target.index - 1 : target.index;
       for (let k = i; k <= markEnd; k++) skipped.add(k);
-      if (target.landedOn === "else" || target.landedOn === "elif") ppDepth += 1;
+      addSpan(t.line, hasAlt ? tokens[target.index]!.line - 1 : tokens[target.index]!.endLine);
+      if (hasAlt) ppDepth += 1;
       i = target.index;
     } else if (kind === "else" || kind === "elif") {
       if (ppDepth === 0) {
         const endIfIdx = skipToMatchingEndif(tokens, i, end);
         for (let k = i; k <= endIfIdx; k++) skipped.add(k);
+        addSpan(t.line, tokens[endIfIdx]!.endLine);
         i = endIfIdx;
       }
     } else if (kind === "endif") {
       if (ppDepth > 0) ppDepth -= 1;
     }
   }
-  return skipped;
+  return { skipped, skippedLines };
 }
 
 export function findMatchingDelim(

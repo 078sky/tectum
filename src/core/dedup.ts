@@ -1,7 +1,7 @@
 // @capability: core.dedup
 /** Structural deduplication: multiset shingle function clones, syntax-independent type duplicates, and duplicate constants. */
 
-import { canonicalFieldType, isTestFilePath, splitIdentifierWords } from "./glob.ts";
+import { canonicalFieldType, isAbiPaddingFieldName, isNonIncludableCppSource, isTestFilePath, splitIdentifierWords } from "./glob.ts";
 import { cmpStr } from "./graph.ts";
 import type { FileInfo, TypeFact } from "./ir.ts";
 
@@ -353,6 +353,7 @@ function extractTypeEntries(files: Readonly<Record<string, FileInfo>>): {
     for (const p of info.typeStoredProps) {
       if (p.inLocalType || p.fileScope || !p.ownerType || p.ownerLine === null) continue;
       if (p.name.startsWith("__") && p.name.endsWith("__")) continue;
+      if (isAbiPaddingFieldName(p.name, info.language)) continue;
       const words = splitIdentifierWords(p.name).map((w) => w.toLowerCase());
       if (words.length === 0) continue;
       const wkey = words.join("_");
@@ -610,12 +611,12 @@ export function detectStructuralTypeDuplicates(
   }
 
   const rankOf = (layer: string): number => (Object.hasOwn(layerRank, layer) ? (layerRank[layer] ?? 999) : 999);
-  type RankTuple = readonly [number, number, number, string, number];
+  type RankTuple = readonly [number, number, number, number, string, number];
   const ranks: RankTuple[] = entries.map((e) => [
-    rankOf(e.layer), e.access === "public" ? 0 : 1, e.capabilities.length > 0 ? 0 : 1, e.file, e.line,
+    rankOf(e.layer), e.access === "public" ? 0 : 1, e.capabilities.length > 0 ? 0 : 1, isNonIncludableCppSource(e.file) ? 1 : 0, e.file, e.line,
   ]);
   const cmpRank = (a: RankTuple, b: RankTuple): number =>
-    a[0] - b[0] || a[1] - b[1] || a[2] - b[2] || cmpStr(a[3], b[3]) || a[4] - b[4];
+    a[0] - b[0] || a[1] - b[1] || a[2] - b[2] || a[3] - b[3] || cmpStr(a[4], b[4]) || a[5] - b[5];
 
   const n = entries.length;
   const ancSets = entries.map((e) => expandTransitiveBases(e.bases, basesBySimpleName));

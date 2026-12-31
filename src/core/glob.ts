@@ -140,6 +140,21 @@ const TEST_FILE_SUFFIXES = [
   "Tests.mm",
 ] as const;
 
+const CPP_NON_INCLUDABLE_SOURCE_RE = /\.(?:cpp|cc|cxx|c|mm|m|metal)$/i;
+const CPP_ABI_PADDING_RE = /^_*(?:reserved|pad|unused)_*\d*_*$|^_*padding_*\d+_*$|^_+padding_*$/i;
+const GENERIC_ABI_PADDING_RE = /^_*(?:reserved|pad|padding|unused)_*\d+_*$|^_+(?:reserved|pad|padding|unused)_*$/i;
+
+export function isNonIncludableCppSource(relPath: string): boolean {
+  return CPP_NON_INCLUDABLE_SOURCE_RE.test(relPath);
+}
+
+export function isAbiPaddingFieldName(name: string, language: string): boolean {
+  if (language === "cpp" || language === "objcpp" || language === "metal") {
+    return CPP_ABI_PADDING_RE.test(name);
+  }
+  return GENERIC_ABI_PADDING_RE.test(name);
+}
+
 export function escapeRegex(text: string): string {
   return text.replace(REGEX_META_RE, "\\$&");
 }

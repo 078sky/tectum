@@ -4,6 +4,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
+<<<<<<< HEAD
 import { collectExtraCoupledPaths, DEFAULT_SCAN_ROOTS, isPlainObject, isStrictInt, knownLayerIds, safeRepoBase } from "../core/contract.ts";
 import {
   detectDuplicateConstants,
@@ -12,6 +13,11 @@ import {
   detectStructuralTypeDuplicates,
 } from "../core/dedup.ts";
 import { isTestFilePath, matchGlob } from "../core/glob.ts";
+=======
+import { DEFAULT_SCAN_ROOTS, isPlainObject, isStrictInt, knownLayerIds } from "../core/contract.ts";
+import { detectDuplicateConstants, detectShingleClones, detectStructuralTypeDuplicates } from "../core/dedup.ts";
+import { isNonIncludableCppSource, isTestFilePath, matchGlob } from "../core/glob.ts";
+>>>>>>> ef58675 (fix(dedup,cpp,python,hygiene): hoist-to-header C++ FIX hints, ABI padding filter, #if 0 bodyLoc, forbid_unclosed_resources, and return-method leak detection)
 import { cmpStr } from "../core/graph.ts";
 import type { GraphIR, JsonObject } from "../core/ir.ts";
 import { checkBrokenCalls } from "./broken-calls.ts";
@@ -43,6 +49,9 @@ export function checkDataBoundaries(
     return;
   }
   if (!isPlainObject(db)) return;
+  if ("forbid_stored_static_var_layers" in db) {
+    addV("contract_schema", "data_boundaries.forbid_stored_static_var_layers belongs under 'hygiene', not 'data_boundaries' (fail-closed) | FIX: Move 'forbid_stored_static_var_layers' into 'hygiene'.");
+  }
   const knownLayers = knownLayerIds(contract);
   const rawMl = "model_layers" in db ? db.model_layers : [];
   const rawUl = "forbid_untyped_dict_layers" in db ? db.forbid_untyped_dict_layers : [];
@@ -301,7 +310,7 @@ export function checkStructuralHygiene(
     return v;
   };
   for (const bk of [
-    "forbid_silent_except", "forbid_missing_context_manager", "forbid_private_imports",
+    "forbid_silent_except", "forbid_missing_context_manager", "forbid_unclosed_resources", "forbid_private_imports",
     "forbid_sys_path_mutation", "forbid_hardcoded_user_paths", "forbid_broken_calls",
     "forbid_low_cohesion_modules", "strict_entry_doors", "forbid_unscanned_source_dirs",
   ] as const) {
@@ -370,38 +379,28 @@ export function checkStructuralHygiene(
         }
       }
     }
-    if (hh.forbid_silent_except === true && !isTestFilePath(rel)) {
-      const cmt = info.language === "python" ? "#" : "//";
-      for (const ex of info.silentExcepts) {
-        addV("silent_except", `${rel}:${ex.line} silently swallows broad '${ex.handler}' with '${ex.body}' | FIX: Handle/log explicitly or annotate '${cmt} allow-swallow <reason>'.`);
+    if (!isTestFilePath(rel)) {
+      if (hh.forbid_silent_except === true) {
+        const cmt = info.language === "python" ? "#" : "//";
+        for (const ex of info.silentExcepts) addV("silent_except", `${rel}:${ex.line} silently swallows broad '${ex.handler}' with '${ex.body}' | FIX: Handle/log explicitly or annotate '${cmt} allow-swallow <reason>'.`);
       }
-    }
-    if (inlineLayers.has(fl) && !testOnly && !isTestFilePath(rel)) {
-      for (const im of info.inlineImports) {
-        addV("inline_import", `${rel}:${im.line} (${fl}) function '${im.function}' performs inline import '${im.module}' | FIX: Move import to module top-level.`);
+      if (inlineLayers.has(fl) && !testOnly) {
+        for (const im of info.inlineImports) addV("inline_import", `${rel}:${im.line} (${fl}) function '${im.function}' performs inline import '${im.module}' | FIX: Move import to module top-level.`);
       }
-    }
-    if (hh.forbid_missing_context_manager === true && !isTestFilePath(rel)) {
-      for (const cm of info.missingCtxManagers) {
-        addV("missing_context_manager", `${rel}:${cm.line} class '${cm.className}' acquires resources [${cm.resources.join(", ")}] without cleanup method | FIX: Implement close()/dispose() or context manager.`);
+      if (hh.forbid_missing_context_manager === true) {
+        for (const cm of info.missingCtxManagers) addV("missing_context_manager", `${rel}:${cm.line} class '${cm.className}' acquires resources [${cm.resources.join(", ")}] without cleanup method | FIX: Implement close()/dispose() or context manager.`);
       }
-      for (const ur of info.unclosedResources) {
-        addV("unclosed_resource", `${rel}:${ur.line} function '${ur.function}' opens '${ur.resource}' without cleanup | FIX: Close/dispose '${ur.resource}' deterministically.`);
+      if (hh.forbid_missing_context_manager === true || hh.forbid_unclosed_resources === true) {
+        for (const ur of info.unclosedResources) addV("unclosed_resource", `${rel}:${ur.line} function '${ur.function}' opens '${ur.resource}' without cleanup | FIX: Close/dispose '${ur.resource}' deterministically.`);
       }
-    }
-    if (hh.forbid_private_imports === true && !isTestFilePath(rel)) {
-      for (const pi of info.privateImports) {
-        addV("private_import", `${rel}:${pi.line} imports private symbol '${pi.name}' from '${pi.module}' | FIX: Promote shared logic to a public API.`);
+      if (hh.forbid_private_imports === true) {
+        for (const pi of info.privateImports) addV("private_import", `${rel}:${pi.line} imports private symbol '${pi.name}' from '${pi.module}' | FIX: Promote shared logic to a public API.`);
       }
-    }
-    if (hh.forbid_sys_path_mutation === true && !isTestFilePath(rel)) {
-      for (const sp of info.sysPathMutations) {
-        addV("sys_path_mutation", `${rel}:${sp.line} mutates sys.path via '${sp.op}' | FIX: Configure package roots cleanly instead of mutating sys.path.`);
+      if (hh.forbid_sys_path_mutation === true) {
+        for (const sp of info.sysPathMutations) addV("sys_path_mutation", `${rel}:${sp.line} mutates sys.path via '${sp.op}' | FIX: Configure package roots cleanly instead of mutating sys.path.`);
       }
-    }
-    if (hh.forbid_hardcoded_user_paths === true && !isTestFilePath(rel)) {
-      for (const up of info.hardcodedUserPaths) {
-        addV("hardcoded_user_path", `${rel}:${up.line} hardcodes personal/ephemeral path '${up.sample}' | FIX: Resolve path via CLI arg, env var, or repo-relative path.`);
+      if (hh.forbid_hardcoded_user_paths === true) {
+        for (const up of info.hardcodedUserPaths) addV("hardcoded_user_path", `${rel}:${up.line} hardcodes personal/ephemeral path '${up.sample}' | FIX: Resolve path via CLI arg, env var, or repo-relative path.`);
       }
     }
   }
@@ -414,19 +413,11 @@ export function checkStructuralHygiene(
     scanExtraCoupledUserPaths(graph, contract, addV);
   }
   if (hh.forbid_broken_calls === true) {
-    const scanRoots = Array.isArray(contract.scan_roots)
-      ? contract.scan_roots.filter((r): r is string => typeof r === "string" && r.trim().length > 0)
-      : [...DEFAULT_SCAN_ROOTS];
+    const scanRoots = Array.isArray(contract.scan_roots) ? contract.scan_roots.filter((r): r is string => typeof r === "string" && r.trim().length > 0) : [...DEFAULT_SCAN_ROOTS];
     checkBrokenCalls(graph, addV, scanRoots);
   }
   if (hh.forbid_low_cohesion_modules === true) {
-    checkLowCohesionModules(
-      graph,
-      minCohesionFanIn ?? DEFAULT_MIN_COHESION_FAN_IN,
-      maxCohesionComps ?? DEFAULT_MAX_COHESION_COMPONENTS,
-      addV,
-      isTestOnlyFile,
-    );
+    checkLowCohesionModules(graph, minCohesionFanIn ?? DEFAULT_MIN_COHESION_FAN_IN, maxCohesionComps ?? DEFAULT_MAX_COHESION_COMPONENTS, addV, isTestOnlyFile);
   }
 }
 
@@ -479,6 +470,38 @@ function checkCanonicalImportAllowed(
   const rankOf = (l: string): number => (Object.hasOwn(layerRank, l) ? (layerRank[l] ?? 999) : 999);
   common.sort((a, b) => rankOf(a) - rankOf(b) || cmpStr(a, b));
   return { allowed: false, commonLayers: common, blockedConsumerLayers: [] };
+}
+
+function formatDedupFix(
+  kind: "type_fields" | "type_methods" | "const",
+  canonName: string,
+  canonFile: string,
+  dupName: string,
+  dupFile: string,
+  canonLayer: string | null,
+  capHint: string,
+  impCheck: { readonly allowed: boolean; readonly commonLayers: readonly string[]; readonly blockedConsumerLayers: readonly string[] },
+): string {
+  const subj = kind === "const" ? `'${canonName}'` : "shared type";
+  if (!impCheck.allowed) {
+    const target = impCheck.commonLayers.length > 0 ? `a common allowed layer ([${impCheck.commonLayers.join(", ")}])` : "a common lower layer";
+    return `Hoist ${subj} into ${target} instead of duplicating across isolated/disallowed layers.`;
+  }
+  const needsHdr = canonFile !== dupFile && isNonIncludableCppSource(canonFile);
+  const hdrHint = /\.metal$/i.test(canonFile) ? ".metalh/.h" : ".hpp/.h";
+  const reVerb = kind === "const" ? "re-export" : "re-export/alias";
+  if (impCheck.blockedConsumerLayers.length > 0) {
+    const note = `(consumers in [${impCheck.blockedConsumerLayers.join(", ")}] cannot import ${canonLayer ?? canonFile} directly)`;
+    return needsHdr
+      ? `Hoist '${canonName}' from ${canonFile} into a shared header (${hdrHint}) and ${reVerb} it inside ${dupFile}${capHint} ${note}.`
+      : `${reVerb[0]!.toUpperCase()}${reVerb.slice(1)} '${canonName}' from ${canonFile} inside ${dupFile}${capHint} ${note}.`;
+  }
+  if (needsHdr) {
+    const tail = kind === "type_methods" ? `and unify with '${dupName}'` : `instead of duplicating across ${canonFile} and ${dupFile}`;
+    return `Hoist ${kind === "const" ? `'${canonName}'` : `shared type '${canonName}'`} from ${canonFile} into a shared header (${hdrHint}) ${tail}${capHint}.`;
+  }
+  if (kind === "const") return `Import '${canonName}' from ${canonFile}.`;
+  return kind === "type_methods" ? `Unify with '${canonName}' in ${canonFile}${capHint}.` : `Reuse or extend '${canonName}' in ${canonFile}${capHint}.`;
 }
 
 export function checkDedupRules(
@@ -535,17 +558,10 @@ export function checkDedupRules(
       const capHint = d.capsA.length > 0 ? ` (@capability: ${d.capsA.join(", ")})` : "";
       const layerA = graph.files[d.fileA]?.layer ?? null;
       const impCheck = checkCanonicalImportAllowed(d.fileB, graph.files[d.fileB]?.layer ?? null, d.fileA, layerA, layerRank, boundary, graph);
-      const hoistHint = impCheck.commonLayers.length > 0
-        ? `Hoist shared type into a common allowed layer ([${impCheck.commonLayers.join(", ")}]) instead of duplicating across isolated/disallowed layers.`
-        : "Hoist shared type into a common lower layer instead of duplicating across isolated/disallowed layers.";
-      const reexportHint = impCheck.blockedConsumerLayers.length > 0
-        ? `Re-export/alias '${d.typeA}' from ${d.fileA} inside ${d.fileB}${capHint} (consumers in [${impCheck.blockedConsumerLayers.join(", ")}] cannot import ${layerA ?? d.fileA} directly).`
-        : null;
+      const fix = formatDedupFix(d.matchKind === "methods" ? "type_methods" : "type_fields", d.typeA, d.fileA, d.typeB, d.fileB, layerA, capHint, impCheck);
       if (d.matchKind === "methods") {
-        const fix = impCheck.allowed ? (reexportHint ?? `Unify with '${d.typeA}' in ${d.fileA}${capHint}.`) : hoistHint;
         addV("type_duplicate", `${d.fileB}:${d.lineB} '${d.typeB}' shares ${Math.round(d.similarity * 100)}% of lifecycle methods with ${d.fileA}:${d.lineA} '${d.typeA}' (shared: ${d.sharedFields.slice(0, 6).join(", ")}) | FIX: ${fix}`);
       } else {
-        const fix = impCheck.allowed ? (reexportHint ?? `Reuse or extend '${d.typeA}' in ${d.fileA}${capHint}.`) : hoistHint;
         addV("type_duplicate", `${d.fileB}:${d.lineB} '${d.typeB}' is ${Math.round(d.similarity * 100)}% structurally identical to ${d.fileA}:${d.lineA} '${d.typeA}' (shared fields: ${d.sharedFields.slice(0, 6).join(", ")}) | FIX: ${fix}`);
       }
     }
@@ -574,14 +590,16 @@ export function checkDedupRules(
       for (const cd of cdups) {
         const exIdx = ex.dupConsts.get(`${cd.name}\0${cd.dupFile}`);
         if (exIdx !== undefined) { ex.dupConstsUsed.add(exIdx); continue; }
+        const canonLayer = graph.files[cd.canonFile]?.layer ?? null;
+        const impCheck = checkCanonicalImportAllowed(cd.dupFile, graph.files[cd.dupFile]?.layer ?? null, cd.canonFile, canonLayer, layerRank, boundary, graph);
+        const fix = formatDedupFix("const", cd.canonName, cd.canonFile, cd.name, cd.dupFile, canonLayer, "", impCheck);
         if (cd.valueDrift) {
-          addV("duplicate_constant", `${cd.dupFile}:${cd.dupLine} constant '${cd.name}'=${shortVal(cd.dupValue)} drifts from canonical ${cd.canonFile}:${cd.canonLine} (${shortVal(cd.canonValue)}) | FIX: Import '${cd.name}' from ${cd.canonFile}.`);
+          addV("duplicate_constant", `${cd.dupFile}:${cd.dupLine} constant '${cd.name}'=${shortVal(cd.dupValue)} drifts from canonical ${cd.canonFile}:${cd.canonLine} (${shortVal(cd.canonValue)}) | FIX: ${fix}`);
         } else {
-          addV("duplicate_constant", `${cd.dupFile}:${cd.dupLine} constant '${cd.name}' duplicates ${cd.canonFile}:${cd.canonLine} '${cd.canonName}' | FIX: Import '${cd.canonName}' from ${cd.canonFile}.`);
+          addV("duplicate_constant", `${cd.dupFile}:${cd.dupLine} constant '${cd.name}' duplicates ${cd.canonFile}:${cd.canonLine} '${cd.canonName}' | FIX: ${fix}`);
         }
       }
     }
-<<<<<<< HEAD
   }
   if (dd.forbid_duplicate_function_names === true) {
     const rawAllowFns = "allow_function_names" in dd ? dd.allow_function_names : [];
@@ -598,29 +616,6 @@ export function checkDedupRules(
           "duplicate_function_name",
           `${fd.dupFile}:${fd.dupLine} public function '${fd.name}' duplicates canonical ${fd.canonFile}:${fd.canonLine} | FIX: Reuse '${fd.name}' from ${fd.canonFile} or rename if genuinely distinct.`,
         );
-=======
-    const cdups = detectDuplicateConstants(graph.files, { layerRank, allowNames: new Set(rawAllow) });
-    const shortVal = (v: string): string => {
-      const c = v.replace(/\s+/g, " ").trim();
-      return c.length > 60 ? `${c.slice(0, 57)}...` : c;
-    };
-    for (const cd of cdups) {
-      const exIdx = ex.dupConsts.get(`${cd.name}\0${cd.dupFile}`);
-      if (exIdx !== undefined) { ex.dupConstsUsed.add(exIdx); continue; }
-      const canonLayer = graph.files[cd.canonFile]?.layer ?? null;
-      const impCheck = checkCanonicalImportAllowed(cd.dupFile, graph.files[cd.dupFile]?.layer ?? null, cd.canonFile, canonLayer, layerRank, boundary, graph);
-      const fix = impCheck.allowed
-        ? impCheck.blockedConsumerLayers.length > 0
-          ? `Re-export '${cd.canonName}' from ${cd.canonFile} inside ${cd.dupFile} (consumers in [${impCheck.blockedConsumerLayers.join(", ")}] cannot import ${canonLayer ?? cd.canonFile} directly).`
-          : `Import '${cd.canonName}' from ${cd.canonFile}.`
-        : impCheck.commonLayers.length > 0
-          ? `Hoist '${cd.canonName}' into a common allowed layer ([${impCheck.commonLayers.join(", ")}]) instead of duplicating across isolated/disallowed layers.`
-          : `Hoist '${cd.canonName}' into a common lower layer instead of duplicating across isolated/disallowed layers.`;
-      if (cd.valueDrift) {
-        addV("duplicate_constant", `${cd.dupFile}:${cd.dupLine} constant '${cd.name}'=${shortVal(cd.dupValue)} drifts from canonical ${cd.canonFile}:${cd.canonLine} (${shortVal(cd.canonValue)}) | FIX: ${fix}`);
-      } else {
-        addV("duplicate_constant", `${cd.dupFile}:${cd.dupLine} constant '${cd.name}' duplicates ${cd.canonFile}:${cd.canonLine} '${cd.canonName}' | FIX: ${fix}`);
->>>>>>> 72570c4 (fix(cpp,python,dedup): calibrate C++ shingles, fix nested Impl/comma fields/I/O effects/local statics, filter Python HAS_* flags, and make dedup FIX hints contract-legal)
       }
     }
   }

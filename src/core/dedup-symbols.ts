@@ -1,6 +1,6 @@
 /** Duplicate exported constant and public top-level function-name detection across production modules. */
 
-import { isTestFilePath } from "./glob.ts";
+import { isNonIncludableCppSource, isTestFilePath } from "./glob.ts";
 import { cmpStr } from "./graph.ts";
 import type { FileInfo } from "./ir.ts";
 
@@ -73,6 +73,7 @@ export function detectDuplicateConstants(
   const cmpOcc = (a: ConstOcc, b: ConstOcc): number =>
     rankOf(a.layer) - rankOf(b.layer) ||
     (a.caps.length > 0 ? 0 : 1) - (b.caps.length > 0 ? 0 : 1) ||
+    (isNonIncludableCppSource(a.file) ? 1 : 0) - (isNonIncludableCppSource(b.file) ? 1 : 0) ||
     cmpStr(a.file, b.file) || a.line - b.line;
 
   const out: DuplicateConstantMatch[] = [];
