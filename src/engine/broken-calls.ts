@@ -11,7 +11,7 @@ type BindEvent =
   | { readonly kind: "type"; readonly line: number; readonly name: string }
   | { readonly kind: "unbind"; readonly line: number; readonly name: string };
 
-type ResolvedFnSig = FnSigFact & { readonly file: string };
+export type ResolvedFnSig = FnSigFact & { readonly file: string; readonly name: string };
 
 function ownGet<T>(rec: Readonly<Record<string, T>>, key: string): T | undefined {
   return Object.hasOwn(rec, key) ? rec[key] : undefined;
@@ -65,12 +65,18 @@ export function matchImportTargetFiles(
 
 function mergeConditionalSig(prev: ResolvedFnSig, next: ResolvedFnSig): ResolvedFnSig {
   const kwNames = [...new Set([...prev.kwNames, ...next.kwNames])];
+  const prevB = prev.boolDefaultFalseParams ?? [];
+  const nextB = next.boolDefaultFalseParams ?? [];
+  const nextKeys = new Set(nextB.map((p) => `${p.name}\0${String(p.posIndex)}\0${String(p.optObjIndex ?? "")}`));
+  const mergedB = prevB.filter((p) => nextKeys.has(`${p.name}\0${String(p.posIndex)}\0${String(p.optObjIndex ?? "")}`));
   return {
     line: next.line,
     file: next.file,
+    name: next.name,
     kwNames,
     hasVarKw: prev.hasVarKw || next.hasVarKw,
     fixedReturnTupleLen: prev.fixedReturnTupleLen === next.fixedReturnTupleLen ? prev.fixedReturnTupleLen : null,
+    ...(mergedB.length > 0 ? { boolDefaultFalseParams: mergedB } : {}),
   };
 }
 
@@ -90,7 +96,7 @@ function isStarVisible(info: GraphIR["files"][string], name: string): boolean {
   return !name.startsWith("_");
 }
 
-function resolveReexportedFnSig(
+export function resolveReexportedFnSig(
   graph: GraphIR,
   df: string,
   nm: string,
@@ -110,10 +116,12 @@ function resolveReexportedFnSig(
       | { readonly line: number; readonly order: number; readonly kind: "unbind" };
 
     const events: ReexportEvent[] = [];
-    const ownFn = ownGet(info.fnSigs, nm);
+    const aliasedNm = info.localExportAliases && Object.hasOwn(info.localExportAliases, nm) ? info.localExportAliases[nm]! : nm;
+    const lookupNm = aliasedNm === "default" && info.defaultExportFn ? info.defaultExportFn : aliasedNm;
+    const ownFn = ownGet(info.fnSigs, lookupNm);
     if (ownFn) {
       if (ownFn.reboundLine === undefined || ownFn.reboundLine > ownFn.line) {
-        events.push({ line: ownFn.line, order: 1, kind: "fn", sig: { ...ownFn, file: df } });
+        events.push({ line: ownFn.line, order: 1, kind: "fn", sig: { ...ownFn, file: df, name: lookupNm } });
       }
       if (ownFn.reboundLine !== undefined) {
         events.push({ line: ownFn.reboundLine, order: 2, kind: "unbind" });
@@ -210,6 +218,14 @@ function collectStarExportedFns(
     if (fnSig.reboundLine === undefined) evs.push([fnSig.line, "fn", fnNm, fnSig]);
     else evs.push([fnSig.reboundLine, "del", fnNm]);
   }
+  if (targetInfo.localExportAliases) {
+    for (const [aliasNm, localNm] of Object.entries(targetInfo.localExportAliases)) {
+      const fnSig = ownGet(targetInfo.fnSigs, localNm);
+      if (fnSig && fnSig.reboundLine === undefined) {
+        out.set(aliasNm, { ...fnSig, file: targetRel, name: localNm });
+      }
+    }
+  }
   for (const fn of targetInfo.functions) {
     if (fn.topLevel && !Object.hasOwn(targetInfo.fnSigs, fn.name)) evs.push([fn.line, "del", fn.name]);
   }
@@ -217,7 +233,7 @@ function collectStarExportedFns(
   for (const c of targetInfo.publicConstants) evs.push([c.line, "del", c.name]);
   evs.sort((a, b) => a[0] - b[0]);
   for (const ev of evs) {
-    if (ev[1] === "fn") { out.set(ev[2], { ...ev[3], file: targetRel }); continue; }
+    if (ev[1] === "fn") { out.set(ev[2], { ...ev[3], file: targetRel, name: ev[2] }); continue; }
     if (ev[1] === "del") { out.delete(ev[2]); continue; }
     const subImp = ev[2];
     const isCond = Boolean(subImp.conditional);
@@ -266,7 +282,7 @@ function applyBrokenCallBindEvent(
   modFiles: Map<string, string>,
 ): void {
   const files = graph.files;
-  if (ev.kind === "fn") { sigs.set(ev.name, { ...ev.sig, file: rel }); return; }
+  if (ev.kind === "fn") { sigs.set(ev.name, { ...ev.sig, file: rel, name: ev.name }); return; }
   if (ev.kind === "type" || ev.kind === "unbind") { sigs.delete(ev.name); return; }
   const imp = ev.imp;
   const isCond = Boolean(imp.conditional);
@@ -288,8 +304,12 @@ function applyBrokenCallBindEvent(
   const modHits = expMod ? matchImportTargetFiles(rel, expMod, depFiles, files, scanRoots) : [];
   if (imp.names.includes("*")) {
     if (modHits.length === 1) {
-      for (const [fnNm, fnSig] of collectStarExportedFns(graph, modHits[0]!, scanRoots)) {
-        setBoundSig(sigs, fnNm, fnSig, isCond);
+      if (imp.asname) {
+        setBoundModFile(modFiles, imp.asname, modHits[0]!, isCond);
+      } else {
+        for (const [fnNm, fnSig] of collectStarExportedFns(graph, modHits[0]!, scanRoots)) {
+          setBoundSig(sigs, fnNm, fnSig, isCond);
+        }
       }
     }
     return;
@@ -319,63 +339,91 @@ function applyBrokenCallBindEvent(
   });
 }
 
+interface ResolvedCallBinding {
+  readonly callSite: GraphIR["files"][string]["callSites"][number];
+  readonly sig: ResolvedFnSig;
+}
+
+export interface FileCallResolution {
+  readonly fullSigs: ReadonlyMap<string, ResolvedFnSig>;
+  readonly fullModFiles: ReadonlyMap<string, string>;
+  readonly resolvedCalls: readonly ResolvedCallBinding[];
+}
+
+export function resolveFileCallSites(
+  graph: GraphIR,
+  rel: string,
+  scanRoots: readonly string[] = [],
+): FileCallResolution {
+  const files = graph.files;
+  const uses = graph.uses;
+  const info = ownGet(files, rel);
+  if (!info) return { fullSigs: new Map(), fullModFiles: new Map(), resolvedCalls: [] };
+  const depFiles = ownGet(uses, rel) ?? [];
+  const localTypeLine = new Map<string, number>();
+  for (const t of info.types) {
+    if (t.topLevel) localTypeLine.set(t.simpleName, Math.max(localTypeLine.get(t.simpleName) ?? 0, t.line));
+  }
+  const inlineImpKeys = new Set(info.inlineImports.map((ii) => `${ii.line}:${ii.module}`));
+  const events: BindEvent[] = [];
+  for (const imp of info.imports) {
+    if (imp.typeOnly || imp.local || inlineImpKeys.has(`${imp.line}:${imp.module}`)) continue;
+    events.push({ kind: "imp", line: imp.line, imp });
+  }
+  for (const [nm, s] of Object.entries(info.fnSigs)) {
+    if (s.reboundLine === undefined || s.reboundLine > s.line) events.push({ kind: "fn", line: s.line, name: nm, sig: s });
+    if (s.reboundLine !== undefined) events.push({ kind: "unbind", line: s.reboundLine, name: nm });
+  }
+  for (const fn of info.functions) {
+    if (fn.topLevel && !Object.hasOwn(info.fnSigs, fn.name)) {
+      events.push({ kind: "unbind", line: fn.line, name: fn.name });
+    }
+  }
+  for (const [tnm, tln] of localTypeLine) events.push({ kind: "type", line: tln, name: tnm });
+  events.sort((a, b) => a.line - b.line || (a.kind === "unbind" ? 1 : 0) - (b.kind === "unbind" ? 1 : 0));
+
+  const fullSigs = new Map<string, ResolvedFnSig>();
+  const fullModFiles = new Map<string, string>();
+  for (const ev of events) applyBrokenCallBindEvent(graph, rel, info, depFiles, scanRoots, ev, fullSigs, fullModFiles);
+
+  if (info.callSites.length === 0) return { fullSigs, fullModFiles, resolvedCalls: [] };
+
+  const topSigs = new Map<string, ResolvedFnSig>();
+  const topModFiles = new Map<string, string>();
+  let evIdx = 0;
+  const sortedCalls = [...info.callSites].sort((a, b) => a.line - b.line);
+  const resolvedCalls: ResolvedCallBinding[] = [];
+
+  for (const cs of sortedCalls) {
+    while (evIdx < events.length && (events[evIdx]!.line < cs.line || (events[evIdx]!.line === cs.line && events[evIdx]!.kind !== "unbind"))) {
+      applyBrokenCallBindEvent(graph, rel, info, depFiles, scanRoots, events[evIdx]!, topSigs, topModFiles);
+      evIdx += 1;
+    }
+    const activeSigs = cs.inFn ? fullSigs : topSigs;
+    const activeModFiles = cs.inFn ? fullModFiles : topModFiles;
+    let sig: ResolvedFnSig | undefined;
+    if (cs.module) {
+      const mf = activeModFiles.get(cs.module);
+      if (mf) sig = resolveReexportedFnSig(graph, mf, cs.name, scanRoots) ?? undefined;
+    } else {
+      sig = activeSigs.get(cs.name);
+    }
+    if (sig) resolvedCalls.push({ callSite: cs, sig });
+  }
+  return { fullSigs, fullModFiles, resolvedCalls };
+}
+
 export function checkBrokenCalls(
   graph: GraphIR,
   addV: (rule: string, detail: string) => void,
   scanRoots: readonly string[] = [],
 ): void {
   const files = graph.files;
-  const uses = graph.uses;
   for (const rel of Object.keys(files).sort(cmpStr)) {
     const info = ownGet(files, rel)!;
     if (info.callSites.length === 0) continue;
-    const depFiles = ownGet(uses, rel) ?? [];
-    const localTypeLine = new Map<string, number>();
-    for (const t of info.types) {
-      if (t.topLevel) localTypeLine.set(t.simpleName, Math.max(localTypeLine.get(t.simpleName) ?? 0, t.line));
-    }
-    const inlineImpKeys = new Set(info.inlineImports.map((ii) => `${ii.line}:${ii.module}`));
-    const events: BindEvent[] = [];
-    for (const imp of info.imports) {
-      if (imp.typeOnly || imp.local || inlineImpKeys.has(`${imp.line}:${imp.module}`)) continue;
-      events.push({ kind: "imp", line: imp.line, imp });
-    }
-    for (const [nm, s] of Object.entries(info.fnSigs)) {
-      if (s.reboundLine === undefined || s.reboundLine > s.line) events.push({ kind: "fn", line: s.line, name: nm, sig: s });
-      if (s.reboundLine !== undefined) events.push({ kind: "unbind", line: s.reboundLine, name: nm });
-    }
-    for (const fn of info.functions) {
-      if (fn.topLevel && !Object.hasOwn(info.fnSigs, fn.name)) {
-        events.push({ kind: "unbind", line: fn.line, name: fn.name });
-      }
-    }
-    for (const [tnm, tln] of localTypeLine) events.push({ kind: "type", line: tln, name: tnm });
-    events.sort((a, b) => a.line - b.line || (a.kind === "unbind" ? 1 : 0) - (b.kind === "unbind" ? 1 : 0));
-
-    const fullSigs = new Map<string, ResolvedFnSig>();
-    const fullModFiles = new Map<string, string>();
-    for (const ev of events) applyBrokenCallBindEvent(graph, rel, info, depFiles, scanRoots, ev, fullSigs, fullModFiles);
-
-    const topSigs = new Map<string, ResolvedFnSig>();
-    const topModFiles = new Map<string, string>();
-    let evIdx = 0;
-    const sortedCalls = [...info.callSites].sort((a, b) => a.line - b.line);
-
-    for (const cs of sortedCalls) {
-      while (evIdx < events.length && (events[evIdx]!.line < cs.line || (events[evIdx]!.line === cs.line && events[evIdx]!.kind !== "unbind"))) {
-        applyBrokenCallBindEvent(graph, rel, info, depFiles, scanRoots, events[evIdx]!, topSigs, topModFiles);
-        evIdx += 1;
-      }
-      const activeSigs = cs.inFn ? fullSigs : topSigs;
-      const activeModFiles = cs.inFn ? fullModFiles : topModFiles;
-      let sig: ResolvedFnSig | undefined;
-      if (cs.module) {
-        const mf = activeModFiles.get(cs.module);
-        if (mf) sig = resolveReexportedFnSig(graph, mf, cs.name, scanRoots) ?? undefined;
-      } else {
-        sig = activeSigs.get(cs.name);
-      }
-      if (!sig) continue;
+    const { resolvedCalls } = resolveFileCallSites(graph, rel, scanRoots);
+    for (const { callSite: cs, sig } of resolvedCalls) {
       const callLbl = cs.module ? `${cs.module}.${cs.name}` : cs.name;
       if (!sig.hasVarKw && cs.kwArgs.length > 0) {
         const allowed = new Set(sig.kwNames);

@@ -139,7 +139,13 @@ function checkHooksHygieneAndCaps(
   }
   const oldHh = isPlainObject(oldData.hygiene) ? oldData.hygiene : null;
   const newHh = isPlainObject(newData.hygiene) ? newData.hygiene : null;
-  if (oldHh && Array.isArray(oldHh.forbid_orphan_modules_layers) && oldHh.forbid_orphan_modules_layers.length > 0) {
+  const hasEntryDoorGate = Boolean(
+    oldHh &&
+      ["forbid_orphan_modules_layers", "forbid_unused_exports_layers", "forbid_dead_default_flags_layers"].some(
+        (k) => Array.isArray(oldHh[k]) && (oldHh[k] as unknown[]).length > 0,
+      ),
+  );
+  if (hasEntryDoorGate) {
     errs.push(
       ...checkListBound(
         "'entry_doors'",
@@ -355,6 +361,7 @@ export const UNBASELINABLE_RULES: ReadonlySet<string> = new Set([
   "symlink_escape",
   "unassigned_file",
   "baseline_schema",
+  "gateway_zero_owner",
 ]);
 
 export function violationFingerprint(rule: string, detail: string): string {

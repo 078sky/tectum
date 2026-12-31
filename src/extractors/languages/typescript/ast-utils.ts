@@ -17,6 +17,7 @@ const STATE_MUT_METHODS = new Set([
   "set", "setKey", "add", "delete", "clear", "push", "pop", "shift", "unshift", "splice", "sort", "reverse", "fill", "copyWithin",
   "setState", "dispatch", "update", "reset", "enqueue", "dequeue", "append", "write", "resize",
 ]);
+const STATE_READ_MUT_METHODS = new Set(["pop", "shift", "splice", "dequeue"]);
 const OBJ_MUT_PROPS = new Set(["assign", "defineProperty", "defineProperties", "setPrototypeOf"]);
 const REFLECT_MUT_PROPS = new Set(["set", "defineProperty", "deleteProperty", "setPrototypeOf"]);
 const ZOD_OBJ_METHODS = new Set(["object", "strictObject", "looseObject"]);
@@ -150,6 +151,10 @@ export function isMutableCtorExpr(expr: ts.Expression | undefined): boolean {
     return u.expression.name.text === "alloc" || u.expression.name.text === "allocUnsafe" || u.expression.name.text === "from";
   }
   return false;
+}
+
+export function isStateReadMutMethod(name: string): boolean {
+  return STATE_READ_MUT_METHODS.has(name);
 }
 
 export function isStateMutMethod(name: string): boolean {

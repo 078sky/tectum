@@ -10,12 +10,12 @@ from _py_types import (
     TRY_TYPES,
     TYPE_ALIAS_CLS,
     ScopedNodeVisitor,
-    collect_args_names,
     collect_local_bindings,
     collect_match_pattern_names,
     collect_target_names,
     collect_walrus_targets,
     dotted_name,
+    is_main_guard,
     is_overload_fn,
     is_type_checking_guard,
 )
@@ -44,6 +44,22 @@ def _fixed_return_tuple_len(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> int |
     return next(iter(ret_lens)) if len(ret_lens) == 1 else None
 
 
+def _extract_bool_default_false_params(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> list[dict[str, Any]]:
+    """Return parameters whose default value is literally `False` (positional index or None for kw-only)."""
+    out: list[dict[str, Any]] = []
+    pos_params = [*fn.args.posonlyargs, *fn.args.args]
+    defaults = fn.args.defaults
+    offset = len(pos_params) - len(defaults)
+    for i, d in enumerate(defaults):
+        if isinstance(d, ast.Constant) and d.value is False:
+            idx = offset + i
+            out.append({"name": pos_params[idx].arg, "posIndex": idx})
+    for param, d in zip(fn.args.kwonlyargs, fn.args.kw_defaults):
+        if isinstance(d, ast.Constant) and d.value is False:
+            out.append({"name": param.arg, "posIndex": None})
+    return out
+
+
 def _mark_rebound(fn_sigs: dict[str, Any], name: str, line: int, imported_names: set[str], has_star_import: bool) -> None:
     if name in fn_sigs:
         prev_r = fn_sigs[name].get("reboundLine")
@@ -57,12 +73,26 @@ def _merge_sig(prev: dict[str, Any], nxt: dict[str, Any]) -> dict[str, Any]:
         return {"line": min(prev["line"], nxt["line"]), "kwNames": [], "hasVarKw": True, "fixedReturnTupleLen": None, "reboundLine": max(prev["reboundLine"], nxt["line"])}
     kw_names = list(dict.fromkeys([*prev["kwNames"], *nxt["kwNames"]]))
     fixed_len = prev["fixedReturnTupleLen"] if prev["fixedReturnTupleLen"] == nxt["fixedReturnTupleLen"] else None
-    return {"line": min(prev["line"], nxt["line"]), "kwNames": kw_names, "hasVarKw": bool(prev["hasVarKw"] or nxt["hasVarKw"]), "fixedReturnTupleLen": fixed_len}
+    merged: dict[str, Any] = {
+        "line": min(prev["line"], nxt["line"]),
+        "kwNames": kw_names,
+        "hasVarKw": bool(prev["hasVarKw"] or nxt["hasVarKw"]),
+        "fixedReturnTupleLen": fixed_len,
+    }
+    prev_b = prev.get("boolDefaultFalseParams") or []
+    nxt_b = nxt.get("boolDefaultFalseParams") or []
+    if prev_b and nxt_b:
+        nxt_keys = {(p["name"], p["posIndex"]) for p in nxt_b}
+        both = [p for p in prev_b if (p["name"], p["posIndex"]) in nxt_keys]
+        if both:
+            merged["boolDefaultFalseParams"] = both
+    return merged
 
 
-def _collect_top_fn_sigs(tree: ast.Module) -> dict[str, Any]:
+def _collect_top_fn_sigs(tree: ast.Module) -> tuple[dict[str, Any], set[str], bool, set[str], set[str], set[str]]:
     fn_sigs: dict[str, Any] = {}
     imported_names: set[str] = set()
+    top_fn_names: set[str] = set()
     tc_names: set[str] = set()
     typing_aliases: set[str] = set()
     has_star_import = False
@@ -90,6 +120,7 @@ def _collect_top_fn_sigs(tree: ast.Module) -> dict[str, Any]:
             elif isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 if is_overload_fn(st):
                     continue
+                top_fn_names.add(st.name)
                 decs = {dotted_name(d.func if isinstance(d, ast.Call) else d).split(".")[-1] for d in st.decorator_list}
                 if decs - SAFE_SIG_DECS:
                     if st.name in fn_sigs and "reboundLine" not in fn_sigs[st.name]:
@@ -97,12 +128,15 @@ def _collect_top_fn_sigs(tree: ast.Module) -> dict[str, Any]:
                     else:
                         fn_sigs[st.name] = {"line": st.lineno, "kwNames": [], "hasVarKw": True, "fixedReturnTupleLen": None, "reboundLine": st.lineno}
                     continue
-                sig = {
+                sig: dict[str, Any] = {
                     "line": st.lineno,
                     "kwNames": [a.arg for a in (*st.args.args, *st.args.kwonlyargs)],
                     "hasVarKw": st.args.kwarg is not None,
                     "fixedReturnTupleLen": _fixed_return_tuple_len(st),
                 }
+                bparams = _extract_bool_default_false_params(st)
+                if bparams:
+                    sig["boolDefaultFalseParams"] = bparams
                 fn_sigs[st.name] = _merge_sig(fn_sigs[st.name], sig) if (conditional and st.name in fn_sigs) else sig
             elif isinstance(st, (ast.Assign, ast.AnnAssign)):
                 tgts = st.targets if isinstance(st, ast.Assign) else [st.target]
@@ -137,15 +171,35 @@ def _collect_top_fn_sigs(tree: ast.Module) -> dict[str, Any]:
                     _walk(mc.body, True)
 
     _walk(tree.body, False)
-    return fn_sigs
+    return fn_sigs, imported_names, has_star_import, top_fn_names, tc_names, typing_aliases
 
 
 class _CallVisitor(ScopedNodeVisitor):
-    def __init__(self, call_sites: list[dict[str, Any]]) -> None:
+    def __init__(
+        self,
+        call_sites: list[dict[str, Any]],
+        imported_names: set[str],
+        has_star_import: bool,
+        top_fn_names: set[str],
+        tc_names: set[str],
+        typing_aliases: set[str],
+    ) -> None:
         super().__init__()
         self.call_sites = call_sites
+        self.imported_names = imported_names
+        self.has_star_import = has_star_import
+        self.top_fn_names = top_fn_names
+        self.tc_names = tc_names
+        self.typing_aliases = typing_aliases
         self.fn_depth = 0
+        self.cls_depth = 0
+        self._active_top_fn: str | None = None
+        self._in_main_guard = False
+        self._in_type_checking = False
         self._unpack_calls: dict[int, int] = {}
+        self._callee_node_ids: set[int] = set()
+        self.local_fn_refs: set[str] = set()
+        self.non_call_fn_refs: set[str] = set()
 
     def _visit_fn_header(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         for d in node.decorator_list:
@@ -153,6 +207,8 @@ class _CallVisitor(ScopedNodeVisitor):
         for default in (*node.args.defaults, *node.args.kw_defaults):
             if default is not None:
                 self.visit(default)
+        prev_tc = self._in_type_checking
+        self._in_type_checking = True
         for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
             if arg.annotation is not None:
                 self.visit(arg.annotation)
@@ -162,16 +218,44 @@ class _CallVisitor(ScopedNodeVisitor):
             self.visit(node.args.kwarg.annotation)
         if node.returns is not None:
             self.visit(node.returns)
+        self._in_type_checking = prev_tc
+
+    def visit_If(self, node: ast.If) -> None:
+        if self.fn_depth == 0 and self.cls_depth == 0:
+            if is_main_guard(node):
+                self.visit(node.test)
+                prev_m = self._in_main_guard
+                self._in_main_guard = True
+                for st in node.body:
+                    self.visit(st)
+                self._in_main_guard = prev_m
+                for st in node.orelse:
+                    self.visit(st)
+                return
+            if is_type_checking_guard(node.test, self.tc_names, self.typing_aliases):
+                prev_tc = self._in_type_checking
+                self._in_type_checking = True
+                for st in node.body:
+                    self.visit(st)
+                self._in_type_checking = prev_tc
+                for st in node.orelse:
+                    self.visit(st)
+                return
+        self.generic_visit(node)
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         self._visit_fn_header(node)
         saved = self.scopes
         self.scopes = [(sc, False) for sc, is_cls in saved if not is_cls]
         self.scopes.append((collect_local_bindings(node), False))
+        prev_top = self._active_top_fn
+        if self.fn_depth == 0 and self.cls_depth == 0:
+            self._active_top_fn = node.name
         self.fn_depth += 1
         for st in node.body:
             self.visit(st)
         self.fn_depth -= 1
+        self._active_top_fn = prev_top
         self.scopes = saved
 
     visit_AsyncFunctionDef = visit_FunctionDef
@@ -235,23 +319,19 @@ class _CallVisitor(ScopedNodeVisitor):
             self.visit(kw.value)
         cls_bound: set[str] = set()
         cls_globs: set[str] = set()
+        self.cls_depth += 1
         self.scopes.append((cls_bound, True))
         self._visit_class_stmts(node.body, cls_bound, cls_globs)
         self.scopes.pop()
+        self.cls_depth -= 1
+
+    def _visit_lambda_body(self, body: ast.AST) -> None:
+        self.fn_depth += 1
+        self.visit(body)
+        self.fn_depth -= 1
 
     def visit_Lambda(self, node: ast.Lambda) -> None:
-        for default in (*node.args.defaults, *node.args.kw_defaults):
-            if default is not None:
-                self.visit(default)
-        bound: set[str] = set()
-        collect_args_names(node.args, bound)
-        saved = self.scopes
-        self.scopes = [(sc, False) for sc, is_cls in saved if not is_cls]
-        self.scopes.append((bound, False))
-        self.fn_depth += 1
-        self.visit(node.body)
-        self.fn_depth -= 1
-        self.scopes = saved
+        self.visit_lambda_scoped(node, self._visit_lambda_body)
 
     def visit_Assign(self, node: ast.Assign) -> None:
         call_node = node.value.value if isinstance(node.value, ast.Await) else node.value
@@ -260,6 +340,14 @@ class _CallVisitor(ScopedNodeVisitor):
             if isinstance(tgt, (ast.Tuple, ast.List)) and not any(isinstance(e, ast.Starred) for e in tgt.elts):
                 self._unpack_calls[id(call_node)] = len(tgt.elts)
         self.generic_visit(node)
+
+    def _mark_callee_chain(self, expr: ast.AST) -> None:
+        cur: ast.AST = expr
+        while isinstance(cur, ast.Attribute):
+            self._callee_node_ids.add(id(cur))
+            cur = cur.value
+        if isinstance(cur, ast.Name):
+            self._callee_node_ids.add(id(cur))
 
     def visit_Call(self, node: ast.Call) -> None:
         mod, nm = "", ""
@@ -272,23 +360,71 @@ class _CallVisitor(ScopedNodeVisitor):
         if nm:
             shadow_key = mod.split(".")[0] if mod else nm
             if not self.is_shadowed(shadow_key):
+                self._mark_callee_chain(node.func)
+                if not self._in_main_guard and not self._in_type_checking and not mod and nm in self.top_fn_names and nm != self._active_top_fn:
+                    self.local_fn_refs.add(nm)
                 kws = [kw.arg for kw in node.keywords if kw.arg is not None]
                 ul = self._unpack_calls.get(id(node))
-                if kws or ul is not None:
-                    self.call_sites.append({
+                is_relevant = bool(
+                    kws
+                    or ul is not None
+                    or self.has_star_import
+                    or (nm in self.top_fn_names or nm in self.imported_names if not mod else shadow_key in self.imported_names)
+                )
+                if is_relevant:
+                    pos_count = sum(1 for a in node.args if not isinstance(a, ast.Starred))
+                    has_var_args = any(isinstance(a, ast.Starred) for a in node.args)
+                    has_var_kw = any(kw.arg is None for kw in node.keywords)
+                    non_false_kws = [
+                        kw.arg
+                        for kw in node.keywords
+                        if kw.arg is not None and not (isinstance(kw.value, ast.Constant) and kw.value.value is False)
+                    ]
+                    false_pos = [] if has_var_args else [i for i, a in enumerate(node.args) if isinstance(a, ast.Constant) and a.value is False]
+                    cs: dict[str, Any] = {
                         "line": node.lineno,
                         "module": mod,
                         "name": nm,
                         "kwArgs": kws,
                         "unpackLen": ul,
                         "inFn": self.fn_depth > 0,
-                    })
+                        "posArgCount": pos_count,
+                    }
+                    if has_var_args:
+                        cs["hasVarArgs"] = True
+                    if has_var_kw:
+                        cs["hasVarKw"] = True
+                    if non_false_kws:
+                        cs["nonFalseKwArgs"] = non_false_kws
+                    if false_pos:
+                        cs["falsePosIndices"] = false_pos
+                    self.call_sites.append(cs)
         self.generic_visit(node)
 
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        if id(node) not in self._callee_node_ids and isinstance(node.ctx, ast.Load) and not self._in_main_guard and not self._in_type_checking:
+            dn = dotted_name(node.value)
+            if dn:
+                root = dn.split(".")[0]
+                if not self.is_shadowed(root) and root in self.imported_names:
+                    self.non_call_fn_refs.add(f"{dn}.{node.attr}")
+                    self._mark_callee_chain(node.value)
+        self.generic_visit(node)
 
-def collect_fn_sigs_and_calls(tree: ast.Module) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Collect module-level function signatures and scope-filtered call sites."""
-    fn_sigs = _collect_top_fn_sigs(tree)
+    def visit_Name(self, node: ast.Name) -> None:
+        if id(node) not in self._callee_node_ids and isinstance(node.ctx, ast.Load) and not self._in_main_guard and not self._in_type_checking:
+            if not self.is_shadowed(node.id):
+                if node.id in self.top_fn_names and node.id != self._active_top_fn:
+                    self.local_fn_refs.add(node.id)
+                    self.non_call_fn_refs.add(node.id)
+                elif node.id in self.imported_names or self.has_star_import:
+                    self.non_call_fn_refs.add(node.id)
+
+
+def collect_fn_sigs_and_calls(tree: ast.Module) -> tuple[dict[str, Any], list[dict[str, Any]], list[str], list[str]]:
+    """Collect module-level function signatures, scope-filtered call sites, and local/non-call function refs."""
+    fn_sigs, imported_names, has_star_import, top_fn_names, tc_names, typing_aliases = _collect_top_fn_sigs(tree)
     call_sites: list[dict[str, Any]] = []
-    _CallVisitor(call_sites).visit(tree)
-    return fn_sigs, call_sites
+    vis = _CallVisitor(call_sites, imported_names, has_star_import, top_fn_names, tc_names, typing_aliases)
+    vis.visit(tree)
+    return fn_sigs, call_sites, sorted(vis.local_fn_refs), sorted(vis.non_call_fn_refs)

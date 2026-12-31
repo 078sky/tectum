@@ -6,7 +6,7 @@ import ast
 import re
 from typing import Any
 
-from _py_calls import collect_fn_sigs_and_calls
+from _py_calls import SAFE_SIG_DECS, collect_fn_sigs_and_calls
 from _py_dataflow import collect_local_states, collect_py_dataflow
 from _py_hygiene import body_stmts, collect_hygiene, detect_fn_effects, extract_dynamic_imports, is_broad_handler, max_nesting, silent_body_label
 from _py_strip import compute_shingles, count_loc, strip_bom, strip_py
@@ -288,14 +288,17 @@ class _FileParser:
         mnest = max_nesting(fn)
         bstmts = body_stmts(fn.body)
         shingles = [] if bstmts < 3 else compute_shingles(self.norm_toks, fn.lineno, el, tok_lines=self.tok_lines)
-        self.funcs.append({
+        fn_rec: dict[str, Any] = {
             "name": fn.name, "owner": owner, "ownerPublic": owner_pub, "topLevel": top_level, "access": access,
             "kind": "method" if owner else "function", "sig": short_sig, "paramTypes": ptypes, "returnType": ret,
             "doc": doc_summary(fn), "line": fn.lineno, "endLine": el, "loc": floc, "effectiveLoc": floc,
             "bodyLoc": max(1, floc - 1), "bodyStmts": bstmts, "paramCount": len(all_args),
             "maxNesting": mnest, "gpuJit": bool(dec_names & GPU_JIT_DECS), "untypedDictSlots": untyped,
             "tokenShingles": shingles, "calls": calls, "effects": effects,
-        })
+        }
+        if top_level and (dec_names - SAFE_SIG_DECS):
+            fn_rec["hasCustomDecorator"] = True
+        self.funcs.append(fn_rec)
         if is_pub and not is_dunder_pub:
             self.pub_decls.append({"kind": "method" if owner else "function", "name": f"{owner}.{fn.name}" if owner else fn.name, "sig": f"def {fn.name}{full_sig}", "access": "public", "enclosingNonPublic": False, "line": fn.lineno})
         self._scan_body_hygiene(fn.body, f"{owner}.{fn.name}" if owner else fn.name, False)
@@ -504,11 +507,11 @@ def parse_py_file(src: str, rel_path: str, keep_stripped: bool) -> dict[str, Any
                     parser.pub_decls.append({"kind": "reexport", "name": al, "sig": f"from {mod} import {orig} as {al}", "access": "public", "enclosingNonPublic": False, "line": int(imp.get("line", 1))})
 
     if is_test:
-        fn_sigs, call_sites = {}, []
+        fn_sigs, call_sites, local_fn_refs, non_call_fn_refs = {}, [], [], []
         local_states, state_candidates = [], []
         priv_imps, sys_path, user_paths, miss_ctx, unclosed = [], [], [], [], []
     else:
-        fn_sigs, call_sites = collect_fn_sigs_and_calls(tree)
+        fn_sigs, call_sites, local_fn_refs, non_call_fn_refs = collect_fn_sigs_and_calls(tree)
         local_states, state_candidates = collect_local_states(tree, rel_path, parser.mod_state_names)
         priv_imps, sys_path, user_paths, miss_ctx, unclosed = collect_hygiene(tree)
     py_calls, py_state_refs = collect_py_dataflow(tree, parser.imports, is_test=is_test)
@@ -523,6 +526,10 @@ def parse_py_file(src: str, rel_path: str, keep_stripped: bool) -> dict[str, Any
         "localStates": local_states, "pyStateCandidates": state_candidates,
         "pyCalls": py_calls, "pyStateRefs": py_state_refs,
     })
+    if local_fn_refs:
+        base["localFnRefs"] = local_fn_refs
+    if non_call_fn_refs:
+        base["nonCallFnRefs"] = non_call_fn_refs
     if parser.has_static_all and not parser.all_is_dynamic:
         base["explicitAll"] = sorted(parser.all_exports)
     return base

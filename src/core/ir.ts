@@ -98,6 +98,7 @@ export interface FunctionFact {
   readonly paramCount: number;
   readonly maxNesting: number;
   readonly gpuJit: boolean;
+  readonly hasCustomDecorator?: boolean;
   readonly untypedDictSlots: readonly string[];
   readonly tokenShingles: readonly string[];
   readonly calls: readonly string[];
@@ -130,12 +131,19 @@ export interface InlineImportFact {
   readonly module: string;
 }
 
+export interface BoolDefaultFalseParam {
+  readonly name: string;
+  readonly posIndex: number | null;
+  readonly optObjIndex?: number;
+}
+
 export interface FnSigFact {
   readonly line: number;
   readonly kwNames: readonly string[];
   readonly hasVarKw: boolean;
   readonly fixedReturnTupleLen: number | null;
   readonly reboundLine?: number;
+  readonly boolDefaultFalseParams?: readonly BoolDefaultFalseParam[];
 }
 
 export interface CallSiteFact {
@@ -145,6 +153,14 @@ export interface CallSiteFact {
   readonly kwArgs: readonly string[];
   readonly unpackLen: number | null;
   readonly inFn?: boolean;
+  readonly posArgCount?: number;
+  readonly hasVarArgs?: boolean;
+  readonly hasVarKw?: boolean;
+  readonly nonFalseKwArgs?: readonly string[];
+  readonly falsePosIndices?: readonly number[];
+  readonly dynamicArgIndices?: readonly number[];
+  readonly objArgNonFalseKeys?: Readonly<Record<string, readonly string[]>>;
+  readonly objArgSpreadIndices?: readonly number[];
 }
 
 export interface MissingCtxManagerFact {
@@ -261,6 +277,10 @@ export interface FileInfo {
   readonly doors: readonly DoorNode[];
   readonly localStates: readonly StateNode[];
   readonly explicitAll?: readonly string[];
+  readonly localFnRefs?: readonly string[];
+  readonly nonCallFnRefs?: readonly string[];
+  readonly defaultExportFn?: string;
+  readonly localExportAliases?: Readonly<Record<string, string>>;
 }
 
 export interface GraphIR {

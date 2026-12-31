@@ -22,9 +22,11 @@ import type { LanguageExtractor } from "../extractors/protocol.ts";
 import { applyBaselineReconciliation } from "./baseline-reconcile.ts";
 import { buildRepoGraph } from "./build-map.ts";
 import { checkEffectRules, checkLayerCycles, checkLayerEdges, reconcileTruncatedSccs } from "./gate-checks.ts";
+import { checkGatewayRules, checkWriteOnlyState } from "./gateway-checks.ts";
 import { checkNamingAndCapabilities } from "./naming-checks.ts";
 import { collectPythonStarReexportedDecls, isPythonNonTypeConstAlias } from "./py-reexports.ts";
 import { checkDataBoundaries, checkDedupRules, checkHygieneAndFunctionCaps, checkOrphanModules, checkStructuralHygiene } from "./quality-checks.ts";
+import { checkDeadDefaultFlags, checkUnusedExports } from "./wiring-checks.ts";
 
 function ownGet<T>(rec: Readonly<Record<string, T>>, key: string): T | undefined {
   return Object.hasOwn(rec, key) ? rec[key] : undefined;
@@ -329,6 +331,11 @@ function indexExceptions(
     if (typeof e.rule === "string" && typeof e.file === "string") exEffectMap.set(`${e.rule}\0${e.file}`, i);
     else addV("contract_schema", `exceptions.effects[${i}] requires string 'rule' and 'file' (fail-closed)`);
   });
+  const exGwList = exceptionLists.gateways ?? [], exGwUsed = new Set<number>(), exGwMap = new Map<string, number>();
+  exGwList.forEach((e, i) => {
+    if (typeof e.rule === "string" && typeof e.file === "string") exGwMap.set(`${e.rule}\0${e.file}`, i);
+    else addV("contract_schema", `exceptions.gateways[${i}] requires string 'rule' and 'file' (fail-closed)`);
+  });
   const exNamingList = exceptionLists.naming ?? [], exNamingUsed = new Set<number>(), exNamingMap = new Map<string, number>();
   exNamingList.forEach((e, i) => {
     if (typeof e.rule === "string" && typeof e.file === "string") {
@@ -352,22 +359,48 @@ function indexExceptions(
     if (typeof nm === "string" && typeof e.file === "string") exSwMap.set(`${nm}\0${e.file}`, i);
     else addV("contract_schema", `exceptions.single_writer[${i}] requires string 'name'/'state' and 'file' (fail-closed)`);
   });
+  const exWosList = exceptionLists.write_only_state ?? [], exWosUsed = new Set<number>(), exWosMap = new Map<string, number>();
+  exWosList.forEach((e, i) => {
+    const nm = "name" in e ? e.name : e.state;
+    if (typeof nm === "string" && typeof e.file === "string") exWosMap.set(`${nm}\0${e.file}`, i);
+    else addV("contract_schema", `exceptions.write_only_state[${i}] requires string 'name'/'state' and 'file' (fail-closed)`);
+  });
   const exOrphanList = exceptionLists.orphan_modules ?? [], exOrphanUsed = new Set<number>(), exOrphanMap = new Map<string, number>();
   exOrphanList.forEach((e, i) => {
     if (typeof e.file === "string" && e.file.trim().length > 0) exOrphanMap.set(e.file, i);
     else addV("contract_schema", `exceptions.orphan_modules[${i}] requires string 'file' (fail-closed)`);
+  });
+  const exUnusedList = exceptionLists.unused_exports ?? [], exUnusedUsed = new Set<number>(), exUnusedMap = new Map<string, number>();
+  exUnusedList.forEach((e, i) => {
+    if (typeof e.file === "string" && e.file.trim().length > 0 && typeof e.symbol === "string" && e.symbol.trim().length > 0) {
+      exUnusedMap.set(`${e.file}\0${e.symbol}`, i);
+    } else addV("contract_schema", `exceptions.unused_exports[${i}] requires non-empty string 'file' and 'symbol' (fail-closed)`);
+  });
+  const exDdfList = exceptionLists.dead_default_flags ?? [], exDdfUsed = new Set<number>(), exDdfMap = new Map<string, number>();
+  exDdfList.forEach((e, i) => {
+    if (
+      typeof e.file === "string" && e.file.trim().length > 0 &&
+      typeof e.symbol === "string" && e.symbol.trim().length > 0 &&
+      typeof e.param === "string" && e.param.trim().length > 0
+    ) {
+      exDdfMap.set(`${e.file}\0${e.symbol}\0${e.param}`, i);
+    } else addV("contract_schema", `exceptions.dead_default_flags[${i}] requires non-empty string 'file', 'symbol', and 'param' (fail-closed)`);
   });
   return {
     exLayerList, exLayerUsed, exLayerMap,
     exCycleList, exCycleUsed, exCycleByKey,
     allowedCycleUsed, allowedCycleByKey,
     exEffectList, exEffectUsed, exEffectMap,
+    exGwList, exGwUsed, exGwMap,
     exNamingList, exNamingUsed, exNamingMap,
     exTdupList, exTdupUsed, exTdupMap,
     exFcloneList, exFcloneUsed, exFcloneMap,
     exDconstList, exDconstUsed, exDconstMap,
     exSwList, exSwUsed, exSwMap,
+    exWosList, exWosUsed, exWosMap,
     exOrphanList, exOrphanUsed, exOrphanMap,
+    exUnusedList, exUnusedUsed, exUnusedMap,
+    exDdfList, exDdfUsed, exDdfMap,
   };
 }
 
@@ -381,7 +414,9 @@ export function evaluateContract(
     readonly extractors?: readonly LanguageExtractor[];
   } = {},
 ): GateResult {
-  const needsStripped = Array.isArray(contract.effects) && contract.effects.some((e) => isPlainObject(e) && typeof e.pattern === "string" && e.pattern.length > 0);
+  const hasPatternRule = (raw: unknown): boolean =>
+    Array.isArray(raw) && raw.some((e) => isPlainObject(e) && typeof e.pattern === "string" && e.pattern.length > 0);
+  const needsStripped = hasPatternRule(contract.effects) || hasPatternRule(contract.gateways);
   const graph = buildRepoGraph(repoRoot, contract, {
     useCache: opts.useCache ?? true,
     keepStripped: needsStripped,
@@ -418,7 +453,9 @@ export function evaluateContract(
   const allEdges = [...graph.edges, ...symlinkEdges];
 
   const { adjAll, adjVal } = checkLayerEdges(allEdges, layerAllow, isolatedGlobs, ex.exLayerMap, ex.exLayerUsed, addV);
-  checkEffectRules(graph, "effects" in contract ? contract.effects : [], new Set(layerAllow.keys()), ex.exEffectList, ex.exEffectMap, ex.exEffectUsed, addV);
+  const knownLayerSet = new Set(layerAllow.keys());
+  checkEffectRules(graph, "effects" in contract ? contract.effects : [], knownLayerSet, ex.exEffectList, ex.exEffectMap, ex.exEffectUsed, addV);
+  checkGatewayRules(graph, "gateways" in contract ? contract.gateways : [], knownLayerSet, ex.exGwList, ex.exGwMap, ex.exGwUsed, addV, isTestOnlyFile);
   const truncatedSccs: TruncatedScc[] = [];
   checkLayerCycles(
     graph, adjAll, adjVal, contract,
@@ -433,7 +470,10 @@ export function evaluateContract(
   checkHygieneAndFunctionCaps(graph, contract, addV, isTestOnlyFile);
   checkStructuralHygiene(graph, contract, addV, isTestOnlyFile);
   checkOrphanModules(graph, allEdges, contract, ex.exOrphanMap, ex.exOrphanUsed, addV, isTestOnlyFile);
+  checkUnusedExports(graph, contract, ex.exUnusedMap, ex.exUnusedUsed, addV, isTestOnlyFile);
+  checkDeadDefaultFlags(graph, contract, ex.exDdfMap, ex.exDdfUsed, addV, isTestOnlyFile);
   checkDataBoundaries(graph, contract, ex.exSwMap, ex.exSwUsed, addV, isTestOnlyFile);
+  checkWriteOnlyState(graph, contract, ex.exWosMap, ex.exWosUsed, addV, isTestOnlyFile);
   checkDedupRules(
     graph, contract, layerRank,
     { typeDups: ex.exTdupMap, typeDupsUsed: ex.exTdupUsed, funcClones: ex.exFcloneMap, funcClonesUsed: ex.exFcloneUsed, dupConsts: ex.exDconstMap, dupConstsUsed: ex.exDconstUsed },
@@ -445,12 +485,16 @@ export function evaluateContract(
     ["exceptions.cycles", ex.exCycleList, ex.exCycleUsed],
     ["allowed_cycles", allowedCycles, ex.allowedCycleUsed],
     ["exceptions.effects", ex.exEffectList, ex.exEffectUsed],
+    ["exceptions.gateways", ex.exGwList, ex.exGwUsed],
     ["exceptions.naming", ex.exNamingList, ex.exNamingUsed],
     ["exceptions.type_duplicates", ex.exTdupList, ex.exTdupUsed],
     ["exceptions.function_clones", ex.exFcloneList, ex.exFcloneUsed],
     ["exceptions.duplicate_constants", ex.exDconstList, ex.exDconstUsed],
     ["exceptions.single_writer", ex.exSwList, ex.exSwUsed],
+    ["exceptions.write_only_state", ex.exWosList, ex.exWosUsed],
     ["exceptions.orphan_modules", ex.exOrphanList, ex.exOrphanUsed],
+    ["exceptions.unused_exports", ex.exUnusedList, ex.exUnusedUsed],
+    ["exceptions.dead_default_flags", ex.exDdfList, ex.exDdfUsed],
   ] as const) {
     lst.forEach((e, i) => {
       if (!used.has(i)) addV("stale_exception", `${label}[${i}] matches 0 violations — delete it: ${JSON.stringify(e)}`);
@@ -483,8 +527,11 @@ export function evaluateContract(
     ...(unscannedSourceDirs.length > 0 ? { unscannedSourceDirs } : {}),
     debtCounts: {
       layer_edges: ex.exLayerUsed.size, cycles: ex.exCycleUsed.size, effects: ex.exEffectUsed.size,
-      naming: ex.exNamingUsed.size, type_duplicates: ex.exTdupUsed.size, function_clones: ex.exFcloneUsed.size,
-      duplicate_constants: ex.exDconstUsed.size, single_writer: ex.exSwUsed.size, orphan_modules: ex.exOrphanUsed.size,
+      gateways: ex.exGwUsed.size, naming: ex.exNamingUsed.size, type_duplicates: ex.exTdupUsed.size,
+      function_clones: ex.exFcloneUsed.size, duplicate_constants: ex.exDconstUsed.size,
+      single_writer: ex.exSwUsed.size, write_only_state: ex.exWosUsed.size,
+      orphan_modules: ex.exOrphanUsed.size, unused_exports: ex.exUnusedUsed.size,
+      dead_default_flags: ex.exDdfUsed.size,
     },
     violations: finalViolations,
   };

@@ -38,6 +38,18 @@ function isValidFileInfo(val: unknown): val is FileInfo {
   if (val.explicitAll !== undefined && (!Array.isArray(val.explicitAll) || val.explicitAll.some((x) => typeof x !== "string"))) {
     return false;
   }
+  if (val.localFnRefs !== undefined && (!Array.isArray(val.localFnRefs) || val.localFnRefs.some((x) => typeof x !== "string"))) {
+    return false;
+  }
+  if (val.nonCallFnRefs !== undefined && (!Array.isArray(val.nonCallFnRefs) || val.nonCallFnRefs.some((x) => typeof x !== "string"))) {
+    return false;
+  }
+  if (val.defaultExportFn !== undefined && typeof val.defaultExportFn !== "string") {
+    return false;
+  }
+  if (val.localExportAliases !== undefined && (!isPlainObject(val.localExportAliases) || Object.values(val.localExportAliases).some((x) => typeof x !== "string"))) {
+    return false;
+  }
   return FILE_INFO_ARRAY_KEYS.every((k) => Array.isArray(val[k]));
 }
 

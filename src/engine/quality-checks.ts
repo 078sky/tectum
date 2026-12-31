@@ -55,7 +55,7 @@ export function checkDataBoundaries(
   }
   const modelSet = new Set(modelLayers);
   const untypedSet = new Set(untypedLayers);
-  for (const bk of ["require_frozen_models", "forbid_multi_writer_state"] as const) {
+  for (const bk of ["require_frozen_models", "forbid_multi_writer_state", "forbid_write_only_state"] as const) {
     if (bk in db && typeof db[bk] !== "boolean") {
       addV("data_boundaries", `data_boundaries.${bk} must be a boolean (fail-closed)`);
     }

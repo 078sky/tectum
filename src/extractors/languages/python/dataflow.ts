@@ -319,7 +319,7 @@ export function buildPythonDataflow(
         const mf = binds.mods.get(ref.recv);
         if (mf) {
           target = followSym(mf, ref.name);
-        } else if (ref.mode === "write") {
+        } else {
           const symHit = binds.syms.get(ref.recv);
           if (symHit) target = followSym(symHit.file, symHit.name);
         }

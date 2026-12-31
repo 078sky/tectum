@@ -394,6 +394,21 @@ class ScopedNodeVisitor(ast.NodeVisitor):
     visit_DictComp = _visit_comp
     visit_GeneratorExp = _visit_comp
 
+    def visit_lambda_scoped(self, node: ast.Lambda, body_visitor: object = None) -> None:
+        for expr in (*node.args.defaults, *node.args.kw_defaults):
+            if expr is not None:
+                self.visit(expr)
+        bound: set[str] = set()
+        collect_args_names(node.args, bound)
+        saved = self.scopes
+        self.scopes = [(sc, False) for sc, is_cls in saved if not is_cls]
+        self.scopes.append((bound, False))
+        if callable(body_visitor):
+            body_visitor(node.body)
+        else:
+            self.visit(node.body)
+        self.scopes = saved
+
     def visit_Match(self, node: ast.AST) -> None:
         subject = getattr(node, "subject", None)
         if subject is not None:

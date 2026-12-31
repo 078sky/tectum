@@ -5,6 +5,7 @@ import ts from "typescript";
 import { formatSignatureCompact, isTestFilePath } from "../../../core/glob.ts";
 import { emptyFileInfo, type FileInfo, type FunctionFact, type HardcodedUserPathFact, type HighEntropyConstFact, type ImportFact, type InlineImportFact, type MissingCtxManagerFact, type PrivateImportFact, type PublicConstantFact, type PublicDeclFact, type SilentExceptFact, type StoredPropFact, type TypeFact, type UnclosedResourceFact, type UntypedAnyFact } from "../../../core/ir.ts";
 import { astShingles, collapseWs, collectFileIdentRefs, countSourceLines, extractZodFields, hasMod, isAnyTypeNode, isLiteralConstExpr, isMemberPrivate, isMutableCtorExpr, isPureTypeSymbol, isShallowWrapCall, jsdocSummary, lineOf, scanBodyMetrics, stripImportQualifiers, stripQuotes, typeParamsSig, unwrapExprAll, unwrapFnWrapperCall } from "./ast-utils.ts";
+import { collectTsCallsAndRefs } from "./calls.ts";
 import { handleCommonJsExportStmt, isModuleExportsExpr } from "./cjs-exports.ts";
 import { extractCommentFacts, stripTsCommentsAndStrings } from "./comments.ts";
 import { collectCloserNames, findAcquiredResourcesInCtor, scanMutationsAndHygiene } from "./hygiene.ts";
@@ -158,11 +159,14 @@ function recordFn(
   const loc = Math.max(1, endLine - declLine + 1);
   const metrics = fnNode.body ? scanBodyMetrics(fnNode.body, sf) : { bodyLoc: 1, bodyStmts: 0, maxNesting: 0, calls: [] };
   const shingles = fnNode.body && !isTestFilePath(acc.rel) && metrics.bodyStmts >= 3 ? astShingles(fnNode.body, sf) : [];
+  const hasCustomDecorator = Boolean(topLevel && ts.canHaveDecorators(docNode) && (ts.getDecorators(docNode)?.length ?? 0) > 0);
   acc.functions.push({
     name, owner, ownerPublic, topLevel, access, kind, sig, paramTypes, returnType: retTy,
     doc, line: declLine, endLine, loc, effectiveLoc: loc,
     bodyLoc: metrics.bodyLoc, bodyStmts: metrics.bodyStmts, paramCount: fnNode.parameters.length,
-    maxNesting: metrics.maxNesting, gpuJit: false, untypedDictSlots: untypedSlots, tokenShingles: shingles,
+    maxNesting: metrics.maxNesting, gpuJit: false,
+    ...(hasCustomDecorator ? { hasCustomDecorator: true } : {}),
+    untypedDictSlots: untypedSlots, tokenShingles: shingles,
     calls: metrics.calls, effects: [],
   });
   if (access === "public") {
@@ -540,6 +544,7 @@ export function extractTsFileFacts(
   };
   scanMutationsAndHygiene(acc);
   for (const st of sf.statements) handleTopStmt(acc, st);
+  const tsCalls = isTestFilePath(relPath) ? null : collectTsCallsAndRefs(sf, acc.imports);
   return {
     ...base,
     capabilities, coupled,
@@ -549,6 +554,16 @@ export function extractTsFileFacts(
     highEntropyConstants: acc.highEntropyConstants, hardcodedUserPaths: acc.hardcodedUserPaths,
     untypedAnyUsages: acc.untypedAnyUsages, unclosedResources: acc.unclosedResources,
     missingCtxManagers: acc.missingCtxManagers,
+    ...(tsCalls
+      ? {
+          fnSigs: tsCalls.fnSigs,
+          callSites: tsCalls.callSites,
+          ...(tsCalls.localFnRefs.length > 0 ? { localFnRefs: tsCalls.localFnRefs } : {}),
+          ...(tsCalls.nonCallFnRefs.length > 0 ? { nonCallFnRefs: tsCalls.nonCallFnRefs } : {}),
+          ...(tsCalls.defaultExportFn ? { defaultExportFn: tsCalls.defaultExportFn } : {}),
+          ...(tsCalls.localExportAliases ? { localExportAliases: tsCalls.localExportAliases } : {}),
+        }
+      : {}),
     ...(opts.keepStripped ? { stripped } : {}),
   };
 }

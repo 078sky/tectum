@@ -40,12 +40,16 @@ export const KNOWN_EXCEPTION_KINDS = new Set([
   "layer_edges",
   "cycles",
   "effects",
+  "gateways",
   "naming",
   "type_duplicates",
   "function_clones",
   "duplicate_constants",
   "single_writer",
+  "write_only_state",
   "orphan_modules",
+  "unused_exports",
+  "dead_default_flags",
 ]);
 
 export interface HooksConfig {
@@ -338,18 +342,26 @@ export function validateContractTop(
   return { layerAllow, layerRank, isolatedGlobs, exceptionLists, allowedCycles };
 }
 
-/** Return the set of layers requiring stripped text for regex `effects.pattern` rules, or `null` if all files are needed. */
+/** Return the set of layers requiring stripped text for regex `effects.pattern` / `gateways.pattern` rules, or `null` if all files are needed. */
 export function strippedLayersForContract(contract: JsonObject): ReadonlySet<string> | null {
-  if (!Array.isArray(contract.effects)) return null;
-  const patternRules = contract.effects.filter((e): e is JsonObject => isPlainObject(e) && typeof e.pattern === "string" && e.pattern.length > 0);
-  if (patternRules.length === 0) return null;
   const layers = new Set<string>();
-  for (const r of patternRules) {
-    if (!Array.isArray(r.forbidden_layers) || r.forbidden_layers.length === 0) return null;
-    for (const lid of r.forbidden_layers) {
-      if (typeof lid === "string") layers.add(lid);
+  let hasPatternRule = false;
+  const collectFrom = (raw: unknown, layerKey: string): boolean => {
+    if (!Array.isArray(raw)) return true;
+    for (const item of raw) {
+      if (!isPlainObject(item) || typeof item.pattern !== "string" || item.pattern.length === 0) continue;
+      hasPatternRule = true;
+      const rawLayers = item[layerKey];
+      if (!Array.isArray(rawLayers) || rawLayers.length === 0) return false;
+      for (const lid of rawLayers) {
+        if (typeof lid === "string") layers.add(lid);
+      }
     }
-  }
+    return true;
+  };
+  if (!collectFrom(contract.effects, "forbidden_layers")) return null;
+  if (!collectFrom(contract.gateways, "scopes")) return null;
+  if (!hasPatternRule) return null;
   return layers.size > 0 ? layers : null;
 }
 
