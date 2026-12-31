@@ -2,8 +2,9 @@
 
 import ts from "typescript";
 
+import { cmpStr } from "../../../core/graph.ts";
 import type { PublicConstantFact, PublicDeclFact } from "../../../core/ir.ts";
-import { collapseWs, isLiteralConstExpr, isShallowWrapCall, lineOf, stripQuotes, unwrapExprAll, unwrapFnWrapperCall } from "./ast-utils.ts";
+import { collapseWs, hasMod, isLiteralConstExpr, isShallowWrapCall, lineOf, stripQuotes, unwrapExprAll, unwrapFnWrapperCall } from "./ast-utils.ts";
 
 const UPPER_CONST_RE = /^[A-Z][A-Z0-9_]{2,}$/;
 
@@ -183,4 +184,121 @@ export function handleCommonJsExportStmt(acc: CjsExportAccum, hooks: CjsExportHo
       if (isRootCjs) recordCjsAssignedMember(acc, hooks, `${baseExpr.name.text}.${lhs.name.text}`, rhs, sl, st);
     }
   }
+}
+
+function collectExportedBindingNames(name: ts.BindingName, out: Set<string>): void {
+  if (ts.isIdentifier(name)) {
+    out.add(name.text);
+  } else if (ts.isObjectBindingPattern(name) || ts.isArrayBindingPattern(name)) {
+    for (const el of name.elements) {
+      if (ts.isBindingElement(el)) collectExportedBindingNames(el.name, out);
+    }
+  }
+}
+
+export function collectTsModuleExports(sf: ts.SourceFile): { readonly moduleDefinedNames: string[]; readonly hasDynamicExports: boolean } {
+  const names = new Set<string>();
+  const cjsAliases = new Set<string>();
+  let hasDynamicExports = false;
+  const isCjsObj = (e: ts.Expression): boolean => {
+    const u = unwrapExprAll(e);
+    return isModuleExportsExpr(u) || (ts.isIdentifier(u) && cjsAliases.has(u.text));
+  };
+  const scanStmt = (st: ts.Statement, topLevel: boolean): void => {
+    if (ts.isBlock(st)) {
+      for (const s of st.statements) scanStmt(s, false);
+      return;
+    }
+    if (ts.isIfStatement(st)) {
+      scanStmt(st.thenStatement, false);
+      if (st.elseStatement) scanStmt(st.elseStatement, false);
+      return;
+    }
+    if (ts.isTryStatement(st)) {
+      scanStmt(st.tryBlock, false);
+      if (st.catchClause) scanStmt(st.catchClause.block, false);
+      if (st.finallyBlock) scanStmt(st.finallyBlock, false);
+      return;
+    }
+    if (ts.isSwitchStatement(st)) {
+      for (const cl of st.caseBlock.clauses) for (const s of cl.statements) scanStmt(s, false);
+      return;
+    }
+    if (topLevel && ts.isExportDeclaration(st) && st.exportClause) {
+      if (ts.isNamedExports(st.exportClause)) {
+        for (const el of st.exportClause.elements) names.add(el.name.text);
+      } else if (ts.isNamespaceExport(st.exportClause)) {
+        names.add(st.exportClause.name.text);
+      }
+      return;
+    }
+    if (topLevel && ts.isExportAssignment(st)) {
+      if (st.isExportEquals) hasDynamicExports = true;
+      return;
+    }
+    if (topLevel) {
+      const exported = hasMod(st, ts.SyntaxKind.ExportKeyword) || (sf.isDeclarationFile && hasMod(st, ts.SyntaxKind.DeclareKeyword));
+      if (exported && !hasMod(st, ts.SyntaxKind.DefaultKeyword)) {
+        if (
+          (ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st) || ts.isInterfaceDeclaration(st) ||
+            ts.isTypeAliasDeclaration(st) || ts.isEnumDeclaration(st)) &&
+          st.name
+        ) {
+          names.add(st.name.text);
+        } else if (ts.isModuleDeclaration(st) && ts.isIdentifier(st.name)) {
+          names.add(st.name.text);
+        } else if (ts.isVariableStatement(st)) {
+          for (const d of st.declarationList.declarations) collectExportedBindingNames(d.name, names);
+        }
+      }
+    }
+    if (ts.isVariableStatement(st)) {
+      for (const d of st.declarationList.declarations) {
+        if (ts.isIdentifier(d.name) && d.initializer && isModuleExportsExpr(d.initializer)) cjsAliases.add(d.name.text);
+      }
+      return;
+    }
+    if (!ts.isExpressionStatement(st)) return;
+    const expr = unwrapExprAll(st.expression);
+    if (ts.isCallExpression(expr)) {
+      const ce = unwrapExprAll(expr.expression);
+      if (ts.isIdentifier(ce) && ce.text === "define") { hasDynamicExports = true; return; }
+      if (ts.isFunctionExpression(ce) || ts.isArrowFunction(ce)) { hasDynamicExports = true; return; }
+      if (ts.isPropertyAccessExpression(ce) && ts.isIdentifier(ce.expression) && ce.expression.text === "Object" && expr.arguments[0] && isCjsObj(expr.arguments[0])) {
+        if (ce.name.text === "assign" || ce.name.text === "defineProperties") {
+          hasDynamicExports = true;
+        } else if (ce.name.text === "defineProperty" && expr.arguments[1]) {
+          const k = unwrapExprAll(expr.arguments[1]);
+          if (ts.isStringLiteral(k) || ts.isNoSubstitutionTemplateLiteral(k)) names.add(k.text);
+          else hasDynamicExports = true;
+        }
+      }
+      return;
+    }
+    if (!ts.isBinaryExpression(expr) || expr.operatorToken.kind !== ts.SyntaxKind.EqualsToken) return;
+    const lhs = unwrapExprAll(expr.left);
+    const rhs = unwrapExprAll(expr.right);
+    if (isModuleExportsExpr(lhs)) {
+      if (ts.isObjectLiteralExpression(rhs)) {
+        for (const prop of rhs.properties) {
+          if (ts.isSpreadAssignment(prop)) hasDynamicExports = true;
+          else if (ts.isShorthandPropertyAssignment(prop)) names.add(prop.name.text);
+          else if (ts.isPropertyAssignment(prop) || ts.isMethodDeclaration(prop) || ts.isGetAccessorDeclaration(prop) || ts.isSetAccessorDeclaration(prop)) {
+            if (ts.isComputedPropertyName(prop.name)) hasDynamicExports = true;
+            else names.add(stripQuotes(prop.name.getText(sf)));
+          }
+        }
+      } else {
+        hasDynamicExports = true;
+      }
+    } else if (ts.isPropertyAccessExpression(lhs) && isCjsObj(lhs.expression)) {
+      names.add(lhs.name.text);
+    } else if (ts.isElementAccessExpression(lhs) && isCjsObj(lhs.expression) && lhs.argumentExpression) {
+      const k = unwrapExprAll(lhs.argumentExpression);
+      if (ts.isStringLiteral(k) || ts.isNoSubstitutionTemplateLiteral(k)) names.add(k.text);
+      else hasDynamicExports = true;
+    }
+  };
+  for (const st of sf.statements) scanStmt(st, true);
+  return { moduleDefinedNames: [...names].sort(cmpStr), hasDynamicExports };
 }

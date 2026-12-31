@@ -10,7 +10,7 @@ import {
   isPlainObject,
   isStrictInt,
 } from "./contract.ts";
-import { matchGlob } from "./glob.ts";
+import { globHasTraversal, matchGlob, normGlobKey } from "./glob.ts";
 import { cmpStr } from "./graph.ts";
 import type { JsonObject, TruncatedScc } from "./ir.ts";
 import { checkLayers } from "./ratchet-layers.ts";
@@ -118,6 +118,25 @@ function checkLayerLocCaps(
   return errs;
 }
 
+const ENTRY_DOOR_WILDCARD_RE = /[*?[\]{}]/;
+
+function isNonConcreteEntryDoor(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    trimmed.startsWith("/") ||
+    trimmed.startsWith("\\") ||
+    trimmed.endsWith("/") ||
+    trimmed.endsWith("\\") ||
+    /^[A-Za-z]:/.test(trimmed) ||
+    globHasTraversal(trimmed) ||
+    ENTRY_DOOR_WILDCARD_RE.test(trimmed)
+  ) {
+    return true;
+  }
+  return !normGlobKey(trimmed);
+}
+
 function checkHooksHygieneAndCaps(
   oldData: JsonObject,
   newData: JsonObject,
@@ -152,15 +171,23 @@ function checkHooksHygieneAndCaps(
       (oldDb && Array.isArray(oldDb.forbid_write_only_fields_layers) && oldDb.forbid_write_only_fields_layers.length > 0),
   );
   if (hasEntryDoorGate) {
-    errs.push(
-      ...checkListBound(
-        "'entry_doors'",
-        Array.isArray(oldData.entry_doors) ? oldData.entry_doors : [],
-        newData.entry_doors,
-        cpath,
-        true,
-      ),
-    );
+    const oldStrictEntryDoors = oldHh?.strict_entry_doors === true;
+    const newStrictEntryDoors = newHh?.strict_entry_doors === true;
+    const oldEntryDoors = Array.isArray(oldData.entry_doors) ? oldData.entry_doors : [];
+    const isOneTimeStrictMigration = !oldStrictEntryDoors && newStrictEntryDoors && oldEntryDoors.length === 0;
+    if (isOneTimeStrictMigration) {
+      if (!Array.isArray(newData.entry_doors) || newData.entry_doors.length === 0 || newData.entry_doors.some((x) => typeof x !== "string")) {
+        errs.push(`${cpath}: 'entry_doors' must be a non-empty list of concrete repo-relative file paths when enabling hygiene.strict_entry_doors (contract weakening forbidden)`);
+      } else {
+        for (const g of newData.entry_doors as string[]) {
+          if (isNonConcreteEntryDoor(g)) {
+            errs.push(`${cpath}: 'entry_doors' entry '${g}' must be a concrete repo-relative file path without glob wildcards for one-time strict_entry_doors migration (contract weakening forbidden)`);
+          }
+        }
+      }
+    } else {
+      errs.push(...checkListBound("'entry_doors'", oldEntryDoors, newData.entry_doors, cpath, true));
+    }
   }
   if (oldHh && newHh) {
     const oldCaps = isPlainObject(oldHh.legacy_function_loc_caps) ? oldHh.legacy_function_loc_caps : {};

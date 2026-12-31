@@ -102,6 +102,7 @@ export interface FunctionFact {
   readonly isAccessor?: boolean;
   readonly untypedDictSlots: readonly string[];
   readonly tokenShingles: readonly string[];
+  readonly exactBodyHash?: string;
   readonly calls: readonly string[];
   readonly effects: readonly EffectTag[];
 }
@@ -191,6 +192,12 @@ export interface SysPathMutationFact {
 export interface HardcodedUserPathFact {
   readonly line: number;
   readonly sample: string;
+}
+
+export interface UndefinedNameFact {
+  readonly name: string;
+  readonly line: number;
+  readonly scope: string;
 }
 
 export interface UntypedAnyFact {
@@ -295,6 +302,10 @@ export interface FileInfo {
   readonly internalImportSpecs?: readonly string[];
   readonly defaultExportFn?: string;
   readonly localExportAliases?: Readonly<Record<string, string>>;
+  readonly undefinedNames?: readonly UndefinedNameFact[];
+  readonly moduleDefinedNames?: readonly string[];
+  readonly hasDynamicExports?: boolean;
+  readonly regexConstants?: readonly PublicConstantFact[];
 }
 
 export interface GraphIR {

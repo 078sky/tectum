@@ -1,9 +1,10 @@
 // @capability: engine.quality
 /** Data boundaries (incl. Single-Writer state), structural hygiene, broken calls, and structural dedup checks. */
 
+import fs from "node:fs";
 import path from "node:path";
 
-import { DEFAULT_SCAN_ROOTS, isPlainObject, isStrictInt, knownLayerIds } from "../core/contract.ts";
+import { collectExtraCoupledPaths, DEFAULT_SCAN_ROOTS, isPlainObject, isStrictInt, knownLayerIds, safeRepoBase } from "../core/contract.ts";
 import {
   detectDuplicateConstants,
   detectDuplicateFunctionNames,
@@ -232,6 +233,49 @@ export function checkHygieneAndFunctionCaps(
   }
 }
 
+const MAX_EXTRA_USER_PATH_BYTES = 2 * 1024 * 1024;
+const EXTRA_HARDCODED_USER_PATH_RE =
+  /(?:file:\/\/\/(?:Users\/(?!(?:foo|bar|user|test|example|demo|Shared)\/)|home\/(?!(?:project|node|app|user|foo|bar|test|example|demo|agent|op|runner|ubuntu)\/)|(?:mnt|root)\/)[^\s"')>]+|\/Users\/(?!(?:foo|bar|user|test|example|demo|Shared)\/)[A-Za-z0-9._-]+\/|\/home\/(?!(?:project|node|app|user|foo|bar|test|example|demo|agent|op|runner|ubuntu)\/)[A-Za-z0-9._-]+\/|[A-Za-z]:\\Users\\(?!(?:foo|bar|user|test|example|demo|runneradmin|Public|Default)\\)[A-Za-z0-9._-]+\\)/;
+
+function scanExtraCoupledUserPaths(
+  graph: GraphIR,
+  contract: JsonObject,
+  addV: (rule: string, detail: string) => void,
+): void {
+  const rootAbs = path.resolve(graph.repoRoot);
+  for (const rel of collectExtraCoupledPaths(rootAbs, contract)) {
+    if (Object.hasOwn(graph.files, rel) || isTestFilePath(rel)) continue;
+    const abs = safeRepoBase(rootAbs, rel);
+    if (!abs || !fs.existsSync(abs)) continue;
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(abs);
+    } catch {
+      // allow-swallow unreadable extra file skipped
+      continue;
+    }
+    if (!stat.isFile() || stat.size > MAX_EXTRA_USER_PATH_BYTES) continue;
+    let buf: Buffer;
+    try {
+      buf = fs.readFileSync(abs);
+    } catch {
+      // allow-swallow unreadable extra file skipped
+      continue;
+    }
+    if (buf.subarray(0, Math.min(buf.length, 8192)).includes(0)) continue;
+    const lines = buf.toString("utf-8").split(/\r?\n/);
+    for (let i = 0; i < lines.length; i += 1) {
+      const m = EXTRA_HARDCODED_USER_PATH_RE.exec(lines[i] ?? "");
+      if (m) {
+        addV(
+          "hardcoded_user_path",
+          `${rel}:${i + 1} hardcodes personal/ephemeral path '${m[0].trim().slice(0, 60)}' | FIX: Resolve path via CLI arg, env var, or repo-relative path.`,
+        );
+      }
+    }
+  }
+}
+
 export function checkStructuralHygiene(
   graph: GraphIR,
   contract: JsonObject,
@@ -361,6 +405,9 @@ export function checkStructuralHygiene(
     for (const [d, cnt] of [...dirCounts.entries()].sort((a, b) => cmpStr(a[0], b[0]))) {
       if (cnt > maxDirFiles) addV("dir_too_large", `directory '${d}' has ${cnt} direct source modules (limit ${maxDirFiles}) | FIX: Group modules into subdirectories.`);
     }
+  }
+  if (hh.forbid_hardcoded_user_paths === true) {
+    scanExtraCoupledUserPaths(graph, contract, addV);
   }
   if (hh.forbid_broken_calls === true) {
     const scanRoots = Array.isArray(contract.scan_roots)

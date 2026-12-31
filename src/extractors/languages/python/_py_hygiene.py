@@ -9,7 +9,8 @@ from typing import Any
 from _py_types import MATCH_CLS, TRY_TYPES, dotted_name, unparse_node, walk_shallow
 
 USER_PATH_RE = re.compile(
-    r"(?:/Users/(?!(?:foo|bar|user|test|example|demo|Shared)/)[A-Za-z0-9._-]+/"
+    r"(?:file:///(?:Users/(?!(?:foo|bar|user|test|example|demo|Shared)/)|home/(?!(?:project|node|app|user|foo|bar|test|example|demo|agent|op|runner|ubuntu)/)|(?:mnt|root)/)[^\s\"')>]+"
+    r"|/Users/(?!(?:foo|bar|user|test|example|demo|Shared)/)[A-Za-z0-9._-]+/"
     r"|/home/(?!(?:project|node|app|user|foo|bar|test|example|demo|agent|op|runner|ubuntu)/)[A-Za-z0-9._-]+/"
     r"|[A-Za-z]:\\Users\\(?!(?:foo|bar|user|test|example|demo|runneradmin|Public|Default)\\)[A-Za-z0-9._-]+\\)"
 )

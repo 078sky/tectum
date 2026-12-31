@@ -26,7 +26,7 @@ All schema validation is **fail-closed**: invalid types, unknown exception categ
 | `effects` | `EffectRule[]` | `[]` | No deletions or mutations; `forbidden_layers` non-shrinking | Bans specific imports or source regex patterns inside pure layers. |
 | `gateways` | `GatewayRule[]` | `[]` | No deletions or regex mutations; `owners` non-growing; `scopes` non-shrinking (partition-aware) | Single-gateway / approved-owner enforcement: restricts matching imports or source patterns in `scopes` to approved `owners` globs. |
 | `capabilities` | `Record<string, CapabilitySpec>` | `{}` | No deletions; `single_owner` & `owner_layer` locked | Declares architectural capability ownership IDs used by `@capability: <id>` tags. |
-| `entry_doors` | `string[]` | `[]` | Non-shrinking (also non-growing once `hygiene.strict_entry_doors`, `forbid_orphan_modules_layers`, `forbid_unused_exports_layers`, `forbid_unused_methods_layers`, `forbid_dead_default_flags_layers`, or `data_boundaries.forbid_write_only_fields_layers` is active) | File globs acting as reachability/exemption roots for wiring gates. When `contract.capabilities` is non-empty, each matched file must carry a valid `@capability: <id>` tag (`capability_missing`). A glob matching 0 files fails `entry_door_zero_match`. |
+| `entry_doors` | `string[]` | `[]` | Non-shrinking (also non-growing once `hygiene.strict_entry_doors`, `forbid_orphan_modules_layers`, `forbid_unused_exports_layers`, `forbid_unused_methods_layers`, `forbid_dead_default_flags_layers`, or `data_boundaries.forbid_write_only_fields_layers` is active, except for a one-time concrete repo-relative file-path population — no glob wildcards `*`, `?`, `[`, `]`, `{`, `}` — when transitioning `strict_entry_doors` from `false` to `true` from an empty `[]` list) | File globs acting as reachability/exemption roots for wiring gates. When `contract.capabilities` is non-empty, each matched file must carry a valid `@capability: <id>` tag (`capability_missing`). A glob matching 0 files fails `entry_door_zero_match`. |
 | `naming` | `NamingConfig` | `{}` | Lists/flags monotonic; `capability_id_regex` immutable | File, directory, function, docstring, capability-ID, and physical-unit naming rules. |
 | `public_api_boundary` | `PublicApiBoundary` | — | `module_root` immutable; types non-shrinking; globs non-growing (and cannot introduce non-empty `allowed_public_globs` once `hygiene.forbid_unused_exports_layers`, `forbid_unused_methods_layers`, or `data_boundaries.forbid_write_only_fields_layers` is active) | Restricts which files under a module root may expose public symbols and what types appear in their signatures. |
 | `extra_public_api_boundaries` | `PublicApiBoundary[]` | `[]` | Same per `module_root`; no deletions or duplicates of `public_api_boundary.module_root` (cannot add new entries with non-empty `allowed_public_globs` once `hygiene.forbid_unused_exports_layers`, `forbid_unused_methods_layers`, or `data_boundaries.forbid_write_only_fields_layers` is active) | Additional `public_api_boundary` entries for multi-package repos (unique `module_root` per entry). |
@@ -189,7 +189,7 @@ Array of regex guardrails over arbitrary repo files:
 | `min_type_fields` | `integer > 0` | `3` | — | Minimum fields for type-duplicate comparison. |
 | `min_type_similarity` | `number ∈ (0, 1]` | `0.7` | — | Minimum field/method overlap similarity threshold. |
 | `min_type_compat` | `number ∈ (0, 1]` | `0.75` | — | Minimum field-type compatibility ratio. |
-| `forbid_function_clones` | `boolean` | `false` (`true` in `init`) | `function_clone` | Detects copy-pasted functions via token-shingle multiset Jaccard similarity. |
+| `forbid_function_clones` | `boolean` | `false` (`true` in `init`) | `function_clone` | Detects copy-pasted functions via token-shingle multiset Jaccard similarity (`>= min_clone_loc`) plus exact normalized body-hash duplicates for short functions (`>= 6` effective LOC, `>= 3` body statements). |
 | `min_clone_loc` | `integer > 0` | `15` | — | Minimum effective function LOC for clone detection. |
 | `min_clone_shingles` | `integer > 0` | `25` | — | Minimum token shingles required before comparing two functions. |
 | `min_clone_jaccard` | `number ∈ (0, 1]` | `0.45` (`0.65` in `init`, `0.55` in `--strict`) | — | Minimum Jaccard similarity to report a clone. |
@@ -217,8 +217,10 @@ Array of regex guardrails over arbitrary repo files:
 | `forbid_missing_context_manager` | `boolean` | `false` | `missing_context_manager`, `unclosed_resource` | Flags resource-acquiring classes without cleanup and unclosed resources in non-test files. |
 | `forbid_private_imports` | `boolean` | `false` | `private_import` | Flags imports of `_private` symbols in non-test files. |
 | `forbid_sys_path_mutation` | `boolean` | `false` | `sys_path_mutation` | Flags `sys.path` mutations in non-test Python files. |
-| `forbid_hardcoded_user_paths` | `boolean` | `false` (`true` in `init`) | `hardcoded_user_path` | Flags hardcoded `/Users/<name>/`, `/home/<name>/`, or `C:\Users\<name>\` paths in non-test files. |
+| `forbid_hardcoded_user_paths` | `boolean` | `false` (`true` in `init`) | `hardcoded_user_path` | Flags hardcoded `/Users/<name>/`, `/home/<name>/`, `C:\Users\<name>\`, or `file:///(Users\|home\|mnt\|root)/...` paths in non-test source files and non-code files matched by `coupled_extra_globs`. |
 | `forbid_broken_calls` | `boolean` | `false` (`true` in `init` for Python) | `broken_call` | Cross-file Python keyword-argument and fixed-tuple-unpacking validation. |
+| `forbid_undefined_names` | `boolean` | `false` (`true` in `init --strict`) | `undefined_name` | Static Python lexical-scope check catching unbound `Name` references in non-test files (skips annotations, `if TYPE_CHECKING:`, and `from ... import *` modules). |
+| `forbid_broken_imports` | `boolean` | `false` (`true` in `init --strict`) | `broken_import` | Cross-file Python and TypeScript check across both production and test files catching imports of missing symbols from internal scanned modules (skips dynamic-export modules). |
 | `forbid_empty_layers` | `boolean` | `false` | `layer_zero_match` | Fails if any declared layer matches 0 scanned files. |
 | `forbid_missing_literal_layer_globs` | `boolean` | `false` | `layer_glob_zero_match` | Fails if any non-wildcard literal glob in `layers[].globs` matches 0 files. |
 | `forbid_stored_static_var_layers` | `string[]` | `[]` | `stored_static_var` | Layer IDs forbidding mutable static/file-scope stored properties. |
@@ -270,6 +272,8 @@ Each key holds an array of grandfathered exception objects. Unknown categories f
 | `unused_exports` | `{ "file": "src/a.py", "symbol": "legacy_fn" }` (grandfathered unused public function under `hygiene.forbid_unused_exports_layers`) |
 | `unused_methods` | `{ "file": "src/a.py", "symbol": "Service.legacy_method" }` (grandfathered unused public class method under `hygiene.forbid_unused_methods_layers`) |
 | `dead_default_flags` | `{ "file": "src/a.py", "symbol": "run_task", "param": "enable_v2" }` (grandfathered dead default-false flag under `hygiene.forbid_dead_default_flags_layers`) |
+| `undefined_names` | `{ "file": "src/a.py", "symbol": "logger" }` (grandfathered undefined Python name under `hygiene.forbid_undefined_names`) |
+| `broken_imports` | `{ "file": "tests/test_a.py", "symbol": "removed_fn" }` (grandfathered broken symbol import under `hygiene.forbid_broken_imports`) |
 
 ---
 
@@ -367,6 +371,8 @@ In addition to blocking violations, `tectum check` and `tectum init` emit non-bl
 |---|---|---|
 | `competing_entrypoints` | Two unimported entrypoint candidates share `>= 2` downstream production modules and are not both explicitly declared in `contract.entry_doors`. | Inspect both with `tectum flow <a> <b>`. If **both** are active products/CLIs, register both in `contract.entry_doors` (and enable `hygiene.strict_entry_doors: true`). If one is superseded/legacy, merge any needed logic into the canonical entrypoint and delete or archive the duplicate. |
 | `scattered_external_import` | An external non-stdlib dependency is imported directly in `>= 4` production files across `>= 2` layers and is not yet governed by any `gateways` or `effects` rule. | Avoid adding new direct imports in additional layers. Route usage through a single adapter module and add a `contract.gateways` rule with `owners` pointing to that adapter. |
+| `diverging_regex_constant` | Two or more production files define module-level regex constants (public or private/unexported) sharing the same semantic `*_<STEM>_RE` / `_REGEX` / `_PATTERN` suffix with different pattern values. | Consolidate onto one canonical regex constant or verify the divergence is intentional. |
+| `untestable_layer` | A production layer is not listed in any test layer's `allow` array in `contract.layers`. | Add the missing production layer ID to the test layer's `allow` list so tests can statically import it. |
 
 `tectum init` embeds this protocol directly into `AGENTS.md` (Rule 4) so coding agents act on advisories rather than ignoring them.
 

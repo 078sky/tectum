@@ -375,6 +375,8 @@ function defaultContractForLanguages(
             forbid_silent_except: true,
             forbid_empty_layers: true,
             forbid_unscanned_source_dirs: true,
+            forbid_undefined_names: true,
+            forbid_broken_imports: true,
             ...(singleRoot
               ? {
                   forbid_inline_imports_layers: ["L0_Models", "L0_Core"],
@@ -397,21 +399,10 @@ function defaultContractForLanguages(
       check_command: "tectum check",
     },
     exceptions: {
-      layer_edges: [],
-      cycles: [],
-      effects: [],
-      naming: [],
-      type_duplicates: [],
-      function_clones: [],
-      duplicate_constants: [],
-      duplicate_function_names: [],
-      single_writer: [],
-      write_only_state: [],
-      write_only_fields: [],
-      orphan_modules: [],
-      unused_exports: [],
-      unused_methods: [],
-      dead_default_flags: [],
+      layer_edges: [], cycles: [], effects: [], naming: [],
+      type_duplicates: [], function_clones: [], duplicate_constants: [], duplicate_function_names: [],
+      single_writer: [], write_only_state: [], write_only_fields: [], orphan_modules: [],
+      unused_exports: [], unused_methods: [], dead_default_flags: [], undefined_names: [], broken_imports: [],
     },
   };
 }

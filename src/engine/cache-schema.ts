@@ -54,11 +54,38 @@ function isValidFileInfo(val: unknown): val is FileInfo {
     !isOptionalStringArray(val.mainGuardMemberRefs) ||
     !isOptionalStringArray(val.serializerScopes) ||
     !isOptionalStringArray(val.internalImportSpecs) ||
+    !isOptionalStringArray(val.moduleDefinedNames) ||
     !isOptionalStringListRecord(val.fnLocalRefs) ||
     !isOptionalStringListRecord(val.fnNonCallRefs) ||
     !isOptionalStringListRecord(val.fnMemberRefs) ||
     !isOptionalStringListRecord(val.fnSubscriptKeys) ||
     !isOptionalStringListRecord(val.fnTypeRefs)
+  ) {
+    return false;
+  }
+  if (val.hasDynamicExports !== undefined && typeof val.hasDynamicExports !== "boolean") {
+    return false;
+  }
+  if (
+    val.undefinedNames !== undefined &&
+    (!Array.isArray(val.undefinedNames) ||
+      val.undefinedNames.some(
+        (x) => !isPlainObject(x) || typeof x.name !== "string" || typeof x.line !== "number" || typeof x.scope !== "string",
+      ))
+  ) {
+    return false;
+  }
+  if (
+    val.regexConstants !== undefined &&
+    (!Array.isArray(val.regexConstants) ||
+      val.regexConstants.some(
+        (x) =>
+          !isPlainObject(x) ||
+          typeof x.name !== "string" ||
+          typeof x.value !== "string" ||
+          typeof x.valueHash !== "string" ||
+          typeof x.line !== "number",
+      ))
   ) {
     return false;
   }

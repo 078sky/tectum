@@ -12,6 +12,7 @@ import {
   buildPublicApiAllowedPredicate,
   collectStrictLibraryLayers,
   getEntryDoorGlobs,
+  hasExecutableBarrelBody,
   isBarrelFile,
   isLineInSpans,
   isNonEntryLibraryFile,
@@ -92,7 +93,7 @@ function resolveSymbolTargets(
     if (fnSig) return [{ file: fnSig.file, name: fnSig.name }];
     const localNm = resolveLocalExportTarget(graph, file, sym);
     if (
-      info.functions.some((f) => f.topLevel && f.owner === null && f.name === localNm) ||
+      info.functions.some((f) => (f.topLevel && f.owner === null ? f.name === localNm : `${f.owner}.${f.name}` === localNm)) ||
       info.types.some((t) => t.topLevel && !t.local && (t.name === localNm || t.simpleName === localNm))
     ) {
       return [{ file, name: localNm }];
@@ -279,13 +280,17 @@ function seedLiveScopes(
       !info.layer ||
       !checkedLayers.has(info.layer);
     if (isRoot) { rootFiles.add(rel); reachSeeds.add(rel); }
-    else if (!strictEntryDoors && !isBarrelFile(rel)) {
+    else if (!strictEntryDoors && (!isBarrelFile(rel) || hasExecutableBarrelBody(info))) {
       const hasMain = info.functions.some((f) => f.topLevel && f.owner === null && f.name === "main");
       if (nonMainDoorFiles.has(rel) || info.doors.length > 0 || hasMain) reachSeeds.add(rel);
     }
   }
   if (!strictEntryDoors && entryDoors.length === 0 && reachSeeds.size === 0) {
-    for (const rel of allFiles) if (!isTestOnly(rel) && !isBarrelFile(rel)) reachSeeds.add(rel);
+    for (const rel of allFiles) {
+      if (!isTestOnly(rel) && (!isBarrelFile(rel) || hasExecutableBarrelBody(ownGet(state.graph.files, rel)))) {
+        reachSeeds.add(rel);
+      }
+    }
   }
   const reachableFiles = computeReachableProdFiles(state.graph, reachSeeds, isTestOnly);
 
@@ -296,7 +301,7 @@ function seedLiveScopes(
     const isNonEntryLib = isNonEntryLibraryFile(rel, state.graph, entryDoors, strictLibLayers);
     const isMainSeedLive = !strictEntryDoors || !isNonEntryLib;
 
-    if (isBarrelFile(rel)) {
+    if (isBarrelFile(rel) && !hasExecutableBarrelBody(info)) {
       if (isRoot) {
         state.markScopeLive(rel, "<module>");
         activateTopImports(state, rel, info);
@@ -379,7 +384,12 @@ function propagateLiveScopes(state: ReachState): void {
       if (ce.toFile === srcFile && ce.toFn === srcScope) continue;
       if (ce.toFn === "*") state.activateAllPublic(ce.toFile);
       else if (isBarrelFile(ce.toFile)) {
-        for (const h of resolveSymbolTargets(graph, ce.toFile, ce.toFn, scanRoots)) state.activateSymbol(h.file, h.name);
+        const hits = resolveSymbolTargets(graph, ce.toFile, ce.toFn, scanRoots);
+        if (hits.length > 0) {
+          for (const h of hits) state.activateSymbol(h.file, h.name);
+        } else if (hasExecutableBarrelBody(ownGet(graph.files, ce.toFile))) {
+          state.activateSymbol(ce.toFile, ce.toFn);
+        }
       } else {
         state.activateSymbol(ce.toFile, ce.toFn);
       }

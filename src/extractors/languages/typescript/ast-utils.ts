@@ -184,6 +184,21 @@ export function isAnyTypeNode(tn: ts.TypeNode | undefined): boolean {
   return false;
 }
 
+export function isRegexConstExpr(expr: ts.Expression): boolean {
+  const u = unwrapExprAll(expr);
+  if (ts.isRegularExpressionLiteral(u)) return true;
+  if (
+    (ts.isNewExpression(u) || ts.isCallExpression(u)) &&
+    ts.isIdentifier(u.expression) &&
+    u.expression.text === "RegExp" &&
+    (u.arguments?.length ?? 0) >= 1
+  ) {
+    const a0 = unwrapExprAll(u.arguments![0]!);
+    return ts.isStringLiteral(a0) || ts.isNoSubstitutionTemplateLiteral(a0);
+  }
+  return false;
+}
+
 export function isLiteralConstExpr(expr: ts.Expression): boolean {
   const u = unwrapExprAll(expr);
   if (
@@ -196,6 +211,7 @@ export function isLiteralConstExpr(expr: ts.Expression): boolean {
   ) {
     return true;
   }
+  if (isRegexConstExpr(u)) return true;
   if (ts.isPrefixUnaryExpression(u) && (u.operator === ts.SyntaxKind.MinusToken || u.operator === ts.SyntaxKind.PlusToken)) {
     return ts.isNumericLiteral(u.operand);
   }
@@ -229,6 +245,22 @@ export function isMemberPrivate(mem: ts.Node, name: string): boolean {
     name.startsWith("#") ||
     (name.startsWith("_") && !name.startsWith("__@"))
   );
+}
+
+export function computeTsExactBodyHash(body: ts.ConciseBody, sf: ts.SourceFile): string | undefined {
+  const text = body.getText(sf);
+  if (!text) return undefined;
+  const scanner = ts.createScanner(ts.ScriptTarget.ESNext, true, sf.languageVariant, text);
+  const toks: string[] = [];
+  for (let tok = scanner.scan(); tok !== ts.SyntaxKind.EndOfFileToken; tok = scanner.scan()) {
+    if (tok === ts.SyntaxKind.StringLiteral || tok === ts.SyntaxKind.NoSubstitutionTemplateLiteral) {
+      toks.push(`STR:${scanner.getTokenValue()}`);
+    } else {
+      toks.push(`${tok}:${scanner.getTokenText()}`);
+    }
+  }
+  if (toks.length === 0) return undefined;
+  return crypto.createHash("sha256").update(toks.join("\0")).digest("hex").slice(0, 24);
 }
 
 export function astShingles(body: ts.Node, sf: ts.SourceFile, k = 5): string[] {

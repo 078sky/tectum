@@ -9,26 +9,14 @@ from typing import Any
 from _py_calls import SAFE_SIG_DECS, collect_fn_sigs_and_calls
 from _py_dataflow import collect_local_states, collect_py_dataflow
 from _py_hygiene import body_stmts, collect_hygiene, detect_fn_effects, extract_dynamic_imports, is_broad_handler, max_nesting, silent_body_label
+from _py_scopes import collect_module_defined_names, collect_undefined_names, compute_exact_body_hash
 from _py_strip import compute_shingles, count_loc, strip_bom, strip_py
 from _py_types import (
-    MATCH_CLS,
-    TRY_TYPES,
-    TYPE_ALIAS_CLS,
-    UPPER_RE,
-    doc_summary,
-    dotted_name,
-    extract_dataclass_info,
-    extract_pydantic_frozen,
-    extract_static_all,
-    format_type_params,
-    is_classvar_ann,
-    is_literal_const,
-    is_main_guard,
-    is_mutable_expr,
-    is_overload_fn,
-    is_type_checking_guard,
-    is_untyped_dict,
-    unparse_node,
+    MATCH_CLS, TRY_TYPES, TYPE_ALIAS_CLS, UPPER_ANY_RE, UPPER_RE,
+    doc_summary, dotted_name, extract_dataclass_info, extract_pydantic_frozen,
+    extract_static_all, format_type_params, is_classvar_ann, is_literal_const,
+    is_main_guard, is_mutable_expr, is_overload_fn, is_regex_compile_call,
+    is_type_checking_guard, is_untyped_dict, make_empty_file_info, unparse_node,
 )
 
 CAP_RE = re.compile(r"@capability:\s*([A-Za-z0-9._-]+)")
@@ -39,25 +27,11 @@ CLI_DECS = frozenset({"command", "group"})
 GPU_JIT_DECS = frozenset({"jit", "njit", "autotune", "heuristics", "kernel"})
 
 
-def make_empty_file_info(rel_path: str, loc: int, parse_error: str | None, keep_stripped: bool, stripped: str = "") -> dict[str, Any]:
-    info: dict[str, Any] = {
-        "path": rel_path, "language": "python", "layer": None, "module": None, "packageName": None,
-        "loc": loc, "parseError": parse_error, "capabilities": [], "coupled": [],
-        "imports": [], "types": [], "typeStoredProps": [], "publicDecls": [], "functions": [],
-        "silentExcepts": [], "inlineImports": [], "publicConstants": [], "highEntropyConstants": [],
-        "fnSigs": {}, "callSites": [], "missingCtxManagers": [], "unclosedResources": [],
-        "privateImports": [], "sysPathMutations": [], "hardcodedUserPaths": [], "untypedAnyUsages": [],
-        "doors": [], "localStates": [],
-    }
-    if keep_stripped:
-        info["stripped"] = stripped
-    return info
-
-
 # COUPLED: test.path-match keep aligned with isTestFilePath in src/core/glob.ts
 _TEST_PATH_RE = re.compile(
     r"(?:^|/)(?:__tests__|tests?|__mocks__|__fixtures__)/|(?:^|/)(?:test_[^/]+\.py|conftest\.py)$|(?:_test|_selftest)\.py$"
 )
+_REGEX_NAME_RE = re.compile(r"_(?:RE|REGEX|PATTERN)$")
 _PUBLIC_DUNDERS = frozenset({"__init__", "__call__", "__new__"})
 
 
@@ -77,6 +51,7 @@ class _FileParser:
         self.funcs: list[dict[str, Any]] = []
         self.silent_ex: list[dict[str, Any]] = []
         self.pub_consts: list[dict[str, Any]] = []
+        self.regex_consts: list[dict[str, Any]] = []
         self.hi_consts: list[dict[str, Any]] = []
         self.doors: list[dict[str, Any]] = []
         self.tc_names: set[str] = set()
@@ -288,6 +263,7 @@ class _FileParser:
         mnest = max_nesting(fn)
         bstmts = body_stmts(fn.body)
         shingles = [] if bstmts < 3 else compute_shingles(self.norm_toks, fn.lineno, el, tok_lines=self.tok_lines)
+        exact_hash = compute_exact_body_hash(fn) if (floc >= 6 and bstmts >= 3) else None
         fn_rec: dict[str, Any] = {
             "name": fn.name, "owner": owner, "ownerPublic": owner_pub, "topLevel": top_level, "access": access,
             "kind": "method" if owner else "function", "sig": short_sig, "paramTypes": ptypes, "returnType": ret,
@@ -296,6 +272,8 @@ class _FileParser:
             "maxNesting": mnest, "gpuJit": bool(dec_names & GPU_JIT_DECS), "untypedDictSlots": untyped,
             "tokenShingles": shingles, "calls": calls, "effects": effects,
         }
+        if exact_hash:
+            fn_rec["exactBodyHash"] = exact_hash
         method_safe_decs = SAFE_SIG_DECS - {"property"}
         if (top_level and (dec_names - SAFE_SIG_DECS)) or (not top_level and (dec_names - method_safe_decs)):
             fn_rec["hasCustomDecorator"] = True
@@ -403,6 +381,9 @@ class _FileParser:
                     if is_pub:
                         self.pub_decls.append({"kind": "type", "name": vnm, "sig": f"type {vnm} = {rhs}", "access": "public", "enclosingNonPublic": False, "line": st.lineno})
                     continue
+                if UPPER_ANY_RE.match(vnm) and (is_regex_compile_call(val) or (_REGEX_NAME_RE.search(vnm) and isinstance(val, ast.Constant) and isinstance(val.value, str))):
+                    raw_rx = unparse_node(val)
+                    self.regex_consts.append({"name": vnm, "value": raw_rx, "valueHash": raw_rx, "line": st.lineno})
                 if UPPER_RE.match(vnm) and is_literal_const(val):
                     raw_v = unparse_node(val)
                     if is_pub:
@@ -511,10 +492,16 @@ def parse_py_file(src: str, rel_path: str, keep_stripped: bool) -> dict[str, Any
         call_info: dict[str, Any] = {"fnSigs": {}, "callSites": []}
         local_states, state_candidates = [], []
         priv_imps, sys_path, user_paths, miss_ctx, unclosed = [], [], [], [], []
+        undef_names: list[dict[str, Any]] = []
     else:
         call_info = collect_fn_sigs_and_calls(tree)
         local_states, state_candidates = collect_local_states(tree, rel_path, parser.mod_state_names)
         priv_imps, sys_path, user_paths, miss_ctx, unclosed = collect_hygiene(tree)
+        undef_names = collect_undefined_names(tree)
+    mod_defined_names, has_dyn_exports = collect_module_defined_names(
+        tree,
+        parser.all_exports if (parser.has_static_all and not parser.all_is_dynamic) else set(),
+    )
     py_calls, py_state_refs = collect_py_dataflow(tree, parser.imports, is_test=is_test)
 
     base.update({
@@ -537,4 +524,11 @@ def parse_py_file(src: str, rel_path: str, keep_stripped: bool) -> dict[str, Any
             base[ref_key] = vals
     if parser.has_static_all and not parser.all_is_dynamic:
         base["explicitAll"] = sorted(parser.all_exports)
+    if undef_names:
+        base["undefinedNames"] = undef_names
+    base["moduleDefinedNames"] = mod_defined_names
+    if has_dyn_exports:
+        base["hasDynamicExports"] = True
+    if parser.regex_consts:
+        base["regexConstants"] = parser.regex_consts
     return base

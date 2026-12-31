@@ -33,7 +33,7 @@ import type { LanguageExtractor } from "../extractors/protocol.ts";
 import { extractorByExtension, extractorsForContract } from "../extractors/registry.ts";
 import { isValidCachedGraph } from "./cache-schema.ts";
 
-const CACHE_VERSION = 12;
+const CACHE_VERSION = 14;
 
 function ownGet<T>(rec: Readonly<Record<string, T>>, key: string): T | undefined {
   return Object.hasOwn(rec, key) ? rec[key] : undefined;

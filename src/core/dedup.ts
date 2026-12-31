@@ -107,6 +107,62 @@ function collectCloneCandidates(funcs: readonly FuncBag[]): [number, number][] {
   return candPairs.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
 }
 
+function collectExactShortClones(
+  files: Readonly<Record<string, FileInfo>>,
+  seenDups: Set<string>,
+  reportedPairs: ReadonlySet<string>,
+): ShingleCloneMatch[] {
+  interface ExactEntry {
+    readonly rel: string;
+    readonly line: number;
+    readonly endLine: number;
+    readonly name: string;
+    readonly loc: number;
+  }
+  const byHash = new Map<string, ExactEntry[]>();
+  for (const rel of Object.keys(files).sort(cmpStr)) {
+    if (isTestFilePath(rel)) continue;
+    const info = files[rel]!;
+    const overrideClasses = new Set<string>();
+    for (const t of info.types) {
+      if (t.kind !== "class" || t.local) continue;
+      if (t.bases.some((b) => { const nb = normalizeBaseName(b); return nb.length > 0 && !TRIVIAL_BASES.has(nb); })) {
+        overrideClasses.add(t.name);
+      }
+    }
+    for (const fn of info.functions) {
+      if (!fn.exactBodyHash || fn.effectiveLoc < 6 || (fn.bodyStmts ?? 0) < 3) continue;
+      if ((fn.name.startsWith("__") && fn.name.endsWith("__")) || fn.name === "constructor") continue;
+      if (fn.owner && overrideClasses.has(fn.owner)) continue;
+      const key = `${info.language}\0${fn.exactBodyHash}`;
+      const list = byHash.get(key) ?? [];
+      list.push({ rel, line: fn.line, endLine: fn.endLine, name: fn.name, loc: fn.loc });
+      byHash.set(key, list);
+    }
+  }
+  const out: ShingleCloneMatch[] = [];
+  for (const group of byHash.values()) {
+    if (group.length < 2) continue;
+    group.sort((a, b) => cmpStr(a.rel, b.rel) || a.line - b.line || cmpStr(a.name, b.name));
+    const anchor = group[0]!;
+    for (let i = 1; i < group.length; i++) {
+      const dup = group[i]!;
+      if (anchor.rel === dup.rel && !(anchor.endLine < dup.line || dup.endLine < anchor.line)) continue;
+      const pairKey = [`${anchor.rel}:${anchor.line}`, `${dup.rel}:${dup.line}`].sort(cmpStr).join("\0");
+      const dk = `${dup.rel}:${dup.line}:${dup.name}`;
+      if (reportedPairs.has(pairKey) || seenDups.has(dk)) continue;
+      seenDups.add(dk);
+      out.push({
+        jaccard: 1,
+        sharedShingles: Math.max(anchor.loc, dup.loc),
+        fileA: anchor.rel, lineA: anchor.line, nameA: anchor.name, locA: anchor.loc,
+        fileB: dup.rel, lineB: dup.line, nameB: dup.name, locB: dup.loc,
+      });
+    }
+  }
+  return out;
+}
+
 export function detectShingleClones(
   files: Readonly<Record<string, FileInfo>>,
   opts: { readonly minLoc?: number; readonly minShingles?: number; readonly minJaccard?: number } = {},
@@ -186,14 +242,17 @@ export function detectShingleClones(
       cmpStr(a.match.fileB, b.match.fileB) || a.match.lineB - b.match.lineB,
   );
   const seenDups = new Set<string>();
+  const reportedPairs = new Set<string>();
   const clones: ShingleCloneMatch[] = [];
   for (const item of rawClones) {
     const dk = `${item.match.fileB}:${item.match.lineB}:${item.match.nameB}`;
     if (!seenDups.has(dk)) {
       seenDups.add(dk);
+      reportedPairs.add([`${item.match.fileA}:${item.match.lineA}`, `${item.match.fileB}:${item.match.lineB}`].sort(cmpStr).join("\0"));
       clones.push(item.match);
     }
   }
+  clones.push(...collectExactShortClones(files, seenDups, reportedPairs));
   return clones.sort(
     (a, b) => b.jaccard - a.jaccard || b.sharedShingles - a.sharedShingles || cmpStr(a.fileA, b.fileA) ||
       a.lineA - b.lineA || cmpStr(a.fileB, b.fileB) || a.lineB - b.lineB,

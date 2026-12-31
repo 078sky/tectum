@@ -60,6 +60,7 @@ export const SECTION_SPECS: Readonly<Record<string, SectionSpec>> = {
       "forbid_broken_calls", "forbid_missing_context_manager", "forbid_private_imports",
       "forbid_sys_path_mutation", "forbid_hardcoded_user_paths",
       "strict_entry_doors", "forbid_unscanned_source_dirs",
+      "forbid_undefined_names", "forbid_broken_imports",
     ],
     maxNums: ["max_function_loc", "max_file_loc", "max_dir_files", "max_function_params", "max_nesting_depth"],
   },
@@ -126,7 +127,15 @@ function excKey(kind: string, entry: unknown): string {
     return `${strictStr(entry.name ?? entry.state ?? "")}\0${strictStr(entry.file ?? "")}`;
   }
   if (kind === "orphan_modules") return strictStr(entry.file ?? "");
-  if (kind === "unused_exports" || kind === "unused_methods" || kind === "write_only_fields") return `${strictStr(entry.file ?? "")}\0${strictStr(entry.symbol ?? "")}`;
+  if (
+    kind === "unused_exports" ||
+    kind === "unused_methods" ||
+    kind === "write_only_fields" ||
+    kind === "undefined_names" ||
+    kind === "broken_imports"
+  ) {
+    return `${strictStr(entry.file ?? "")}\0${strictStr(entry.symbol ?? "")}`;
+  }
   if (kind === "dead_default_flags") return `${strictStr(entry.file ?? "")}\0${strictStr(entry.symbol ?? "")}\0${strictStr(entry.param ?? "")}`;
   return sortedJson(entry);
 }

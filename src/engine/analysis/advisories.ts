@@ -1,4 +1,4 @@
-/** Non-blocking architectural advisories: competing entrypoints and scattered external imports. */
+/** Non-blocking architectural advisories: competing entrypoints, scattered external imports, diverging regex constants, and untestable layers. */
 
 import { DEFAULT_SCAN_ROOTS, isPlainObject } from "../../core/contract.ts";
 import { isTestFilePath, matchGlob } from "../../core/glob.ts";
@@ -185,6 +185,102 @@ function detectScatteredExternalImports(
   }));
 }
 
+const REGEX_CONST_SUFFIX_RE = /(?:^|_)([A-Z0-9]+)_(?:RE|REGEX|PATTERN)$/;
+const GENERIC_REGEX_STEMS = new Set([
+  "RAW", "LINE", "TEXT", "WORD", "NUM", "WS", "DEFAULT", "BASE", "TEST", "VALID", "BAD",
+  "STR", "NAME", "KEY", "VAL", "VALUE", "ITEM", "CHAR", "SPACE", "EMPTY", "MATCH", "SPLIT",
+  "ID", "LABEL", "ANCHOR", "URL", "PATH", "CODE", "TAG", "HEADER", "DATE", "TITLE", "SECTION", "PATTERN",
+]);
+
+function detectDivergingRegexConstants(
+  graph: GraphIR,
+  isTestOnly: (rel: string) => boolean,
+): CheckAdvisory[] {
+  interface RegexEntry {
+    readonly file: string;
+    readonly line: number;
+    readonly name: string;
+    readonly valueHash: string;
+  }
+  const bySuffix = new Map<string, RegexEntry[]>();
+  for (const rel of Object.keys(graph.files).sort(cmpStr)) {
+    if (isTestOnly(rel)) continue;
+    const info = ownGet(graph.files, rel)!;
+    const consts = info.regexConstants ?? info.publicConstants;
+    for (const c of consts) {
+      const cleaned = c.name.replace(/^_+/, "");
+      const m = REGEX_CONST_SUFFIX_RE.exec(cleaned);
+      if (!m) continue;
+      const stem = m[1]!;
+      if (stem.length < 2 || /^\d+$/.test(stem) || GENERIC_REGEX_STEMS.has(stem)) continue;
+      const suffix = `${stem}_RE`;
+      const langKey = `${info.language}\0${suffix}`;
+      const bucket = bySuffix.get(langKey) ?? [];
+      bucket.push({ file: rel, line: c.line, name: c.name, valueHash: c.valueHash });
+      bySuffix.set(langKey, bucket);
+    }
+  }
+  const diverging: { readonly suffix: string; readonly fileCount: number; readonly entries: RegexEntry[] }[] = [];
+  for (const [langKey, entries] of bySuffix) {
+    const suffix = langKey.slice(langKey.indexOf("\0") + 1);
+    const files = new Set(entries.map((e) => e.file));
+    const hashes = new Set(entries.map((e) => e.valueHash));
+    if (files.size >= 2 && hashes.size >= 2) {
+      diverging.push({ suffix, fileCount: files.size, entries });
+    }
+  }
+  diverging.sort((a, b) => b.fileCount - a.fileCount || cmpStr(a.suffix, b.suffix));
+  return diverging.slice(0, 5).map(({ suffix, entries }) => {
+    const preview =
+      entries.slice(0, 4).map((e) => `${e.file}:${e.line} '${e.name}'`).join(", ") +
+      (entries.length > 4 ? `, ... (+${entries.length - 4})` : "");
+    return {
+      kind: "diverging_regex_constant",
+      detail: `Diverging regex constants for '*_${suffix}': ${preview} have different patterns | ACTION: Consolidate onto one canonical regex constant or verify the divergence is intentional.`,
+    };
+  });
+}
+
+function isTestLayerGlob(raw: string): boolean {
+  const g = raw.trim().replaceAll("\\", "/").replace(/^(?:\.\/)+/, "");
+  if (!g) return false;
+  if (/^(?:tests?|__tests__)(?:\/|$)|^test_/i.test(g)) return true;
+  if (/(?:^|\/)(?:tests?|__tests__)\//i.test(g)) return true;
+  const sample = g.replace(/\.\*$/, ".ts").replaceAll("**", "pkg").replaceAll("*", "sample");
+  return isTestFilePath(sample) || isTestFilePath(`${sample}.ts`) || isTestFilePath(`${sample}.py`);
+}
+
+function detectUntestableLayers(contract: JsonObject): CheckAdvisory[] {
+  if (!Array.isArray(contract.layers)) return [];
+  const testLayers: { readonly id: string; readonly allow: ReadonlySet<string> }[] = [];
+  const prodLayerIds: string[] = [];
+  for (const layer of contract.layers) {
+    if (!isPlainObject(layer) || typeof layer.id !== "string" || !layer.id.trim() || !Array.isArray(layer.globs)) continue;
+    const globs = layer.globs.filter((g): g is string => typeof g === "string" && g.trim().length > 0);
+    if (globs.length === 0) continue;
+    const allow = new Set(Array.isArray(layer.allow) ? layer.allow.filter((a): a is string => typeof a === "string") : []);
+    if (globs.every(isTestLayerGlob)) {
+      testLayers.push({ id: layer.id, allow });
+    } else {
+      prodLayerIds.push(layer.id);
+    }
+  }
+  if (testLayers.length === 0 || prodLayerIds.length === 0) return [];
+  const allowedByAnyTest = new Set<string>();
+  for (const tl of testLayers) for (const lid of tl.allow) allowedByAnyTest.add(lid);
+  const testLayerId = testLayers[0]!.id;
+  const out: CheckAdvisory[] = [];
+  for (const lid of prodLayerIds) {
+    if (!allowedByAnyTest.has(lid)) {
+      out.push({
+        kind: "untestable_layer",
+        detail: `Untestable layer '${lid}': not allowed in test layer '${testLayerId}' | ACTION: Add '${lid}' to '${testLayerId}.allow' in .tectum/contract.json so tests can statically import it.`,
+      });
+    }
+  }
+  return out;
+}
+
 export function computeAdvisories(
   graph: GraphIR,
   contract: JsonObject,
@@ -194,5 +290,7 @@ export function computeAdvisories(
   return [
     ...detectCompetingEntrypoints(graph, contract, isTestOnly),
     ...detectScatteredExternalImports(graph, contract, isTestOnly),
+    ...detectDivergingRegexConstants(graph, isTestOnly),
+    ...detectUntestableLayers(contract),
   ];
 }

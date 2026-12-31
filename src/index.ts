@@ -57,6 +57,7 @@ export {
   type SysPathMutationFact,
   type TypeFact,
   type UnclosedResourceFact,
+  type UndefinedNameFact,
   type UntypedAnyFact,
   type Violation,
 } from "./core/ir.ts";

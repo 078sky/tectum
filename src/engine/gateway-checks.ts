@@ -5,7 +5,7 @@ import path from "node:path";
 import { isForbiddenIdentifier, isPlainObject, knownLayerIds } from "../core/contract.ts";
 import { globHasTraversal, isTestFilePath, matchGlob, normalizeBoundaryRoot } from "../core/glob.ts";
 import { cmpStr } from "../core/graph.ts";
-import type { DependencyEdge, GraphIR, JsonObject } from "../core/ir.ts";
+import type { DependencyEdge, FileInfo, GraphIR, JsonObject } from "../core/ir.ts";
 import { reportScopedFileMatch, validateScopedRuleExceptions } from "./gate-checks.ts";
 
 const TS_BARREL_RE = /(?:^|\/)index\.(?:[cm]?ts|tsx|[cm]?js|jsx)$/;
@@ -17,6 +17,10 @@ export function normalizeBaseTypeName(base: string): string {
 
 export function isBarrelFile(rel: string): boolean {
   return rel === "__init__.py" || rel.endsWith("/__init__.py") || TS_BARREL_RE.test(rel);
+}
+
+export function hasExecutableBarrelBody(info: FileInfo | undefined): boolean {
+  return Boolean(info && (info.functions.length > 0 || info.types.length > 0 || info.callSites.length > 0));
 }
 
 export function isSkippedExportFile(rel: string): boolean {

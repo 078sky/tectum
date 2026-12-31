@@ -54,6 +54,8 @@ export const KNOWN_EXCEPTION_KINDS = new Set([
   "unused_exports",
   "unused_methods",
   "dead_default_flags",
+  "undefined_names",
+  "broken_imports",
 ]);
 
 export interface HooksConfig {
@@ -429,13 +431,13 @@ function stripNonCommentStrings(src: string): string {
   return out.join("");
 }
 
-export function scanExtraCoupledFiles(repoRoot: string, contract: JsonObject): { readonly file: string; readonly line: number; readonly id: string }[] {
+export function collectExtraCoupledPaths(repoRoot: string, contract: JsonObject): string[] {
   const rawExtra = contract.coupled_extra_globs ?? [];
   if (!Array.isArray(rawExtra)) return [];
   const rootAbs = path.resolve(repoRoot);
   const rootReal = fs.existsSync(rootAbs) ? fs.realpathSync(rootAbs) : rootAbs;
   const seen = new Set<string>();
-  const hits: { readonly file: string; readonly line: number; readonly id: string }[] = [];
+  const rels: string[] = [];
 
   for (const g of rawExtra) {
     if (typeof g !== "string" || !g.trim() || g.startsWith("/") || g.startsWith("\\") || path.isAbsolute(g) || globHasTraversal(g)) {
@@ -462,13 +464,24 @@ export function scanExtraCoupledFiles(repoRoot: string, contract: JsonObject): {
       const rel = path.relative(rootAbs, p).replaceAll("\\", "/");
       if (!rel || isRelativeEscape(rel) || !matchGlob(rel, g)) continue;
       seen.add(p);
-      const lines = stripNonCommentStrings(fs.readFileSync(p, "utf-8")).split(/\r?\n/);
-      for (let i = 0; i < lines.length; i++) {
-        const m = GENERIC_COUPLED_RE.exec(lines[i] ?? "");
-        if (m) {
-          const cid = (m[1] ?? "").trim().split(/\s+/)[0] ?? "";
-          hits.push({ file: rel, line: i + 1, id: cid });
-        }
+      rels.push(rel);
+    }
+  }
+  return rels.sort();
+}
+
+export function scanExtraCoupledFiles(repoRoot: string, contract: JsonObject): { readonly file: string; readonly line: number; readonly id: string }[] {
+  const rootAbs = path.resolve(repoRoot);
+  const hits: { readonly file: string; readonly line: number; readonly id: string }[] = [];
+  for (const rel of collectExtraCoupledPaths(repoRoot, contract)) {
+    const abs = safeRepoBase(rootAbs, rel);
+    if (!abs || !fs.existsSync(abs)) continue;
+    const lines = stripNonCommentStrings(fs.readFileSync(abs, "utf-8")).split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const m = GENERIC_COUPLED_RE.exec(lines[i] ?? "");
+      if (m) {
+        const cid = (m[1] ?? "").trim().split(/\s+/)[0] ?? "";
+        hits.push({ file: rel, line: i + 1, id: cid });
       }
     }
   }

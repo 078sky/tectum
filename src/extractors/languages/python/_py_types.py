@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import re
+from typing import Any
 
 UPPER_RE = re.compile(r"^[A-Z][A-Z0-9_]{2,}$")
 UPPER_ANY_RE = re.compile(r"^_?[A-Z][A-Z0-9_]{2,}$")
@@ -20,6 +21,21 @@ MUTABLE_CALL_CTORS = frozenset({
     "ChainMap", "WeakValueDictionary", "WeakKeyDictionary", "WeakSet", "SimpleNamespace",
     "BytesIO", "StringIO", "Queue", "LifoQueue", "PriorityQueue", "SimpleQueue",
 })
+
+
+def make_empty_file_info(rel_path: str, loc: int, parse_error: str | None, keep_stripped: bool, stripped: str = "") -> dict[str, Any]:
+    info: dict[str, Any] = {
+        "path": rel_path, "language": "python", "layer": None, "module": None, "packageName": None,
+        "loc": loc, "parseError": parse_error, "capabilities": [], "coupled": [],
+        "imports": [], "types": [], "typeStoredProps": [], "publicDecls": [], "functions": [],
+        "silentExcepts": [], "inlineImports": [], "publicConstants": [], "highEntropyConstants": [],
+        "fnSigs": {}, "callSites": [], "missingCtxManagers": [], "unclosedResources": [],
+        "privateImports": [], "sysPathMutations": [], "hardcodedUserPaths": [], "untypedAnyUsages": [],
+        "doors": [], "localStates": [],
+    }
+    if keep_stripped:
+        info["stripped"] = stripped
+    return info
 
 
 def unparse_fallback(node: ast.AST) -> str:
@@ -155,12 +171,20 @@ def is_mutable_expr(val: ast.AST | None) -> bool:
     return False
 
 
+def is_regex_compile_call(val: ast.AST | None) -> bool:
+    if isinstance(val, ast.Call):
+        dn = dotted_name(val.func)
+        if (dn in ("re.compile", "regex.compile") or (dn == "compile" and len(val.args) <= 2)) and val.args:
+            return isinstance(val.args[0], ast.Constant) and isinstance(val.args[0].value, str)
+    return False
+
+
 def is_literal_const(val: ast.AST | None) -> bool:
     if isinstance(val, ast.Constant):
         return isinstance(val.value, (str, int, float, bool))
     if isinstance(val, ast.UnaryOp) and isinstance(val.op, (ast.USub, ast.UAdd)) and isinstance(val.operand, ast.Constant):
         return isinstance(val.operand.value, (int, float))
-    return False
+    return is_regex_compile_call(val)
 
 
 def doc_summary(node: ast.AST) -> str:
@@ -303,7 +327,7 @@ def collect_match_pattern_names(pattern: ast.AST | None, out: set[str]) -> None:
 
 def collect_walrus_targets(node: ast.AST, out: set[str]) -> None:
     """Hoist PEP 572 NamedExpr targets out of comprehensions/expressions without crossing def/class/lambda."""
-    stack = list(ast.iter_child_nodes(node))
+    stack: list[ast.AST] = [node]
     while stack:
         n = stack.pop()
         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
@@ -380,6 +404,7 @@ class ScopedNodeVisitor(ast.NodeVisitor):
             if idx > 0:
                 self.visit(g.iter)
             collect_target_names(g.target, bound)
+            self.visit(g.target)
             for cond in g.ifs:
                 self.visit(cond)
         if isinstance(node, ast.DictComp):
@@ -400,6 +425,7 @@ class ScopedNodeVisitor(ast.NodeVisitor):
                 self.visit(expr)
         bound: set[str] = set()
         collect_args_names(node.args, bound)
+        collect_walrus_targets(node.body, bound)
         saved = self.scopes
         self.scopes = [(sc, False) for sc, is_cls in saved if not is_cls]
         self.scopes.append((bound, False))
