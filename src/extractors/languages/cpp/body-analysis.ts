@@ -147,7 +147,7 @@ const STATE_MUT_METHODS = new Set([
   "setValue",
 ]);
 
-const ASSIGN_OPS = new Set(["=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<="]);
+const ASSIGN_OPS = new Set(["=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="]);
 const NON_STATE_IDENTS = new Set([
   ...CPP_CONTROL_KEYWORDS,
   ...CPP_PRIMITIVE_TYPES,
@@ -386,6 +386,7 @@ interface BodyScanCtx {
   readonly localVarStrings: ReadonlyMap<string, readonly string[]>;
   readonly paramIndexByName: ReadonlyMap<string, number>;
   readonly localVars: ReadonlySet<string>;
+  readonly localStaticDeclIdxs: ReadonlyMap<string, ReadonlySet<number>>;
   readonly varTypes: ReadonlyMap<string, VarTypeHint>;
   readonly callsSet: Set<string>;
   readonly rawCalls: CppRawCall[];
@@ -571,7 +572,9 @@ function handleCppIdentToken(ctx: BodyScanCtx, i: number, inLoop: boolean): void
     }
   }
 
-  if (localVars.has(t.text) || NON_STATE_IDENTS.has(t.text)) return;
+  const lsDecls = ctx.localStaticDeclIdxs.get(t.text);
+  if (lsDecls?.has(i)) return;
+  if ((!lsDecls && localVars.has(t.text)) || NON_STATE_IDENTS.has(t.text)) return;
   const prev = i > bodyStart + 1 ? tokens[i - 1] : undefined;
   if (prev && (prev.text === "." || prev.text === "->")) return;
   const next = i + 1 < bodyEnd ? tokens[i + 1] : undefined;
@@ -588,7 +591,7 @@ function handleCppIdentToken(ctx: BodyScanCtx, i: number, inLoop: boolean): void
       isWrite = true;
     }
   }
-  ctx.pushStateRef(t.text, t.line, isWrite ? "write" : "read");
+  ctx.pushStateRef(lsDecls ? `${fnName}::${t.text}` : t.text, t.line, isWrite ? "write" : "read");
 }
 
 export function analyzeCppFunctionBody(
@@ -618,6 +621,12 @@ export function analyzeCppFunctionBody(
   const { localVars, varTypes, localVarStrings } = collectLocalVarsAndTypes(
     tokens, bodyStart, bodyEnd, effParams, paramIndexByName, fileConstStrings, skippedPp,
   );
+  const localStatics = scanLocalMutableStatics(tokens, bodyStart, bodyEnd, skippedPp);
+  const localStaticDeclIdxs = new Map<string, Set<number>>();
+  for (const ls of localStatics) {
+    const set = localStaticDeclIdxs.get(ls.name) ?? localStaticDeclIdxs.set(ls.name, new Set()).get(ls.name)!;
+    if (ls.declTokenIdx !== undefined) set.add(ls.declTokenIdx);
+  }
 
   let isAsync = false;
   const callsSet = new Set<string>();
@@ -635,7 +644,7 @@ export function analyzeCppFunctionBody(
   const seenHardcoded = new Set<string>();
 
   const ctx: BodyScanCtx = {
-    tokens, bodyStart, bodyEnd, fnName, ownerType, fileConstStrings, localVarStrings, paramIndexByName, localVars, varTypes, callsSet, rawCalls, effectsSet, shaderRefs, directShaderLoaders, dynamicShaderCalls, closerNames,
+    tokens, bodyStart, bodyEnd, fnName, ownerType, fileConstStrings, localVarStrings, paramIndexByName, localVars, localStaticDeclIdxs, varTypes, callsSet, rawCalls, effectsSet, shaderRefs, directShaderLoaders, dynamicShaderCalls, closerNames,
     pushStateRef: (name, line, mode) => {
       const k = `${name}:${line}:${mode}`;
       if (seenStateRef.has(k)) return;
@@ -671,7 +680,6 @@ export function analyzeCppFunctionBody(
   }
 
   const resScan = scanResourceTracker(tokens, bodyStart, bodyEnd, fnName, closerNames, skippedPp);
-  const localStatics = scanLocalMutableStatics(tokens, bodyStart, bodyEnd, skippedPp);
   const shingles = !isTestFile && bodyStmts >= 3 ? computeCppShingles(tokens, bodyStart + 1, bodyEnd - 1, 8, skippedPp) : [];
 
   return {

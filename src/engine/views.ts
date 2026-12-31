@@ -198,6 +198,9 @@ function collectMatchingDefinitions(
   const effFilePart = filePart || (isFileQuery ? q : "");
   const symQ = isFileQuery ? "" : normSymPath(symPart || q);
   const dottedSymQ = symQ.includes(".");
+  const lastDot = symQ.lastIndexOf(".");
+  const qOwner = lastDot > 0 ? symQ.slice(0, lastDot) : "";
+  const qField = lastDot > 0 ? symQ.slice(lastDot + 1) : "";
   for (const info of Object.values(graph.files)) {
     if (effFilePart && !fileMatchesPart(graph, info.path, effFilePart)) continue;
     const isTest = isTestFile(graph, info.path);
@@ -239,12 +242,13 @@ function collectMatchingDefinitions(
     for (const p of info.typeStoredProps) {
       if (p.inLocalType) continue;
       const full = p.ownerType ? `${p.ownerType}.${p.name}` : p.name;
-      // Match `Owner.prop` only on dotted queries (`#75`) so `flow Invoice` doesn't crowd out definitions with `Invoice.*` fields.
-      if (!normQuery(p.name).includes(symQ) && !(dottedSymQ && normSymPath(full).includes(symQ))) continue;
+      // Match `Owner.field` / `ns::Owner::field` only when the trailing segment matches the field name, so C++ `ns::Type` queries don't flood fields.
+      const ownerFieldHit = p.ownerType !== null && Boolean(qOwner && qField) && normSymPath(p.ownerType).includes(qOwner) && normQuery(p.name).includes(qField);
+      if (!normQuery(p.name).includes(symQ) && !ownerFieldHit) continue;
       if (!p.ownerType && seenFileScope.has(`${info.path}:${p.name}`)) continue;
       defs.push({
         isTest,
-        exact: normQuery(p.name) === symQ || (dottedSymQ && isExactSymName(full, symQ)),
+        exact: normQuery(p.name) === symQ || (ownerFieldHit && isExactSymName(full, symQ)),
         kindOrder: 2,
         file: info.path,
         lineNum: p.line,

@@ -9,7 +9,7 @@ from typing import Any
 
 from _py_calls import SAFE_SIG_DECS, collect_fn_sigs_and_calls
 from _py_dataflow import collect_py_dataflow
-from _py_hygiene import body_stmts, collect_hygiene, detect_fn_effects, extract_dynamic_imports, is_broad_handler, max_nesting, silent_body_label
+from _py_hygiene import body_stmts, collect_hygiene, detect_fn_effects, extract_dynamic_imports, fn_body_span, is_broad_handler, max_nesting, silent_body_label
 from _py_local_state import collect_local_states
 from _py_scopes import collect_module_defined_names, collect_undefined_names, compute_exact_body_hash
 from _py_strip import compute_shingles, count_loc, strip_bom, strip_py
@@ -243,12 +243,13 @@ class _FileParser:
             all_args = all_args[1:]
         el = getattr(fn, "end_lineno", fn.lineno) or fn.lineno
         floc = max(1, el - fn.lineno + 1)
+        bstart, bloc = fn_body_span(fn)
         if self.is_test:
             self.funcs.append({
                 "name": fn.name, "owner": owner, "ownerPublic": owner_pub, "topLevel": top_level, "access": access,
                 "kind": "method" if owner else "function", "sig": "()", "paramTypes": [], "returnType": "unknown",
                 "doc": "", "line": fn.lineno, "endLine": el, "loc": floc, "effectiveLoc": floc,
-                "bodyLoc": max(1, floc - 1), "bodyStmts": 0, "paramCount": len(all_args),
+                "bodyLoc": bloc, "bodyStmts": 0, "paramCount": len(all_args),
                 "maxNesting": 0, "gpuJit": False, "untypedDictSlots": [],
                 "tokenShingles": [], "calls": [], "effects": [],
             })
@@ -277,13 +278,13 @@ class _FileParser:
         calls, effects = detect_fn_effects(fn)
         mnest = max_nesting(fn)
         bstmts = body_stmts(fn.body)
-        shingles = [] if bstmts < 3 else compute_shingles(self.norm_toks, fn.lineno, el, tok_lines=self.tok_lines)
+        shingles = [] if bstmts < 3 else compute_shingles(self.norm_toks, bstart, el, tok_lines=self.tok_lines, skip_def_header=(bstart == fn.lineno))
         exact_hash = compute_exact_body_hash(fn) if (floc >= 6 and bstmts >= 3) else None
         fn_rec: dict[str, Any] = {
             "name": fn.name, "owner": owner, "ownerPublic": owner_pub, "topLevel": top_level, "access": access,
             "kind": "method" if owner else "function", "sig": short_sig, "paramTypes": ptypes, "returnType": ret,
             "doc": doc_summary(fn), "line": fn.lineno, "endLine": el, "loc": floc, "effectiveLoc": floc,
-            "bodyLoc": max(1, floc - 1), "bodyStmts": bstmts, "paramCount": len(all_args),
+            "bodyLoc": bloc, "bodyStmts": bstmts, "paramCount": len(all_args),
             "maxNesting": mnest, "gpuJit": bool(dec_names & GPU_JIT_DECS), "untypedDictSlots": untyped,
             "tokenShingles": shingles, "calls": calls, "effects": effects,
         }

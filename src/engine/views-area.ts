@@ -147,6 +147,19 @@ function scoreMultiTokenFile(info: FileInfo, tokens: readonly string[], joined: 
   return { joinedDef, bigramDefHits, maxSymTokenHits, exactDefHits, pathHits, defHits, hits, bestRank };
 }
 
+function matchesOwnerField(p: { readonly ownerType: string | null; readonly name: string }, symQ: string): boolean {
+  const dot = symQ.lastIndexOf(".");
+  return p.ownerType !== null && dot > 0 && dot < symQ.length - 1 && normSymPath(p.ownerType).includes(symQ.slice(0, dot)) && normQuery(p.name).includes(symQ.slice(dot + 1));
+}
+
+function fileHasSymQuery(f: FileInfo, symQ: string): boolean {
+  return (
+    fileDefNames(f).slice(1).some((nm) => normSymPath(nm).includes(symQ)) ||
+    f.highEntropyConstants.some((c) => normQuery(c.name).includes(symQ)) ||
+    f.typeStoredProps.some((p) => !p.inLocalType && (normQuery(p.name).includes(symQ) || matchesOwnerField(p, symQ)))
+  );
+}
+
 export function matchAreaFiles(graph: GraphIR, topic: string): FileInfo[] {
   const { q, filePart, symPart } = parseTargetQuery(topic);
   const nq = filePart || q;
@@ -166,9 +179,11 @@ export function matchAreaFiles(graph: GraphIR, topic: string): FileInfo[] {
     return base === "index" || base === "__init__";
   };
   const scored: { readonly info: FileInfo; readonly tier: number; readonly fanIn: number }[] = [];
+  const scopedSymTarget = filePart && symPart ? normSymPath(symPart) : "";
   for (const info of Object.values(graph.files)) {
-    const m = nq ? fileMatchesQuery(info, nq) : { hit: true, rank: 3 as const };
     const symExact = symMatchByFile.get(info.path);
+    if (scopedSymTarget && (!fileMatchesPart(graph, info.path, filePart) || (symExact === undefined && !fileHasSymQuery(info, scopedSymTarget)))) continue;
+    const m = nq ? fileMatchesQuery(info, nq) : { hit: true, rank: 3 as const };
     const hit = m.hit || symExact !== undefined;
     if (!hit) continue;
     const barrel = isReexportOrLazyBarrel(info) || isIndexBarrel(info.path);
@@ -203,14 +218,7 @@ export function matchAreaFiles(graph: GraphIR, topic: string): FileInfo[] {
     const sc = scoreMultiTokenFile(info, tokens, joined, bigrams, shortToks);
     const hasSpacedExactDef = spacedChunks.some((ch) => fileMatchesQuery(info, ch).rank === 0);
     // Single 3+-token identifiers (e.g. `rebuild_model_fields`) must co-occur in a symbol/path or match all tokens (#115).
-    const coOccurs =
-      hasSpaces ||
-      totalToks < 3 ||
-      sc.hits >= totalToks ||
-      sc.joinedDef ||
-      sc.bigramDefHits >= 1 ||
-      sc.maxSymTokenHits >= 2 ||
-      sc.pathHits >= 2;
+    const coOccurs = hasSpaces || totalToks < 3 || sc.hits >= totalToks || sc.joinedDef || sc.bigramDefHits >= 1 || sc.maxSymTokenHits >= 2 || sc.pathHits >= 2;
     if ((sc.hits >= minHits && coOccurs) || hasSpacedExactDef) {
       multi.push({ info, isTest: isTestFile(graph, info.path), ...sc, fanIn: (ownGet(graph.usedBy, info.path) ?? []).length });
     }
@@ -232,15 +240,10 @@ export function matchAreaFiles(graph: GraphIR, topic: string): FileInfo[] {
   if (scored.length === 0) return multi.map((s) => s.info);
   const merged: FileInfo[] = [];
   const seen = new Set<string>();
-  for (const m of multi) {
-    if (!m.isTest && !seen.has(m.info.path)) { seen.add(m.info.path); merged.push(m.info); }
-  }
-  for (const s of scored) {
-    if (!seen.has(s.info.path)) { seen.add(s.info.path); merged.push(s.info); }
-  }
-  for (const m of multi) {
-    if (!seen.has(m.info.path)) { seen.add(m.info.path); merged.push(m.info); }
-  }
+  const pushUnique = (info: FileInfo): void => { if (!seen.has(info.path)) { seen.add(info.path); merged.push(info); } };
+  for (const m of multi) if (!m.isTest) pushUnique(m.info);
+  for (const s of scored) pushUnique(s.info);
+  for (const m of multi) pushUnique(m.info);
   return merged;
 }
 
@@ -352,10 +355,9 @@ function renderAreaFileCard(
           matchesQueryOrTokens(d.name, nq, tokens),
       )
     : [];
+  const nqSym = normSymPath(nq);
   const matchProps = hasFilter
-    ? info.typeStoredProps.filter(
-        (p) => !p.inLocalType && (matchesQueryOrTokens(p.name, nq, tokens) || (p.ownerType !== null && matchesQueryOrTokens(`${p.ownerType}.${p.name}`, nq, tokens))),
-      )
+    ? info.typeStoredProps.filter((p) => !p.inLocalType && (matchesQueryOrTokens(p.name, nq, tokens) || matchesOwnerField(p, nqSym)))
     : [];
 
   const fnRank = (f: (typeof info.functions)[number]): number =>

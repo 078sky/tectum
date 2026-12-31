@@ -270,7 +270,7 @@ function mergeCppStates(
       if (!bucket) {
         const cands = memberStatesByLeaf.get(ref.name);
         if (cands) {
-          const hit = cands.find((c) => ref.fn.includes(`${c.owner}.`) || ref.fn.includes(`${c.owner}::`));
+          const hit = cands.find((c) => ref.fn === c.owner || ref.fn.includes(`${c.owner}.`) || ref.fn.includes(`${c.owner}::`));
           if (hit) bucket = hit.bucket;
         }
       }

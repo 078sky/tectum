@@ -8,7 +8,7 @@ import { createPythonExtractor } from "./languages/python/index.ts";
 import { createTypeScriptExtractor } from "./languages/typescript/index.ts";
 import type { LanguageExtractor } from "./protocol.ts";
 
-function builtinExtractors(): LanguageExtractor[] {
+export function builtinExtractors(): LanguageExtractor[] {
   return [createTypeScriptExtractor(), createPythonExtractor(), createCppExtractor()];
 }
 

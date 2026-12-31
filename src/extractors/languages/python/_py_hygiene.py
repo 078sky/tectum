@@ -42,6 +42,20 @@ def max_nesting(node: ast.AST, depth: int = 0) -> int:
     return best
 
 
+def fn_body_span(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[int, int]:
+    """Return `(body_start_line, body_loc)` excluding multi-line `def` signatures and leading docstrings."""
+    el = getattr(fn, "end_lineno", fn.lineno) or fn.lineno
+    stmts = fn.body
+    if stmts and isinstance(stmts[0], ast.Expr) and isinstance(stmts[0].value, ast.Constant) and isinstance(stmts[0].value.value, str):
+        stmts = stmts[1:]
+    if not stmts:
+        return el + 1, 1
+    first = stmts[0]
+    decs = getattr(first, "decorator_list", None) or ()
+    bstart = min([first.lineno, *(d.lineno for d in decs)])
+    return bstart, max(1, el - bstart + 1)
+
+
 def body_stmts(stmts: list[ast.stmt]) -> int:
     total = 0
     for st in stmts:

@@ -90,14 +90,34 @@ def compute_shingles(
     end_l: int,
     k: int = 10,
     tok_lines: list[int] | None = None,
+    skip_def_header: bool = False,
 ) -> list[str]:
     """Compute k-gram blake2b token shingles for functions in [start_l, end_l] using O(log T) line slicing."""
+    if start_l > end_l:
+        return []
     if tok_lines is not None:
         lo = bisect.bisect_left(tok_lines, start_l)
         hi = bisect.bisect_right(tok_lines, end_l)
         toks = [norm_toks[i][1] for i in range(lo, hi)]
     else:
         toks = [t for ln, t in norm_toks if start_l <= ln <= end_l]
+    if skip_def_header and toks:
+        depth = 0
+        seen_def = False
+        cut = -1
+        for idx, tok in enumerate(toks):
+            if tok == "def":
+                seen_def = True
+            elif seen_def:
+                if tok in ("(", "[", "{"):
+                    depth += 1
+                elif tok in (")", "]", "}"):
+                    depth = max(0, depth - 1)
+                elif tok == ":" and depth == 0:
+                    cut = idx + 1
+                    break
+        if cut > 0:
+            toks = toks[cut:]
     if len(toks) < k:
         return []
     return [

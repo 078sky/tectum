@@ -4,6 +4,7 @@
 import fs from "node:fs";
 
 import {
+  CANON_LANG_ALIASES,
   classifyLayer,
   collectDirSymlinks,
   collectExternalSymlinks,
@@ -20,6 +21,7 @@ import { escapeRegex, isTestFilePath, matchGlob, normalizeBoundaryRoot, stripTsS
 import { cmpStr } from "../core/graph.ts";
 import type { DependencyEdge, GateResult, GraphIR, JsonObject, TruncatedScc, Violation } from "../core/ir.ts";
 import type { LanguageExtractor } from "../extractors/protocol.ts";
+import { builtinExtractors, extractorByExtension, extractorsForContract } from "../extractors/registry.ts";
 import { computeAdvisories } from "./analysis/advisories.ts";
 import { finalizeExceptionsAndDebt, indexExceptions } from "./analysis/exception-index.ts";
 import { checkWriteOnlyFields } from "./analysis/field-checks.ts";
@@ -291,6 +293,40 @@ function validateHooksSchema(contract: JsonObject, addV: (rule: string, detail: 
   }
 }
 
+function validateConfiguredLanguagesAndExts(
+  contract: JsonObject,
+  availableExtractors: readonly LanguageExtractor[],
+  addV: (rule: string, detail: string) => void,
+): boolean {
+  const supportedNames = new Set(availableExtractors.map((e) => e.name));
+  const supportedList = [...supportedNames].sort(cmpStr).join(", ");
+  let hasUnsupportedLang = false;
+  if (Array.isArray(contract.languages)) {
+    for (const raw of contract.languages) {
+      if (typeof raw !== "string" || !raw.trim()) continue;
+      const low = raw.trim().toLowerCase();
+      const canon = Object.hasOwn(CANON_LANG_ALIASES, low) ? (CANON_LANG_ALIASES[low] ?? low) : low;
+      if (!supportedNames.has(canon)) {
+        hasUnsupportedLang = true;
+        addV("contract_schema", `contract.languages contains unsupported language '${raw}' (supported: ${supportedList}) (fail-closed)`);
+      }
+    }
+  }
+  if (Array.isArray(contract.scan_extensions)) {
+    const active = extractorsForContract(contract, availableExtractors);
+    if (active.length > 0) {
+      const extMap = extractorByExtension(active);
+      for (const rawExt of contract.scan_extensions) {
+        if (typeof rawExt !== "string" || !rawExt.trim()) continue;
+        if (!extMap.has(rawExt)) {
+          addV("contract_schema", `contract.scan_extensions contains unsupported extension '${rawExt}' (no active extractor handles it) (fail-closed)`);
+        }
+      }
+    }
+  }
+  return hasUnsupportedLang;
+}
+
 export function evaluateContract(
   repoRoot: string,
   contract: JsonObject,
@@ -304,6 +340,7 @@ export function evaluateContract(
   const hasPatternRule = (raw: unknown): boolean =>
     Array.isArray(raw) && raw.some((e) => isPlainObject(e) && typeof e.pattern === "string" && e.pattern.length > 0);
   const needsStripped = hasPatternRule(contract.effects) || hasPatternRule(contract.gateways);
+  const availableExtractors = opts.extractors ? [...opts.extractors] : builtinExtractors();
   const graph = buildRepoGraph(repoRoot, contract, {
     useCache: opts.useCache ?? true,
     keepStripped: needsStripped,
@@ -313,6 +350,7 @@ export function evaluateContract(
   const violations: Violation[] = [];
   const addV = (rule: string, detail: string): void => { violations.push({ rule, detail }); };
   const { layerAllow, layerRank, isolatedGlobs, exceptionLists, allowedCycles } = validateContractTop(contract, addV);
+  const hasUnsupportedLang = validateConfiguredLanguagesAndExts(contract, availableExtractors, addV);
   validateHooksSchema(contract, addV);
   const ex = indexExceptions(exceptionLists, allowedCycles, addV);
 
@@ -324,7 +362,7 @@ export function evaluateContract(
   const prodFileCount = Object.keys(graph.files).filter((f) => isPathInsideScanRoots(f, scanRoots)).length;
   if (!Array.isArray(rawScanRoots) || !rawScanRoots.some((r) => typeof r === "string" && r.trim().length > 0)) {
     addV("scan_zero_files", "contract.scan_roots is missing or empty (fail-closed)");
-  } else if (prodFileCount === 0) {
+  } else if (prodFileCount === 0 && !hasUnsupportedLang) {
     addV("scan_zero_files", `contract.scan_roots ${JSON.stringify(rawScanRoots)} matched 0 source files (fail-closed)`);
   }
   const layerIdsStr = [...layerAllow.keys()].join(", ");

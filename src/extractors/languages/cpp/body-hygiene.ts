@@ -115,6 +115,7 @@ export interface LocalStaticVar {
   readonly name: string;
   readonly type: string;
   readonly line: number;
+  readonly declTokenIdx?: number;
 }
 
 /** Scan function body for non-const/non-constexpr function-local `static` or `thread_local` mutable variables. */
@@ -188,7 +189,7 @@ export function scanLocalMutableStatics(
           const name = tokens[declEnd]!.text;
           const typeStr = tokens.slice(j, declEnd).map((x) => x.text).join(" ").replace(/\s*::\s*/g, "::").replace(/\s*<\s*/g, "<").replace(/\s*>\s*/g, ">").replace(/\s*([*&])\s*/g, "$1").trim();
           if (typeStr && !name.startsWith("__") && !typeStr.startsWith("const ")) {
-            out.push({ name, type: typeStr, line: t.line });
+            out.push({ name, type: typeStr, line: t.line, declTokenIdx: declEnd });
           }
         }
       }
