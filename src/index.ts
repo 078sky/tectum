@@ -15,7 +15,9 @@ export {
 } from "./core/contract.ts";
 export {
   type DuplicateConstantMatch,
+  type DuplicateFunctionNameMatch,
   detectDuplicateConstants,
+  detectDuplicateFunctionNames,
   detectShingleClones,
   detectStructuralTypeDuplicates,
   type ShingleCloneMatch,

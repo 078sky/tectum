@@ -296,7 +296,8 @@ class _FileParser:
             "maxNesting": mnest, "gpuJit": bool(dec_names & GPU_JIT_DECS), "untypedDictSlots": untyped,
             "tokenShingles": shingles, "calls": calls, "effects": effects,
         }
-        if top_level and (dec_names - SAFE_SIG_DECS):
+        method_safe_decs = SAFE_SIG_DECS - {"property"}
+        if (top_level and (dec_names - SAFE_SIG_DECS)) or (not top_level and (dec_names - method_safe_decs)):
             fn_rec["hasCustomDecorator"] = True
         self.funcs.append(fn_rec)
         if is_pub and not is_dunder_pub:
@@ -507,11 +508,11 @@ def parse_py_file(src: str, rel_path: str, keep_stripped: bool) -> dict[str, Any
                     parser.pub_decls.append({"kind": "reexport", "name": al, "sig": f"from {mod} import {orig} as {al}", "access": "public", "enclosingNonPublic": False, "line": int(imp.get("line", 1))})
 
     if is_test:
-        fn_sigs, call_sites, local_fn_refs, non_call_fn_refs = {}, [], [], []
+        call_info: dict[str, Any] = {"fnSigs": {}, "callSites": []}
         local_states, state_candidates = [], []
         priv_imps, sys_path, user_paths, miss_ctx, unclosed = [], [], [], [], []
     else:
-        fn_sigs, call_sites, local_fn_refs, non_call_fn_refs = collect_fn_sigs_and_calls(tree)
+        call_info = collect_fn_sigs_and_calls(tree)
         local_states, state_candidates = collect_local_states(tree, rel_path, parser.mod_state_names)
         priv_imps, sys_path, user_paths, miss_ctx, unclosed = collect_hygiene(tree)
     py_calls, py_state_refs = collect_py_dataflow(tree, parser.imports, is_test=is_test)
@@ -520,16 +521,16 @@ def parse_py_file(src: str, rel_path: str, keep_stripped: bool) -> dict[str, Any
         "imports": parser.imports, "types": parser.types, "typeStoredProps": parser.props,
         "publicDecls": parser.pub_decls, "functions": parser.funcs, "silentExcepts": parser.silent_ex,
         "inlineImports": parser.inline_imps, "publicConstants": parser.pub_consts,
-        "highEntropyConstants": parser.hi_consts, "fnSigs": fn_sigs, "callSites": call_sites,
+        "highEntropyConstants": parser.hi_consts, "fnSigs": call_info["fnSigs"], "callSites": call_info["callSites"],
         "missingCtxManagers": miss_ctx, "unclosedResources": unclosed, "privateImports": priv_imps,
         "sysPathMutations": sys_path, "hardcodedUserPaths": user_paths, "doors": parser.doors,
         "localStates": local_states, "pyStateCandidates": state_candidates,
         "pyCalls": py_calls, "pyStateRefs": py_state_refs,
     })
-    if local_fn_refs:
-        base["localFnRefs"] = local_fn_refs
-    if non_call_fn_refs:
-        base["nonCallFnRefs"] = non_call_fn_refs
+    for ref_key in ("localFnRefs", "mainLocalFnRefs", "nonCallFnRefs", "mainNonCallFnRefs", "memberRefs", "mainMemberRefs", "mainGuardMemberRefs"):
+        vals = call_info.get(ref_key)
+        if vals:
+            base[ref_key] = vals
     if parser.has_static_all and not parser.all_is_dynamic:
         base["explicitAll"] = sorted(parser.all_exports)
     return base

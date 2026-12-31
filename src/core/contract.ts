@@ -18,6 +18,7 @@ export {
   DEFAULT_SCAN_ROOTS,
   type ExternalSymlinkHit,
   findUnscannedSourceDirs,
+  normalizeContractRootPath,
   realpathClosest,
   safeRepoBase,
   symlinkTargetRel,
@@ -45,10 +46,12 @@ export const KNOWN_EXCEPTION_KINDS = new Set([
   "type_duplicates",
   "function_clones",
   "duplicate_constants",
+  "duplicate_function_names",
   "single_writer",
   "write_only_state",
   "orphan_modules",
   "unused_exports",
+  "unused_methods",
   "dead_default_flags",
 ]);
 

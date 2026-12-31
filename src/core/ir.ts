@@ -99,6 +99,7 @@ export interface FunctionFact {
   readonly maxNesting: number;
   readonly gpuJit: boolean;
   readonly hasCustomDecorator?: boolean;
+  readonly isAccessor?: boolean;
   readonly untypedDictSlots: readonly string[];
   readonly tokenShingles: readonly string[];
   readonly calls: readonly string[];
@@ -278,7 +279,12 @@ export interface FileInfo {
   readonly localStates: readonly StateNode[];
   readonly explicitAll?: readonly string[];
   readonly localFnRefs?: readonly string[];
+  readonly mainLocalFnRefs?: readonly string[];
   readonly nonCallFnRefs?: readonly string[];
+  readonly mainNonCallFnRefs?: readonly string[];
+  readonly memberRefs?: readonly string[];
+  readonly mainMemberRefs?: readonly string[];
+  readonly mainGuardMemberRefs?: readonly string[];
   readonly defaultExportFn?: string;
   readonly localExportAliases?: Readonly<Record<string, string>>;
 }

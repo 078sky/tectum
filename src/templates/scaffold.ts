@@ -348,6 +348,7 @@ function defaultContractForLanguages(
     data_boundaries: {
       ...(strict && singleRoot ? { model_layers: ["L0_Models"], require_frozen_models: true, forbid_untyped_dict_layers: ["L0_Models", "L0_Core"] } : {}),
       forbid_multi_writer_state: true,
+      ...(strict ? { forbid_write_only_state: true } : {}),
     },
     dedup: {
       forbid_type_duplicates: true,
@@ -358,6 +359,7 @@ function defaultContractForLanguages(
       min_clone_shingles: 25,
       min_clone_jaccard: strict ? 0.55 : 0.65,
       forbid_duplicate_constants: true,
+      ...(strict ? { forbid_duplicate_function_names: true } : {}),
     },
     hygiene: {
       ...(strict
@@ -366,7 +368,16 @@ function defaultContractForLanguages(
             max_file_loc: 700,
             max_dir_files: 15,
             forbid_silent_except: true,
-            ...(singleRoot ? { forbid_inline_imports_layers: ["L0_Models", "L0_Core"] } : {}),
+            forbid_empty_layers: true,
+            forbid_unscanned_source_dirs: true,
+            ...(singleRoot
+              ? {
+                  forbid_inline_imports_layers: ["L0_Models", "L0_Core"],
+                  forbid_orphan_modules_layers: ["L0_Models", "L0_Core", "L1_Services"],
+                  forbid_unused_exports_layers: ["L0_Models", "L0_Core", "L1_Services"],
+                  forbid_dead_default_flags_layers: ["L0_Models", "L0_Core", "L1_Services"],
+                }
+              : {}),
           }
         : {}),
       forbid_hardcoded_user_paths: true,
@@ -388,8 +399,13 @@ function defaultContractForLanguages(
       type_duplicates: [],
       function_clones: [],
       duplicate_constants: [],
+      duplicate_function_names: [],
       single_writer: [],
+      write_only_state: [],
       orphan_modules: [],
+      unused_exports: [],
+      unused_methods: [],
+      dead_default_flags: [],
     },
   };
 }

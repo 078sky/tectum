@@ -42,10 +42,10 @@ test("v0.1.3 #109: pre-existing parse_error fixtures are baselined at init while
     assert.equal(initCp.status, 0, `tectum init failed: ${initCp.stderr}\n${initCp.stdout}`);
     assert.ok(fs.existsSync(path.join(dir, ".tectum/baseline.json")), "expected .tectum/baseline.json for pre-existing parse_error");
 
-    // Pre-existing corrupt fixture passes when untouched
+    // Pre-existing corrupt fixture passes when untouched (1 parse_error + 3 empty strict starter layers)
     const passCheck = evaluateContract(dir, loadContract(dir), { useCache: false });
     assert.equal(passCheck.ok, true, JSON.stringify(passCheck.violations));
-    assert.equal(passCheck.baselinedViolations, 1);
+    assert.equal(passCheck.baselinedViolations, 4);
 
     // RED proof 1: introducing a NEW parse_error in another file MUST fail closed
     writeFiles(dir, { "services/new_bad.py": "def oops(:\n    pass\n" });
@@ -93,7 +93,8 @@ test("v0.1.3 #111: init excludes vendored extern/, external/, and 3rdparty/ dire
     });
 
     initProject(dir, { lang: "python", strict: true });
-    const contract = loadContract(dir);
+    const rawContract = loadContract(dir);
+    const contract: JsonObject = { ...rawContract, hygiene: { ...(rawContract.hygiene as JsonObject), forbid_empty_layers: false } };
     const scanned = collectSourceFiles(dir, contract);
     assert.ok(scanned.includes("pkg/core.py"), JSON.stringify(scanned));
     assert.ok(!scanned.some((f) => f.includes("/extern/") || f.includes("/external/") || f.includes("/3rdparty/")), JSON.stringify(scanned));

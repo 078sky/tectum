@@ -11,6 +11,7 @@ import {
   DEFAULT_SCAN_ROOTS,
   findUnscannedSourceDirs,
   isPlainObject,
+  normalizeContractRootPath,
   safeRepoBase,
   symlinkTargetRel,
   validateContractTop,
@@ -22,11 +23,11 @@ import type { LanguageExtractor } from "../extractors/protocol.ts";
 import { applyBaselineReconciliation } from "./baseline-reconcile.ts";
 import { buildRepoGraph } from "./build-map.ts";
 import { checkEffectRules, checkLayerCycles, checkLayerEdges, reconcileTruncatedSccs } from "./gate-checks.ts";
-import { checkGatewayRules, checkWriteOnlyState } from "./gateway-checks.ts";
+import { checkGatewayRules, checkOrphanModules, checkUnusedMethods, checkWriteOnlyState } from "./gateway-checks.ts";
 import { checkNamingAndCapabilities } from "./naming-checks.ts";
 import { collectPythonStarReexportedDecls, isPythonNonTypeConstAlias } from "./py-reexports.ts";
-import { checkDataBoundaries, checkDedupRules, checkHygieneAndFunctionCaps, checkOrphanModules, checkStructuralHygiene } from "./quality-checks.ts";
-import { checkDeadDefaultFlags, checkUnusedExports } from "./wiring-checks.ts";
+import { checkDataBoundaries, checkDedupRules, checkHygieneAndFunctionCaps, checkStructuralHygiene } from "./quality-checks.ts";
+import { checkDeadDefaultFlags, checkUnusedExports, computeLiveMainFiles } from "./wiring-checks.ts";
 
 function ownGet<T>(rec: Readonly<Record<string, T>>, key: string): T | undefined {
   return Object.hasOwn(rec, key) ? rec[key] : undefined;
@@ -49,13 +50,11 @@ function getIndexedRoots(contract: JsonObject): string[] {
 }
 
 function isPathInsideScanRoots(relPath: string, scanRoots: readonly string[]): boolean {
-  const norm = relPath.replaceAll("\\", "/").replace(/^\.\/+/, "").replace(/\/+$/, "");
-  for (const r of scanRoots) {
-    const nr = r.replaceAll("\\", "/").replace(/^\.\/+/, "").replace(/\/+$/, "");
-    if (nr === "" || nr === ".") return true;
-    if (norm === nr || norm.startsWith(`${nr}/`)) return true;
-  }
-  return false;
+  const norm = normalizeContractRootPath(relPath);
+  return scanRoots.some((r) => {
+    const nr = normalizeContractRootPath(r);
+    return nr === "." || norm === nr || norm.startsWith(`${nr}/`);
+  });
 }
 
 function checkPublicApiBoundaries(
@@ -304,16 +303,52 @@ function indexPairMap(
   return m;
 }
 
+function indexFieldMap(
+  list: readonly JsonObject[],
+  kind: string,
+  fields: readonly string[],
+  nonEmpty: boolean,
+  addV: (rule: string, detail: string) => void,
+): { readonly list: readonly JsonObject[]; readonly used: Set<number>; readonly map: Map<string, number> } {
+  const used = new Set<number>();
+  const map = new Map<string, number>();
+  const reqDesc = fields.map((f) => `'${f}'`).join(" and ");
+  list.forEach((e, i) => {
+    const vals: string[] = [];
+    for (const f of fields) {
+      const v = e[f];
+      if (typeof v !== "string" || (nonEmpty && v.trim().length === 0)) {
+        addV("contract_schema", `exceptions.${kind}[${i}] requires ${nonEmpty ? "non-empty " : ""}string ${reqDesc} (fail-closed)`);
+        return;
+      }
+      vals.push(v);
+    }
+    map.set(vals.join("\0"), i);
+  });
+  return { list, used, map };
+}
+
+function indexStateMap(
+  list: readonly JsonObject[],
+  kind: string,
+  addV: (rule: string, detail: string) => void,
+): { readonly list: readonly JsonObject[]; readonly used: Set<number>; readonly map: Map<string, number> } {
+  const used = new Set<number>();
+  const map = new Map<string, number>();
+  list.forEach((e, i) => {
+    const nm = "name" in e ? e.name : e.state;
+    if (typeof nm === "string" && typeof e.file === "string") map.set(`${nm}\0${e.file}`, i);
+    else addV("contract_schema", `exceptions.${kind}[${i}] requires string 'name'/'state' and 'file' (fail-closed)`);
+  });
+  return { list, used, map };
+}
+
 function indexExceptions(
   exceptionLists: Readonly<Record<string, JsonObject[]>>,
   allowedCycles: readonly JsonObject[],
   addV: (rule: string, detail: string) => void,
 ) {
-  const exLayerList = exceptionLists.layer_edges ?? [], exLayerUsed = new Set<number>(), exLayerMap = new Map<string, number>();
-  exLayerList.forEach((e, i) => {
-    if (typeof e.from === "string" && typeof e.to === "string") exLayerMap.set(`${e.from}\0${e.to}`, i);
-    else addV("contract_schema", `exceptions.layer_edges[${i}] requires string 'from' and 'to' (fail-closed)`);
-  });
+  const exLayer = indexFieldMap(exceptionLists.layer_edges ?? [], "layer_edges", ["from", "to"], false, addV);
   const exCycleList = exceptionLists.cycles ?? [], exCycleUsed = new Set<number>(), exCycleByKey = new Map<string, number[]>();
   exCycleList.forEach((e, i) => {
     if (Array.isArray(e.files) && e.files.length >= 2 && e.files.every((f) => typeof f === "string")) {
@@ -326,16 +361,8 @@ function indexExceptions(
     const k = (e.files as string[]).slice().sort(cmpStr).join(" <-> ");
     (allowedCycleByKey.get(k) ?? allowedCycleByKey.set(k, []).get(k)!).push(i);
   });
-  const exEffectList = exceptionLists.effects ?? [], exEffectUsed = new Set<number>(), exEffectMap = new Map<string, number>();
-  exEffectList.forEach((e, i) => {
-    if (typeof e.rule === "string" && typeof e.file === "string") exEffectMap.set(`${e.rule}\0${e.file}`, i);
-    else addV("contract_schema", `exceptions.effects[${i}] requires string 'rule' and 'file' (fail-closed)`);
-  });
-  const exGwList = exceptionLists.gateways ?? [], exGwUsed = new Set<number>(), exGwMap = new Map<string, number>();
-  exGwList.forEach((e, i) => {
-    if (typeof e.rule === "string" && typeof e.file === "string") exGwMap.set(`${e.rule}\0${e.file}`, i);
-    else addV("contract_schema", `exceptions.gateways[${i}] requires string 'rule' and 'file' (fail-closed)`);
-  });
+  const exEffect = indexFieldMap(exceptionLists.effects ?? [], "effects", ["rule", "file"], false, addV);
+  const exGw = indexFieldMap(exceptionLists.gateways ?? [], "gateways", ["rule", "file"], false, addV);
   const exNamingList = exceptionLists.naming ?? [], exNamingUsed = new Set<number>(), exNamingMap = new Map<string, number>();
   exNamingList.forEach((e, i) => {
     if (typeof e.rule === "string" && typeof e.file === "string") {
@@ -348,59 +375,21 @@ function indexExceptions(
   const exTdupMap = indexPairMap(exTdupList, "type_duplicates", ["file_a", "type_a", "file_b", "type_b"], addV);
   const exFcloneList = exceptionLists.function_clones ?? [], exFcloneUsed = new Set<number>();
   const exFcloneMap = indexPairMap(exFcloneList, "function_clones", ["file_a", "func_a", "file_b", "func_b"], addV);
-  const exDconstList = exceptionLists.duplicate_constants ?? [], exDconstUsed = new Set<number>(), exDconstMap = new Map<string, number>();
-  exDconstList.forEach((e, i) => {
-    if (typeof e.name === "string" && typeof e.file === "string") exDconstMap.set(`${e.name}\0${e.file}`, i);
-    else addV("contract_schema", `exceptions.duplicate_constants[${i}] requires string 'name' and 'file' (fail-closed)`);
-  });
-  const exSwList = exceptionLists.single_writer ?? [], exSwUsed = new Set<number>(), exSwMap = new Map<string, number>();
-  exSwList.forEach((e, i) => {
-    const nm = "name" in e ? e.name : e.state;
-    if (typeof nm === "string" && typeof e.file === "string") exSwMap.set(`${nm}\0${e.file}`, i);
-    else addV("contract_schema", `exceptions.single_writer[${i}] requires string 'name'/'state' and 'file' (fail-closed)`);
-  });
-  const exWosList = exceptionLists.write_only_state ?? [], exWosUsed = new Set<number>(), exWosMap = new Map<string, number>();
-  exWosList.forEach((e, i) => {
-    const nm = "name" in e ? e.name : e.state;
-    if (typeof nm === "string" && typeof e.file === "string") exWosMap.set(`${nm}\0${e.file}`, i);
-    else addV("contract_schema", `exceptions.write_only_state[${i}] requires string 'name'/'state' and 'file' (fail-closed)`);
-  });
-  const exOrphanList = exceptionLists.orphan_modules ?? [], exOrphanUsed = new Set<number>(), exOrphanMap = new Map<string, number>();
-  exOrphanList.forEach((e, i) => {
-    if (typeof e.file === "string" && e.file.trim().length > 0) exOrphanMap.set(e.file, i);
-    else addV("contract_schema", `exceptions.orphan_modules[${i}] requires string 'file' (fail-closed)`);
-  });
-  const exUnusedList = exceptionLists.unused_exports ?? [], exUnusedUsed = new Set<number>(), exUnusedMap = new Map<string, number>();
-  exUnusedList.forEach((e, i) => {
-    if (typeof e.file === "string" && e.file.trim().length > 0 && typeof e.symbol === "string" && e.symbol.trim().length > 0) {
-      exUnusedMap.set(`${e.file}\0${e.symbol}`, i);
-    } else addV("contract_schema", `exceptions.unused_exports[${i}] requires non-empty string 'file' and 'symbol' (fail-closed)`);
-  });
-  const exDdfList = exceptionLists.dead_default_flags ?? [], exDdfUsed = new Set<number>(), exDdfMap = new Map<string, number>();
-  exDdfList.forEach((e, i) => {
-    if (
-      typeof e.file === "string" && e.file.trim().length > 0 &&
-      typeof e.symbol === "string" && e.symbol.trim().length > 0 &&
-      typeof e.param === "string" && e.param.trim().length > 0
-    ) {
-      exDdfMap.set(`${e.file}\0${e.symbol}\0${e.param}`, i);
-    } else addV("contract_schema", `exceptions.dead_default_flags[${i}] requires non-empty string 'file', 'symbol', and 'param' (fail-closed)`);
-  });
+  const exDconst = indexFieldMap(exceptionLists.duplicate_constants ?? [], "duplicate_constants", ["name", "file"], false, addV);
+  const exDfn = indexFieldMap(exceptionLists.duplicate_function_names ?? [], "duplicate_function_names", ["name", "file"], true, addV);
+  const exSw = indexStateMap(exceptionLists.single_writer ?? [], "single_writer", addV);
+  const exWos = indexStateMap(exceptionLists.write_only_state ?? [], "write_only_state", addV);
+  const exOrphan = indexFieldMap(exceptionLists.orphan_modules ?? [], "orphan_modules", ["file"], true, addV);
+  const exUnused = indexFieldMap(exceptionLists.unused_exports ?? [], "unused_exports", ["file", "symbol"], true, addV);
+  const exUnusedMethods = indexFieldMap(exceptionLists.unused_methods ?? [], "unused_methods", ["file", "symbol"], true, addV);
+  const exDdf = indexFieldMap(exceptionLists.dead_default_flags ?? [], "dead_default_flags", ["file", "symbol", "param"], true, addV);
   return {
-    exLayerList, exLayerUsed, exLayerMap,
+    exLayer, exEffect, exGw, exDconst, exDfn, exSw, exWos, exOrphan, exUnused, exUnusedMethods, exDdf,
     exCycleList, exCycleUsed, exCycleByKey,
     allowedCycleUsed, allowedCycleByKey,
-    exEffectList, exEffectUsed, exEffectMap,
-    exGwList, exGwUsed, exGwMap,
     exNamingList, exNamingUsed, exNamingMap,
     exTdupList, exTdupUsed, exTdupMap,
     exFcloneList, exFcloneUsed, exFcloneMap,
-    exDconstList, exDconstUsed, exDconstMap,
-    exSwList, exSwUsed, exSwMap,
-    exWosList, exWosUsed, exWosMap,
-    exOrphanList, exOrphanUsed, exOrphanMap,
-    exUnusedList, exUnusedUsed, exUnusedMap,
-    exDdfList, exDdfUsed, exDdfMap,
   };
 }
 
@@ -452,10 +441,10 @@ export function evaluateContract(
   const symlinkEdges = collectSymlinkViolationsAndEdges(repoRoot, graph, contract, indexedRoots, addV);
   const allEdges = [...graph.edges, ...symlinkEdges];
 
-  const { adjAll, adjVal } = checkLayerEdges(allEdges, layerAllow, isolatedGlobs, ex.exLayerMap, ex.exLayerUsed, addV);
+  const { adjAll, adjVal } = checkLayerEdges(allEdges, layerAllow, isolatedGlobs, ex.exLayer.map, ex.exLayer.used, addV);
   const knownLayerSet = new Set(layerAllow.keys());
-  checkEffectRules(graph, "effects" in contract ? contract.effects : [], knownLayerSet, ex.exEffectList, ex.exEffectMap, ex.exEffectUsed, addV);
-  checkGatewayRules(graph, "gateways" in contract ? contract.gateways : [], knownLayerSet, ex.exGwList, ex.exGwMap, ex.exGwUsed, addV, isTestOnlyFile);
+  checkEffectRules(graph, "effects" in contract ? contract.effects : [], knownLayerSet, ex.exEffect.list, ex.exEffect.map, ex.exEffect.used, addV);
+  checkGatewayRules(graph, "gateways" in contract ? contract.gateways : [], knownLayerSet, ex.exGw.list, ex.exGw.map, ex.exGw.used, addV, isTestOnlyFile);
   const truncatedSccs: TruncatedScc[] = [];
   checkLayerCycles(
     graph, adjAll, adjVal, contract,
@@ -469,33 +458,43 @@ export function evaluateContract(
   checkManifestRules(repoRoot, contract, addV);
   checkHygieneAndFunctionCaps(graph, contract, addV, isTestOnlyFile);
   checkStructuralHygiene(graph, contract, addV, isTestOnlyFile);
-  checkOrphanModules(graph, allEdges, contract, ex.exOrphanMap, ex.exOrphanUsed, addV, isTestOnlyFile);
-  checkUnusedExports(graph, contract, ex.exUnusedMap, ex.exUnusedUsed, addV, isTestOnlyFile);
-  checkDeadDefaultFlags(graph, contract, ex.exDdfMap, ex.exDdfUsed, addV, isTestOnlyFile);
-  checkDataBoundaries(graph, contract, ex.exSwMap, ex.exSwUsed, addV, isTestOnlyFile);
-  checkWriteOnlyState(graph, contract, ex.exWosMap, ex.exWosUsed, addV, isTestOnlyFile);
+  checkOrphanModules(graph, allEdges, contract, ex.exOrphan.map, ex.exOrphan.used, addV, isTestOnlyFile);
+  const liveMainFiles = isPlainObject(contract.hygiene) && contract.hygiene.strict_entry_doors === true
+    ? computeLiveMainFiles(graph, contract, isTestOnlyFile)
+    : undefined;
+  checkUnusedExports(graph, contract, ex.exUnused.map, ex.exUnused.used, addV, isTestOnlyFile, liveMainFiles);
+  checkUnusedMethods(graph, contract, ex.exUnusedMethods.map, ex.exUnusedMethods.used, addV, isTestOnlyFile, liveMainFiles);
+  checkDeadDefaultFlags(graph, contract, ex.exDdf.map, ex.exDdf.used, addV, isTestOnlyFile, liveMainFiles);
+  checkDataBoundaries(graph, contract, ex.exSw.map, ex.exSw.used, addV, isTestOnlyFile);
+  checkWriteOnlyState(graph, contract, ex.exWos.map, ex.exWos.used, addV, isTestOnlyFile);
   checkDedupRules(
     graph, contract, layerRank,
-    { typeDups: ex.exTdupMap, typeDupsUsed: ex.exTdupUsed, funcClones: ex.exFcloneMap, funcClonesUsed: ex.exFcloneUsed, dupConsts: ex.exDconstMap, dupConstsUsed: ex.exDconstUsed },
+    {
+      typeDups: ex.exTdupMap, typeDupsUsed: ex.exTdupUsed,
+      funcClones: ex.exFcloneMap, funcClonesUsed: ex.exFcloneUsed,
+      dupConsts: ex.exDconst.map, dupConstsUsed: ex.exDconst.used,
+      dupFnNames: ex.exDfn.map, dupFnNamesUsed: ex.exDfn.used,
+    },
     addV,
+    isTestOnlyFile,
   );
-
-  for (const [label, lst, used] of [
-    ["exceptions.layer_edges", ex.exLayerList, ex.exLayerUsed],
-    ["exceptions.cycles", ex.exCycleList, ex.exCycleUsed],
-    ["allowed_cycles", allowedCycles, ex.allowedCycleUsed],
-    ["exceptions.effects", ex.exEffectList, ex.exEffectUsed],
-    ["exceptions.gateways", ex.exGwList, ex.exGwUsed],
-    ["exceptions.naming", ex.exNamingList, ex.exNamingUsed],
-    ["exceptions.type_duplicates", ex.exTdupList, ex.exTdupUsed],
-    ["exceptions.function_clones", ex.exFcloneList, ex.exFcloneUsed],
-    ["exceptions.duplicate_constants", ex.exDconstList, ex.exDconstUsed],
-    ["exceptions.single_writer", ex.exSwList, ex.exSwUsed],
-    ["exceptions.write_only_state", ex.exWosList, ex.exWosUsed],
-    ["exceptions.orphan_modules", ex.exOrphanList, ex.exOrphanUsed],
-    ["exceptions.unused_exports", ex.exUnusedList, ex.exUnusedUsed],
-    ["exceptions.dead_default_flags", ex.exDdfList, ex.exDdfUsed],
-  ] as const) {
+  const unscannedSourceDirs = findUnscannedSourceDirs(repoRoot, contract);
+  if (isPlainObject(contract.hygiene) && contract.hygiene.forbid_unscanned_source_dirs === true) {
+    for (const dir of unscannedSourceDirs) {
+      addV("unscanned_source_dir", `directory '${dir}/' contains source files outside contract.scan_roots | FIX: Add '${dir}' to contract.scan_roots (and assign a layer), move files into an existing scan root, or exclude non-production directories in scan_excludes.`);
+    }
+  }
+  const excBuckets: readonly (readonly [string, readonly JsonObject[], ReadonlySet<number>])[] = [
+    ["exceptions.layer_edges", ex.exLayer.list, ex.exLayer.used], ["exceptions.cycles", ex.exCycleList, ex.exCycleUsed],
+    ["allowed_cycles", allowedCycles, ex.allowedCycleUsed], ["exceptions.effects", ex.exEffect.list, ex.exEffect.used],
+    ["exceptions.gateways", ex.exGw.list, ex.exGw.used], ["exceptions.naming", ex.exNamingList, ex.exNamingUsed],
+    ["exceptions.type_duplicates", ex.exTdupList, ex.exTdupUsed], ["exceptions.function_clones", ex.exFcloneList, ex.exFcloneUsed],
+    ["exceptions.duplicate_constants", ex.exDconst.list, ex.exDconst.used], ["exceptions.duplicate_function_names", ex.exDfn.list, ex.exDfn.used],
+    ["exceptions.single_writer", ex.exSw.list, ex.exSw.used], ["exceptions.write_only_state", ex.exWos.list, ex.exWos.used],
+    ["exceptions.orphan_modules", ex.exOrphan.list, ex.exOrphan.used], ["exceptions.unused_exports", ex.exUnused.list, ex.exUnused.used],
+    ["exceptions.unused_methods", ex.exUnusedMethods.list, ex.exUnusedMethods.used], ["exceptions.dead_default_flags", ex.exDdf.list, ex.exDdf.used],
+  ];
+  for (const [label, lst, used] of excBuckets) {
     lst.forEach((e, i) => {
       if (!used.has(i)) addV("stale_exception", `${label}[${i}] matches 0 violations — delete it: ${JSON.stringify(e)}`);
     });
@@ -513,7 +512,6 @@ export function evaluateContract(
   if (!baselineApplied && truncatedSccs.length > 0) {
     reconcileTruncatedSccs(graph, truncatedSccs, undefined, (rule, detail) => violations.push({ rule, detail }));
   }
-  const unscannedSourceDirs = findUnscannedSourceDirs(repoRoot, contract);
 
   return {
     ok: finalViolations.length === 0,
@@ -526,12 +524,13 @@ export function evaluateContract(
     ...(truncatedSccs.length > 0 ? { truncatedSccs } : {}),
     ...(unscannedSourceDirs.length > 0 ? { unscannedSourceDirs } : {}),
     debtCounts: {
-      layer_edges: ex.exLayerUsed.size, cycles: ex.exCycleUsed.size, effects: ex.exEffectUsed.size,
-      gateways: ex.exGwUsed.size, naming: ex.exNamingUsed.size, type_duplicates: ex.exTdupUsed.size,
-      function_clones: ex.exFcloneUsed.size, duplicate_constants: ex.exDconstUsed.size,
-      single_writer: ex.exSwUsed.size, write_only_state: ex.exWosUsed.size,
-      orphan_modules: ex.exOrphanUsed.size, unused_exports: ex.exUnusedUsed.size,
-      dead_default_flags: ex.exDdfUsed.size,
+      layer_edges: ex.exLayer.used.size, cycles: ex.exCycleUsed.size, effects: ex.exEffect.used.size,
+      gateways: ex.exGw.used.size, naming: ex.exNamingUsed.size, type_duplicates: ex.exTdupUsed.size,
+      function_clones: ex.exFcloneUsed.size, duplicate_constants: ex.exDconst.used.size,
+      duplicate_function_names: ex.exDfn.used.size,
+      single_writer: ex.exSw.used.size, write_only_state: ex.exWos.used.size,
+      orphan_modules: ex.exOrphan.used.size, unused_exports: ex.exUnused.used.size,
+      unused_methods: ex.exUnusedMethods.used.size, dead_default_flags: ex.exDdf.used.size,
     },
     violations: finalViolations,
   };

@@ -40,8 +40,8 @@ export const SECTION_SPECS: Readonly<Record<string, SectionSpec>> = {
   },
   dedup: {
     nonShrink: [],
-    nonGrow: ["allow_constant_names"],
-    flags: ["forbid_type_duplicates", "forbid_function_clones", "forbid_duplicate_constants"],
+    nonGrow: ["allow_constant_names", "allow_function_names"],
+    flags: ["forbid_type_duplicates", "forbid_function_clones", "forbid_duplicate_constants", "forbid_duplicate_function_names"],
     maxNums: ["min_type_fields", "min_type_similarity", "min_type_compat", "min_clone_loc", "min_clone_shingles", "min_clone_jaccard"],
   },
   hygiene: {
@@ -51,6 +51,7 @@ export const SECTION_SPECS: Readonly<Record<string, SectionSpec>> = {
       "forbid_inline_imports_layers",
       "forbid_orphan_modules_layers",
       "forbid_unused_exports_layers",
+      "forbid_unused_methods_layers",
       "forbid_dead_default_flags_layers",
     ],
     nonGrow: [],
@@ -58,6 +59,7 @@ export const SECTION_SPECS: Readonly<Record<string, SectionSpec>> = {
       "forbid_empty_layers", "forbid_missing_literal_layer_globs", "forbid_silent_except",
       "forbid_broken_calls", "forbid_missing_context_manager", "forbid_private_imports",
       "forbid_sys_path_mutation", "forbid_hardcoded_user_paths",
+      "strict_entry_doors", "forbid_unscanned_source_dirs",
     ],
     maxNums: ["max_function_loc", "max_file_loc", "max_dir_files", "max_function_params", "max_nesting_depth"],
   },
@@ -117,11 +119,14 @@ function excKey(kind: string, entry: unknown): string {
   if (kind === "function_clones") {
     return [`${strictStr(entry.file_a ?? "")}:${strictStr(entry.func_a ?? "")}`, `${strictStr(entry.file_b ?? "")}:${strictStr(entry.func_b ?? "")}`].sort(cmpStr).join("\0");
   }
+  if (kind === "duplicate_function_names") {
+    return `${strictStr(entry.name ?? "")}\0${strictStr(entry.file ?? "")}`;
+  }
   if (kind === "duplicate_constants" || kind === "single_writer" || kind === "write_only_state") {
     return `${strictStr(entry.name ?? entry.state ?? "")}\0${strictStr(entry.file ?? "")}`;
   }
   if (kind === "orphan_modules") return strictStr(entry.file ?? "");
-  if (kind === "unused_exports") return `${strictStr(entry.file ?? "")}\0${strictStr(entry.symbol ?? "")}`;
+  if (kind === "unused_exports" || kind === "unused_methods") return `${strictStr(entry.file ?? "")}\0${strictStr(entry.symbol ?? "")}`;
   if (kind === "dead_default_flags") return `${strictStr(entry.file ?? "")}\0${strictStr(entry.symbol ?? "")}\0${strictStr(entry.param ?? "")}`;
   return sortedJson(entry);
 }
@@ -421,8 +426,11 @@ export function checkBoundariesAndNaming(
     }
   }
   const oldHh = isPlainObject(oldData.hygiene) ? oldData.hygiene : null;
-  const hasUnusedExportsGate = Boolean(
-    oldHh && Array.isArray(oldHh.forbid_unused_exports_layers) && oldHh.forbid_unused_exports_layers.length > 0,
+  const hasPublicSymbolWiringGate = Boolean(
+    oldHh &&
+      ["forbid_unused_exports_layers", "forbid_unused_methods_layers"].some(
+        (k) => Array.isArray(oldHh[k]) && (oldHh[k] as unknown[]).length > 0,
+      ),
   );
   const hasNonEmptyAllowedPublicGlobs = (obj: unknown): boolean =>
     isPlainObject(obj) &&
@@ -433,8 +441,8 @@ export function checkBoundariesAndNaming(
     if (oldData.public_api_boundary.module_root && newData.public_api_boundary.module_root !== oldData.public_api_boundary.module_root) {
       errs.push(`${cpath}: public_api_boundary.module_root mutated (contract weakening forbidden)`);
     }
-  } else if (hasUnusedExportsGate && !isPlainObject(oldData.public_api_boundary) && hasNonEmptyAllowedPublicGlobs(newData.public_api_boundary)) {
-    errs.push(`${cpath}: public_api_boundary added with allowed_public_globs while hygiene.forbid_unused_exports_layers is active (contract weakening forbidden)`);
+  } else if (hasPublicSymbolWiringGate && !isPlainObject(oldData.public_api_boundary) && hasNonEmptyAllowedPublicGlobs(newData.public_api_boundary)) {
+    errs.push(`${cpath}: public_api_boundary added with allowed_public_globs while hygiene.forbid_unused_exports_layers/forbid_unused_methods_layers is active (contract weakening forbidden)`);
   }
   const newPubRoot = isPlainObject(newData.public_api_boundary) ? normalizeBoundaryRoot(newData.public_api_boundary.module_root) : "";
   const oldExtraRoots = new Set<string>();
@@ -457,8 +465,8 @@ export function checkBoundariesAndNaming(
         if (newPubRoot && normMr === newPubRoot) {
           errs.push(`${cpath}: extra_public_api_boundaries duplicates public_api_boundary.module_root '${normMr}' (contract weakening forbidden)`);
         }
-        if (hasUnusedExportsGate && !oldExtraRoots.has(normMr) && hasNonEmptyAllowedPublicGlobs(x)) {
-          errs.push(`${cpath}: extra_public_api_boundaries['${normMr}'] added with allowed_public_globs while hygiene.forbid_unused_exports_layers is active (contract weakening forbidden)`);
+        if (hasPublicSymbolWiringGate && !oldExtraRoots.has(normMr) && hasNonEmptyAllowedPublicGlobs(x)) {
+          errs.push(`${cpath}: extra_public_api_boundaries['${normMr}'] added with allowed_public_globs while hygiene.forbid_unused_exports_layers/forbid_unused_methods_layers is active (contract weakening forbidden)`);
         }
       }
     }

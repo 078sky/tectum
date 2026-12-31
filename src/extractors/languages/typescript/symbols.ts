@@ -105,6 +105,8 @@ function collectLocalExportedNames(sf: ts.SourceFile): Set<string> {
             }
           }
         }
+      } else if (ts.isPropertyAccessExpression(lhs) && isModuleExportsExpr(lhs.expression) && ts.isIdentifier(rhs)) {
+        names.add(rhs.text);
       }
     }
   }
@@ -121,6 +123,7 @@ interface RecordFnMeta {
   readonly declLine: number;
   readonly docNode: ts.Node;
   readonly isAmbient?: boolean;
+  readonly isAccessor?: boolean;
   readonly firstParamFallbackType?: string;
 }
 
@@ -129,7 +132,7 @@ function recordFn(
   fnNode: ts.SignatureDeclaration & { readonly body?: ts.ConciseBody },
   meta: RecordFnMeta,
 ): void {
-  const { name, owner, ownerPublic, access, kind, topLevel, declLine, docNode, isAmbient, firstParamFallbackType } = meta;
+  const { name, owner, ownerPublic, access, kind, topLevel, declLine, docNode, isAmbient, isAccessor, firstParamFallbackType } = meta;
   const { sf } = acc;
   const okKey = `${owner ?? ""}\0${name}`;
   const ownDoc = jsdocSummary(docNode, sf);
@@ -159,13 +162,14 @@ function recordFn(
   const loc = Math.max(1, endLine - declLine + 1);
   const metrics = fnNode.body ? scanBodyMetrics(fnNode.body, sf) : { bodyLoc: 1, bodyStmts: 0, maxNesting: 0, calls: [] };
   const shingles = fnNode.body && !isTestFilePath(acc.rel) && metrics.bodyStmts >= 3 ? astShingles(fnNode.body, sf) : [];
-  const hasCustomDecorator = Boolean(topLevel && ts.canHaveDecorators(docNode) && (ts.getDecorators(docNode)?.length ?? 0) > 0);
+  const hasCustomDecorator = Boolean(ts.canHaveDecorators(docNode) && (ts.getDecorators(docNode)?.length ?? 0) > 0);
   acc.functions.push({
     name, owner, ownerPublic, topLevel, access, kind, sig, paramTypes, returnType: retTy,
     doc, line: declLine, endLine, loc, effectiveLoc: loc,
     bodyLoc: metrics.bodyLoc, bodyStmts: metrics.bodyStmts, paramCount: fnNode.parameters.length,
     maxNesting: metrics.maxNesting, gpuJit: false,
     ...(hasCustomDecorator ? { hasCustomDecorator: true } : {}),
+    ...(isAccessor ? { isAccessor: true } : {}),
     untypedDictSlots: untypedSlots, tokenShingles: shingles,
     calls: metrics.calls, effects: [],
   });
@@ -300,7 +304,8 @@ function handleClassLike(acc: FileAccum, cls: ts.ClassLikeDeclaration, exp: bool
       if (!mnames.includes(mn)) mnames.push(mn);
       if (CLEANUP_METHOD_RE.test(mn.replace(/^_+/, ""))) hasCleanup = true;
       const priv = isMemberPrivate(mem, mn);
-      recordFn(acc, mem, { name: mn, owner: cname, ownerPublic: exp, access: exp && !priv ? "public" : "private", kind: "method", topLevel: false, declLine: ml, docNode: mem, isAmbient });
+      const isAccessor = ts.isGetAccessorDeclaration(mem) || ts.isSetAccessorDeclaration(mem);
+      recordFn(acc, mem, { name: mn, owner: cname, ownerPublic: exp, access: exp && !priv ? "public" : "private", kind: "method", topLevel: false, declLine: ml, docNode: mem, isAmbient, ...(isAccessor ? { isAccessor: true } : {}) });
     } else if (ts.isConstructorDeclaration(mem)) {
       for (const p of mem.parameters) {
         if (ts.isParameterPropertyDeclaration(p, mem) && ts.isIdentifier(p.name)) {
@@ -559,7 +564,11 @@ export function extractTsFileFacts(
           fnSigs: tsCalls.fnSigs,
           callSites: tsCalls.callSites,
           ...(tsCalls.localFnRefs.length > 0 ? { localFnRefs: tsCalls.localFnRefs } : {}),
+          ...(tsCalls.mainLocalFnRefs.length > 0 ? { mainLocalFnRefs: tsCalls.mainLocalFnRefs } : {}),
           ...(tsCalls.nonCallFnRefs.length > 0 ? { nonCallFnRefs: tsCalls.nonCallFnRefs } : {}),
+          ...(tsCalls.mainNonCallFnRefs.length > 0 ? { mainNonCallFnRefs: tsCalls.mainNonCallFnRefs } : {}),
+          ...(tsCalls.memberRefs.length > 0 ? { memberRefs: tsCalls.memberRefs } : {}),
+          ...(tsCalls.mainMemberRefs.length > 0 ? { mainMemberRefs: tsCalls.mainMemberRefs } : {}),
           ...(tsCalls.defaultExportFn ? { defaultExportFn: tsCalls.defaultExportFn } : {}),
           ...(tsCalls.localExportAliases ? { localExportAliases: tsCalls.localExportAliases } : {}),
         }

@@ -1,51 +1,31 @@
 /** Structural wiring gates: symbol-level unused public exports and dead default-false boolean flags. */
 
 import { DEFAULT_SCAN_ROOTS, isPlainObject, knownLayerIds } from "../core/contract.ts";
-import { isTestFilePath, matchGlob, normalizeBoundaryRoot } from "../core/glob.ts";
+import { isTestFilePath, matchGlob } from "../core/glob.ts";
 import { cmpStr } from "../core/graph.ts";
 import { expectedImportModule, type CallSiteFact, type GraphIR, type JsonObject } from "../core/ir.ts";
 import { matchImportTargetFiles, resolveFileCallSites, resolveReexportedFnSig, type FileCallResolution } from "./broken-calls.ts";
-
-const TS_BARREL_RE = /(?:^|\/)index\.(?:[cm]?ts|tsx|[cm]?js|jsx)$/;
+import {
+  buildMainFnSpans,
+  buildMainGuardSpans,
+  buildPublicApiAllowedPredicate,
+  collectStrictLibraryLayers,
+  getEntryDoorGlobs,
+  isBarrelFile,
+  isExcludedMainLine,
+  isLineInSpans,
+  isNonEntryLibraryFile,
+  isSkippedExportFile,
+} from "./gateway-checks.ts";
 
 function ownGet<T>(rec: Readonly<Record<string, T>>, key: string): T | undefined {
   return Object.hasOwn(rec, key) ? rec[key] : undefined;
-}
-
-function isBarrelFile(rel: string): boolean {
-  return rel === "__init__.py" || rel.endsWith("/__init__.py") || TS_BARREL_RE.test(rel);
-}
-
-function isSkippedExportFile(rel: string): boolean {
-  return isBarrelFile(rel) || rel === "__main__.py" || rel.endsWith("/__main__.py") || rel.endsWith(".d.ts");
 }
 
 function getScanRoots(contract: JsonObject): string[] {
   return Array.isArray(contract.scan_roots)
     ? contract.scan_roots.filter((r): r is string => typeof r === "string" && r.trim().length > 0)
     : [...DEFAULT_SCAN_ROOTS];
-}
-
-function getEntryDoorGlobs(contract: JsonObject): string[] {
-  return Array.isArray(contract.entry_doors)
-    ? contract.entry_doors.filter((g): g is string => typeof g === "string" && g.trim().length > 0)
-    : [];
-}
-
-function buildPublicApiAllowedPredicate(contract: JsonObject): (rel: string) => boolean {
-  const entries: unknown[] = [
-    ...("public_api_boundary" in contract ? [contract.public_api_boundary] : []),
-    ...(Array.isArray(contract.extra_public_api_boundaries) ? contract.extra_public_api_boundaries : []),
-  ];
-  const rules: { readonly prefix: string; readonly globs: readonly string[] }[] = [];
-  for (const cfg of entries) {
-    if (!isPlainObject(cfg)) continue;
-    const normRoot = normalizeBoundaryRoot(cfg.module_root);
-    if (!normRoot || !Array.isArray(cfg.allowed_public_globs)) continue;
-    const globs = cfg.allowed_public_globs.filter((g): g is string => typeof g === "string" && g.trim().length > 0);
-    if (globs.length > 0) rules.push({ prefix: `${normRoot}/`, globs });
-  }
-  return (rel: string): boolean => rules.some((r) => rel.startsWith(r.prefix) && r.globs.some((g) => matchGlob(rel, g)));
 }
 
 function resolveExportedLocalName(graph: GraphIR, dst: string, sym: string): string {
@@ -55,46 +35,19 @@ function resolveExportedLocalName(graph: GraphIR, dst: string, sym: string): str
   return aliased === "default" && info.defaultExportFn ? info.defaultExportFn : aliased;
 }
 
-function buildMainGuardSpans(graph: GraphIR): Map<string, readonly { readonly start: number; readonly end: number }[]> {
-  const spans = new Map<string, { readonly start: number; readonly end: number }[]>();
-  for (const rel of Object.keys(graph.files)) {
-    const info = ownGet(graph.files, rel)!;
-    const list: { readonly start: number; readonly end: number }[] = [];
-    for (const d of info.doors) {
-      if (d.kind === "entrypoint" && d.symbol === "__main__") {
-        list.push({ start: d.line, end: d.endLine ?? d.line });
-      }
-    }
-    if (list.length > 0) spans.set(rel, list);
-  }
-  return spans;
-}
-
-function isNonEntryMainGuardLine(
-  rel: string,
-  line: number,
-  graph: GraphIR,
-  mainSpans: ReadonlyMap<string, readonly { readonly start: number; readonly end: number }[]>,
-  entryDoors: readonly string[],
-  checkedLayers: ReadonlySet<string>,
-): boolean {
-  const spans = mainSpans.get(rel);
-  if (!spans?.some((s) => line >= s.start && line <= s.end)) return false;
-  if (entryDoors.some((g) => matchGlob(rel, g))) return false;
-  const layer = ownGet(graph.files, rel)?.layer;
-  return Boolean(layer && checkedLayers.has(layer));
-}
-
 function hasRuntimeValueSymbolUsage(
   graph: GraphIR,
   src: string,
   dst: string,
   sym: string,
   scanRoots: readonly string[],
+  opts?: { readonly isExcludedLine?: (line: number) => boolean; readonly includeMainRefs?: boolean },
 ): boolean {
   const info = ownGet(graph.files, src);
   if (!info) return false;
   const depFiles = ownGet(graph.uses, src) ?? [];
+  const isExcluded = opts?.isExcludedLine;
+  const includeMainRefs = opts?.includeMainRefs !== false;
   const impTargetsDst = (imp: GraphIR["files"][string]["imports"][number], checkSym?: string): boolean => {
     const expMod = expectedImportModule(src, info.module, imp);
     const targets = expMod ? matchImportTargetFiles(src, expMod, depFiles, graph.files, scanRoots) : [];
@@ -109,18 +62,17 @@ function hasRuntimeValueSymbolUsage(
     }
     return targets.length === 0 && !src.endsWith(".py") && depFiles.some((df) => df === dst || isBarrelFile(df));
   };
+  const hasNsMemberRef = (modKey: string): boolean => {
+    const prefix = `${modKey}.${sym}`;
+    if (info.nonCallFnRefs?.includes(prefix)) return true;
+    if (includeMainRefs && info.mainNonCallFnRefs?.includes(prefix)) return true;
+    return info.callSites.some((cs) => cs.module === modKey && cs.name === sym && !isExcluded?.(cs.line));
+  };
   for (const imp of info.imports) {
-    if (imp.typeOnly) continue;
+    if (imp.typeOnly || isExcluded?.(imp.line)) continue;
     if (imp.names.includes(sym) && impTargetsDst(imp, sym)) return true;
-    if (imp.names.includes("*") && imp.asname && impTargetsDst(imp, sym)) {
-      const prefix = `${imp.asname}.${sym}`;
-      if (info.nonCallFnRefs?.includes(prefix) || info.callSites.some((cs) => cs.module === imp.asname && cs.name === sym)) return true;
-    }
-    if (imp.names.length === 0 && impTargetsDst(imp, sym)) {
-      const modKey = imp.asname || imp.module;
-      const prefix = `${modKey}.${sym}`;
-      if (info.nonCallFnRefs?.includes(prefix) || info.callSites.some((cs) => cs.module === modKey && cs.name === sym)) return true;
-    }
+    if (imp.names.includes("*") && imp.asname && impTargetsDst(imp, sym) && hasNsMemberRef(imp.asname)) return true;
+    if (imp.names.length === 0 && impTargetsDst(imp, sym) && hasNsMemberRef(imp.asname || imp.module)) return true;
   }
   return false;
 }
@@ -183,24 +135,109 @@ function recordNonCallRefTargets(
   scanRoots: readonly string[],
   out: Set<string>,
   includeSameFile: boolean,
+  includeMainRefs = true,
 ): void {
   const info = ownGet(graph.files, src);
-  if (!info?.nonCallFnRefs) return;
-  for (const ref of info.nonCallFnRefs) {
-    const dot = ref.lastIndexOf(".");
-    if (dot > 0) {
-      const modPart = ref.slice(0, dot);
-      const symNm = ref.slice(dot + 1);
-      const mf = res.fullModFiles.get(modPart);
-      if (mf) {
-        const sig = resolveReexportedFnSig(graph, mf, symNm, scanRoots);
+  if (!info) return;
+  const refLists = includeMainRefs
+    ? [info.nonCallFnRefs, info.mainNonCallFnRefs]
+    : [info.nonCallFnRefs];
+  for (const refs of refLists) {
+    if (!refs) continue;
+    for (const ref of refs) {
+      const dot = ref.lastIndexOf(".");
+      if (dot > 0) {
+        const modPart = ref.slice(0, dot);
+        const symNm = ref.slice(dot + 1);
+        const mf = res.fullModFiles.get(modPart);
+        if (mf) {
+          const sig = resolveReexportedFnSig(graph, mf, symNm, scanRoots);
+          if (sig && (includeSameFile || sig.file !== src)) out.add(`${sig.file}\0${sig.name}`);
+        }
+      } else {
+        const sig = res.fullSigs.get(ref);
         if (sig && (includeSameFile || sig.file !== src)) out.add(`${sig.file}\0${sig.name}`);
       }
-    } else {
-      const sig = res.fullSigs.get(ref);
-      if (sig && (includeSameFile || sig.file !== src)) out.add(`${sig.file}\0${sig.name}`);
     }
   }
+}
+
+export function computeLiveMainFiles(
+  graph: GraphIR,
+  contract: JsonObject,
+  isTestOnlyFile?: (rel: string) => boolean,
+): Set<string> {
+  const hh = isPlainObject(contract.hygiene) ? contract.hygiene : {};
+  const strictLibLayers = collectStrictLibraryLayers(hh, new Set());
+  const isTestOnly = (rel: string): boolean => (isTestOnlyFile ? isTestOnlyFile(rel) : isTestFilePath(rel));
+  const scanRoots = getScanRoots(contract);
+  const entryDoors = getEntryDoorGlobs(contract);
+  const mainSpans = buildMainGuardSpans(graph);
+  const mainFnSpans = buildMainFnSpans(graph);
+  const allFiles = Object.keys(graph.files).sort(cmpStr);
+
+  const liveMainFiles = new Set<string>();
+  for (const rel of allFiles) {
+    if (!isTestOnly(rel) && !isNonEntryLibraryFile(rel, graph, entryDoors, strictLibLayers)) liveMainFiles.add(rel);
+  }
+  const refEdges: { readonly src: string; readonly dst: string; readonly inSrcMain: boolean }[] = [];
+  const isGuardLine = (rel: string, line: number): boolean =>
+    isNonEntryLibraryFile(rel, graph, entryDoors, strictLibLayers) && isLineInSpans(mainSpans.get(rel), line);
+
+  for (const ce of graph.callEdges) {
+    if (isTestOnly(ce.fromFile) || ce.fromFile === ce.toFile || ce.toFn !== "main" || isGuardLine(ce.fromFile, ce.line)) continue;
+    refEdges.push({ src: ce.fromFile, dst: ce.toFile, inSrcMain: isLineInSpans(mainFnSpans.get(ce.fromFile), ce.line) });
+  }
+  for (const src of allFiles) {
+    if (isTestOnly(src) || isBarrelFile(src)) continue;
+    const res = resolveFileCallSites(graph, src, scanRoots);
+    for (const { callSite: cs, sig } of res.resolvedCalls) {
+      if (sig.file === src || sig.name !== "main" || isGuardLine(src, cs.line)) continue;
+      refEdges.push({ src, dst: sig.file, inSrcMain: isLineInSpans(mainFnSpans.get(src), cs.line) });
+    }
+    const nonMainRefs = new Set<string>();
+    recordNonCallRefTargets(graph, src, res, scanRoots, nonMainRefs, false, false);
+    for (const fk of nonMainRefs) {
+      const sep = fk.indexOf("\0");
+      if (sep > 0 && fk.slice(sep + 1) === "main") refEdges.push({ src, dst: fk.slice(0, sep), inSrcMain: false });
+    }
+    const allRefs = new Set<string>();
+    recordNonCallRefTargets(graph, src, res, scanRoots, allRefs, false, true);
+    for (const fk of allRefs) {
+      if (nonMainRefs.has(fk)) continue;
+      const sep = fk.indexOf("\0");
+      if (sep > 0 && fk.slice(sep + 1) === "main") refEdges.push({ src, dst: fk.slice(0, sep), inSrcMain: true });
+    }
+    const info = ownGet(graph.files, src)!;
+    const depFiles = ownGet(graph.uses, src) ?? [];
+    for (const imp of info.imports) {
+      if (!imp.local || imp.typeOnly || imp.names.length === 0 || imp.names.includes("*") || isGuardLine(src, imp.line)) continue;
+      const expMod = expectedImportModule(src, info.module, imp);
+      const targets = expMod ? matchImportTargetFiles(src, expMod, depFiles, graph.files, scanRoots) : [];
+      const inSrcMain = isLineInSpans(mainFnSpans.get(src), imp.line);
+      for (const orig of imp.names) {
+        for (const tdf of targets) {
+          if (isTestOnly(tdf)) continue;
+          const resolved = resolveReexportedFnSig(graph, tdf, orig, scanRoots);
+          if (resolved && resolved.file !== src && resolved.name === "main" && !isTestOnly(resolved.file)) {
+            refEdges.push({ src, dst: resolved.file, inSrcMain });
+            break;
+          }
+        }
+      }
+    }
+  }
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const e of refEdges) {
+      if (!liveMainFiles.has(e.dst) && (!e.inSrcMain || liveMainFiles.has(e.src))) {
+        liveMainFiles.add(e.dst);
+        changed = true;
+      }
+    }
+  }
+  return liveMainFiles;
 }
 
 export function checkUnusedExports(
@@ -210,6 +247,7 @@ export function checkUnusedExports(
   exUnusedUsed: Set<number>,
   addV: (rule: string, detail: string) => void,
   isTestOnlyFile?: (rel: string) => boolean,
+  liveMainFilesOpt?: ReadonlySet<string>,
 ): void {
   const hh = contract.hygiene;
   if (!isPlainObject(hh) || !("forbid_unused_exports_layers" in hh)) return;
@@ -222,30 +260,46 @@ export function checkUnusedExports(
   if (rawLayers.length === 0) return;
 
   const checkedLayers = new Set<string>(rawLayers as string[]);
+  const strictEntryDoors = hh.strict_entry_doors === true;
+  const strictLibLayers = strictEntryDoors ? collectStrictLibraryLayers(hh, checkedLayers) : checkedLayers;
   const isTestOnly = (rel: string): boolean => (isTestOnlyFile ? isTestOnlyFile(rel) : isTestFilePath(rel));
   const scanRoots = getScanRoots(contract);
   const entryDoors = getEntryDoorGlobs(contract);
   const isPublicApiAllowed = buildPublicApiAllowedPredicate(contract);
   const mainSpans = buildMainGuardSpans(graph);
+  const mainFnSpans = strictEntryDoors ? buildMainFnSpans(graph) : new Map<string, readonly { readonly start: number; readonly end: number }[]>();
+  const liveMainFiles = strictEntryDoors ? (liveMainFilesOpt ?? computeLiveMainFiles(graph, contract, isTestOnlyFile)) : undefined;
+  const ignoreMainFnIn = (rel: string): boolean =>
+    strictEntryDoors && isNonEntryLibraryFile(rel, graph, entryDoors, strictLibLayers) && !liveMainFiles?.has(rel);
+  const isExcludedLine = (rel: string, line: number): boolean =>
+    isExcludedMainLine(rel, line, graph, mainSpans, mainFnSpans, entryDoors, strictLibLayers, strictEntryDoors, liveMainFiles);
+  const isDeadMainTarget = (dst: string, name: string): boolean =>
+    strictEntryDoors && name === "main" && isNonEntryLibraryFile(dst, graph, entryDoors, strictLibLayers) && !liveMainFiles?.has(dst);
   const allFiles = Object.keys(graph.files).sort(cmpStr);
 
   const doorFnKeys = new Set<string>();
   const nonMainDoorFiles = new Set<string>();
-  for (const d of graph.doors) {
-    if (d.kind === "entrypoint" && d.symbol === "__main__") continue;
-    nonMainDoorFiles.add(d.file);
-    if (d.symbol) doorFnKeys.add(`${d.file}\0${d.symbol}`);
+  if (!strictEntryDoors) {
+    for (const d of graph.doors) {
+      if (d.kind === "entrypoint" && d.symbol === "__main__") continue;
+      nonMainDoorFiles.add(d.file);
+      if (d.symbol) doorFnKeys.add(`${d.file}\0${d.symbol}`);
+    }
   }
 
   const usedProd = new Set<string>();
   for (const rel of allFiles) {
     if (isTestOnly(rel)) continue;
-    for (const nm of ownGet(graph.files, rel)?.localFnRefs ?? []) usedProd.add(`${rel}\0${nm}`);
+    const info = ownGet(graph.files, rel)!;
+    for (const nm of info.localFnRefs ?? []) usedProd.add(`${rel}\0${nm}`);
+    if (!ignoreMainFnIn(rel)) {
+      for (const nm of info.mainLocalFnRefs ?? []) usedProd.add(`${rel}\0${nm}`);
+    }
   }
   for (const ce of graph.callEdges) {
     if (isTestOnly(ce.fromFile)) continue;
     if (ce.fromFile === ce.toFile && ce.fromFn === ce.toFn) continue;
-    if (ce.fromFn === "<module>" && isNonEntryMainGuardLine(ce.fromFile, ce.line, graph, mainSpans, entryDoors, checkedLayers)) continue;
+    if (isExcludedLine(ce.fromFile, ce.line)) continue;
     usedProd.add(`${ce.toFile}\0${ce.toFn}`);
   }
   for (const [symKey, importers] of Object.entries(graph.symbolUsedBy)) {
@@ -253,33 +307,54 @@ export function checkUnusedExports(
     if (sep <= 0) continue;
     const dst = symKey.slice(0, sep);
     const sym = symKey.slice(sep + 2);
-    if (!importers.some((src) => !isTestOnly(src) && !isBarrelFile(src) && hasRuntimeValueSymbolUsage(graph, src, dst, sym, scanRoots))) continue;
-    usedProd.add(`${dst}\0${resolveExportedLocalName(graph, dst, sym)}`);
+    if (
+      !importers.some(
+        (src) =>
+          !isTestOnly(src) &&
+          !isBarrelFile(src) &&
+          hasRuntimeValueSymbolUsage(graph, src, dst, sym, scanRoots, {
+            isExcludedLine: (ln) => isExcludedLine(src, ln),
+            includeMainRefs: !ignoreMainFnIn(src),
+          }),
+      )
+    ) {
+      continue;
+    }
+    const localName = resolveExportedLocalName(graph, dst, sym);
+    if (isDeadMainTarget(dst, localName)) continue;
+    usedProd.add(`${dst}\0${localName}`);
   }
 
   for (const src of allFiles) {
     if (isTestOnly(src) || isBarrelFile(src)) continue;
     const info = ownGet(graph.files, src)!;
     const res = resolveFileCallSites(graph, src, scanRoots);
+    const dropMain = ignoreMainFnIn(src);
     for (const { callSite: cs, sig } of res.resolvedCalls) {
       const targetFn = ownGet(graph.files, sig.file)?.functions.find((f) => f.topLevel && f.owner === null && f.name === sig.name);
       if (src === sig.file && targetFn && cs.line >= targetFn.line && cs.line <= targetFn.endLine) continue;
-      if (!cs.inFn && isNonEntryMainGuardLine(src, cs.line, graph, mainSpans, entryDoors, checkedLayers)) continue;
+      if (isExcludedLine(src, cs.line)) continue;
       usedProd.add(`${sig.file}\0${sig.name}`);
     }
-    recordNonCallRefTargets(graph, src, res, scanRoots, usedProd, false);
+    recordNonCallRefTargets(graph, src, res, scanRoots, usedProd, false, !dropMain);
     const depFiles = ownGet(graph.uses, src) ?? [];
     for (const imp of info.imports) {
-      if (imp.typeOnly || imp.names.length === 0 || imp.names.includes("*")) continue;
+      if (imp.typeOnly || imp.names.length === 0 || imp.names.includes("*") || isExcludedLine(src, imp.line)) continue;
       const expMod = expectedImportModule(src, info.module, imp);
       const targets = expMod ? matchImportTargetFiles(src, expMod, depFiles, graph.files, scanRoots) : [];
       imp.names.forEach((orig, idx) => {
         const al = imp.aliases[idx] ?? orig;
         const bound = !imp.local ? res.fullSigs.get(al) : undefined;
-        if (bound && bound.file !== src) { usedProd.add(`${bound.file}\0${bound.name}`); return; }
+        if (bound && bound.file !== src) {
+          if (!isDeadMainTarget(bound.file, bound.name)) usedProd.add(`${bound.file}\0${bound.name}`);
+          return;
+        }
         for (const tdf of targets) {
           const resolved = resolveReexportedFnSig(graph, tdf, orig, scanRoots);
-          if (resolved && resolved.file !== src) { usedProd.add(`${resolved.file}\0${resolved.name}`); break; }
+          if (resolved && resolved.file !== src) {
+            if (!isDeadMainTarget(resolved.file, resolved.name)) usedProd.add(`${resolved.file}\0${resolved.name}`);
+            break;
+          }
         }
       });
     }
@@ -294,7 +369,7 @@ export function checkUnusedExports(
 
     for (const fn of info.functions) {
       if (!fn.topLevel || fn.owner !== null || fn.access !== "public") continue;
-      if (fn.name === "main" || (fn.name.startsWith("__") && fn.name.endsWith("__"))) continue;
+      if ((!strictEntryDoors && fn.name === "main") || (fn.name.startsWith("__") && fn.name.endsWith("__"))) continue;
       if (fn.hasCustomDecorator) continue;
       const fk = `${rel}\0${fn.name}`;
       if (doorFnKeys.has(fk) || (fn.name === "default" && nonMainDoorFiles.has(rel)) || usedProd.has(fk)) continue;
@@ -321,6 +396,7 @@ function collectInlineImportCallbackRefs(
   src: string,
   scanRoots: readonly string[],
   callbackRefs: Set<string>,
+  isExcludedLine?: (line: number) => boolean,
 ): void {
   const info = ownGet(graph.files, src);
   if (!info?.imports.some((imp) => imp.local && !imp.typeOnly)) return;
@@ -331,7 +407,7 @@ function collectInlineImportCallbackRefs(
     }
   };
   for (const imp of info.imports) {
-    if (!imp.local || imp.typeOnly) continue;
+    if (!imp.local || imp.typeOnly || isExcludedLine?.(imp.line)) continue;
     const expMod = expectedImportModule(src, info.module, imp);
     const targets = expMod ? matchImportTargetFiles(src, expMod, depFiles, graph.files, scanRoots) : [];
     if (imp.names.length === 0 || imp.names.includes("*")) {
@@ -383,6 +459,7 @@ export function checkDeadDefaultFlags(
   exDdfUsed: Set<number>,
   addV: (rule: string, detail: string) => void,
   isTestOnlyFile?: (rel: string) => boolean,
+  liveMainFilesOpt?: ReadonlySet<string>,
 ): void {
   const hh = contract.hygiene;
   if (!isPlainObject(hh) || !("forbid_dead_default_flags_layers" in hh)) return;
@@ -395,16 +472,26 @@ export function checkDeadDefaultFlags(
   if (rawLayers.length === 0) return;
 
   const checkedLayers = new Set<string>(rawLayers as string[]);
+  const strictEntryDoors = hh.strict_entry_doors === true;
+  const strictLibLayers = strictEntryDoors ? collectStrictLibraryLayers(hh, checkedLayers) : checkedLayers;
   const isTestOnly = (rel: string): boolean => (isTestOnlyFile ? isTestOnlyFile(rel) : isTestFilePath(rel));
   const scanRoots = getScanRoots(contract);
   const entryDoors = getEntryDoorGlobs(contract);
   const mainSpans = buildMainGuardSpans(graph);
+  const mainFnSpans = strictEntryDoors ? buildMainFnSpans(graph) : new Map<string, readonly { readonly start: number; readonly end: number }[]>();
+  const liveMainFiles = strictEntryDoors ? (liveMainFilesOpt ?? computeLiveMainFiles(graph, contract, isTestOnlyFile)) : undefined;
+  const ignoreMainFnIn = (rel: string): boolean =>
+    strictEntryDoors && isNonEntryLibraryFile(rel, graph, entryDoors, strictLibLayers) && !liveMainFiles?.has(rel);
+  const isExcludedLine = (rel: string, line: number): boolean =>
+    isExcludedMainLine(rel, line, graph, mainSpans, mainFnSpans, entryDoors, strictLibLayers, strictEntryDoors, liveMainFiles);
   const allFiles = Object.keys(graph.files).sort(cmpStr);
 
   const doorFnKeys = new Set<string>();
-  for (const d of graph.doors) {
-    if (d.kind === "entrypoint" && d.symbol === "__main__") continue;
-    if (d.symbol) doorFnKeys.add(`${d.file}\0${d.symbol}`);
+  if (!strictEntryDoors) {
+    for (const d of graph.doors) {
+      if (d.kind === "entrypoint" && d.symbol === "__main__") continue;
+      if (d.symbol) doorFnKeys.add(`${d.file}\0${d.symbol}`);
+    }
   }
 
   const prodCallsByFn = new Map<string, { externalCount: number; readonly allCalls: CallSiteFact[] }>();
@@ -413,8 +500,9 @@ export function checkDeadDefaultFlags(
   for (const src of allFiles) {
     if (isTestOnly(src)) continue;
     const res = resolveFileCallSites(graph, src, scanRoots);
+    const dropMain = ignoreMainFnIn(src);
     for (const { callSite: cs, sig } of res.resolvedCalls) {
-      if (!cs.inFn && isNonEntryMainGuardLine(src, cs.line, graph, mainSpans, entryDoors, checkedLayers)) continue;
+      if (isExcludedLine(src, cs.line)) continue;
       const targetFn = ownGet(graph.files, sig.file)?.functions.find((f) => f.topLevel && f.owner === null && f.name === sig.name);
       const isSelfCall = Boolean(src === sig.file && targetFn && cs.line >= targetFn.line && cs.line <= targetFn.endLine);
       const fk = `${sig.file}\0${sig.name}`;
@@ -423,8 +511,8 @@ export function checkDeadDefaultFlags(
       slot.allCalls.push(cs);
       if (!isSelfCall) slot.externalCount += 1;
     }
-    recordNonCallRefTargets(graph, src, res, scanRoots, callbackRefs, true);
-    collectInlineImportCallbackRefs(graph, src, scanRoots, callbackRefs);
+    recordNonCallRefTargets(graph, src, res, scanRoots, callbackRefs, true, !dropMain);
+    collectInlineImportCallbackRefs(graph, src, scanRoots, callbackRefs, (ln) => isExcludedLine(src, ln));
   }
 
   for (const rel of allFiles) {

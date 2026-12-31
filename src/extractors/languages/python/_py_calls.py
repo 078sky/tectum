@@ -194,12 +194,41 @@ class _CallVisitor(ScopedNodeVisitor):
         self.fn_depth = 0
         self.cls_depth = 0
         self._active_top_fn: str | None = None
+        self._active_class: str | None = None
+        self._active_method: str | None = None
         self._in_main_guard = False
         self._in_type_checking = False
         self._unpack_calls: dict[int, int] = {}
         self._callee_node_ids: set[int] = set()
         self.local_fn_refs: set[str] = set()
+        self.main_local_fn_refs: set[str] = set()
         self.non_call_fn_refs: set[str] = set()
+        self.main_non_call_fn_refs: set[str] = set()
+        self.member_refs: set[str] = set()
+        self.main_member_refs: set[str] = set()
+        self.main_guard_member_refs: set[str] = set()
+
+    def _add_local_fn_ref(self, name: str) -> None:
+        if self._active_top_fn == "main":
+            self.main_local_fn_refs.add(name)
+        else:
+            self.local_fn_refs.add(name)
+
+    def _add_non_call_fn_ref(self, ref: str) -> None:
+        if self._active_top_fn == "main":
+            self.main_non_call_fn_refs.add(ref)
+        else:
+            self.non_call_fn_refs.add(ref)
+
+    def _add_member_ref(self, attr: str) -> None:
+        if not attr or self._in_type_checking:
+            return
+        if self._in_main_guard:
+            self.main_guard_member_refs.add(attr)
+        elif self._active_top_fn == "main":
+            self.main_member_refs.add(attr)
+        else:
+            self.member_refs.add(attr)
 
     def _visit_fn_header(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         for d in node.decorator_list:
@@ -249,13 +278,17 @@ class _CallVisitor(ScopedNodeVisitor):
         self.scopes = [(sc, False) for sc, is_cls in saved if not is_cls]
         self.scopes.append((collect_local_bindings(node), False))
         prev_top = self._active_top_fn
+        prev_method = self._active_method
         if self.fn_depth == 0 and self.cls_depth == 0:
             self._active_top_fn = node.name
+        elif self.fn_depth == 0 and self.cls_depth > 0:
+            self._active_method = node.name
         self.fn_depth += 1
         for st in node.body:
             self.visit(st)
         self.fn_depth -= 1
         self._active_top_fn = prev_top
+        self._active_method = prev_method
         self.scopes = saved
 
     visit_AsyncFunctionDef = visit_FunctionDef
@@ -319,11 +352,17 @@ class _CallVisitor(ScopedNodeVisitor):
             self.visit(kw.value)
         cls_bound: set[str] = set()
         cls_globs: set[str] = set()
+        prev_cls = self._active_class
+        prev_method = self._active_method
+        self._active_class = node.name
+        self._active_method = None
         self.cls_depth += 1
         self.scopes.append((cls_bound, True))
         self._visit_class_stmts(node.body, cls_bound, cls_globs)
         self.scopes.pop()
         self.cls_depth -= 1
+        self._active_class = prev_cls
+        self._active_method = prev_method
 
     def _visit_lambda_body(self, body: ast.AST) -> None:
         self.fn_depth += 1
@@ -357,12 +396,21 @@ class _CallVisitor(ScopedNodeVisitor):
             dn = dotted_name(node.func.value)
             if dn:
                 mod, nm = dn, node.func.attr
+        if (
+            isinstance(node.func, ast.Name)
+            and node.func.id in ("getattr", "hasattr")
+            and not self.is_shadowed(node.func.id)
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[1].value, str)
+        ):
+            self._add_member_ref(node.args[1].value)
         if nm:
             shadow_key = mod.split(".")[0] if mod else nm
             if not self.is_shadowed(shadow_key):
                 self._mark_callee_chain(node.func)
                 if not self._in_main_guard and not self._in_type_checking and not mod and nm in self.top_fn_names and nm != self._active_top_fn:
-                    self.local_fn_refs.add(nm)
+                    self._add_local_fn_ref(nm)
                 kws = [kw.arg for kw in node.keywords if kw.arg is not None]
                 ul = self._unpack_calls.get(id(node))
                 is_relevant = bool(
@@ -402,12 +450,21 @@ class _CallVisitor(ScopedNodeVisitor):
         self.generic_visit(node)
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
+        if isinstance(node.ctx, ast.Load):
+            is_self_rec = (
+                self._active_method is not None
+                and node.attr == self._active_method
+                and isinstance(node.value, ast.Name)
+                and node.value.id in ("self", "cls", self._active_class)
+            )
+            if not is_self_rec:
+                self._add_member_ref(node.attr)
         if id(node) not in self._callee_node_ids and isinstance(node.ctx, ast.Load) and not self._in_main_guard and not self._in_type_checking:
             dn = dotted_name(node.value)
             if dn:
                 root = dn.split(".")[0]
                 if not self.is_shadowed(root) and root in self.imported_names:
-                    self.non_call_fn_refs.add(f"{dn}.{node.attr}")
+                    self._add_non_call_fn_ref(f"{dn}.{node.attr}")
                     self._mark_callee_chain(node.value)
         self.generic_visit(node)
 
@@ -415,16 +472,26 @@ class _CallVisitor(ScopedNodeVisitor):
         if id(node) not in self._callee_node_ids and isinstance(node.ctx, ast.Load) and not self._in_main_guard and not self._in_type_checking:
             if not self.is_shadowed(node.id):
                 if node.id in self.top_fn_names and node.id != self._active_top_fn:
-                    self.local_fn_refs.add(node.id)
-                    self.non_call_fn_refs.add(node.id)
+                    self._add_local_fn_ref(node.id)
+                    self._add_non_call_fn_ref(node.id)
                 elif node.id in self.imported_names or self.has_star_import:
-                    self.non_call_fn_refs.add(node.id)
+                    self._add_non_call_fn_ref(node.id)
 
 
-def collect_fn_sigs_and_calls(tree: ast.Module) -> tuple[dict[str, Any], list[dict[str, Any]], list[str], list[str]]:
-    """Collect module-level function signatures, scope-filtered call sites, and local/non-call function refs."""
+def collect_fn_sigs_and_calls(tree: ast.Module) -> dict[str, Any]:
+    """Collect module-level function signatures, scope-filtered call sites, and local/member refs."""
     fn_sigs, imported_names, has_star_import, top_fn_names, tc_names, typing_aliases = _collect_top_fn_sigs(tree)
     call_sites: list[dict[str, Any]] = []
     vis = _CallVisitor(call_sites, imported_names, has_star_import, top_fn_names, tc_names, typing_aliases)
     vis.visit(tree)
-    return fn_sigs, call_sites, sorted(vis.local_fn_refs), sorted(vis.non_call_fn_refs)
+    return {
+        "fnSigs": fn_sigs,
+        "callSites": call_sites,
+        "localFnRefs": sorted(vis.local_fn_refs),
+        "mainLocalFnRefs": sorted(vis.main_local_fn_refs),
+        "nonCallFnRefs": sorted(vis.non_call_fn_refs),
+        "mainNonCallFnRefs": sorted(vis.main_non_call_fn_refs),
+        "memberRefs": sorted(vis.member_refs),
+        "mainMemberRefs": sorted(vis.main_member_refs),
+        "mainGuardMemberRefs": sorted(vis.main_guard_member_refs),
+    }

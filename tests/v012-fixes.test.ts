@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { collectSourceFiles, loadContract } from "../src/core/contract.ts";
+import type { JsonObject } from "../src/core/ir.ts";
 import { buildRepoGraph } from "../src/engine/build-map.ts";
 import { evaluateContract } from "../src/engine/gate.ts";
 import { matchAreaFiles, renderArea } from "../src/engine/views-area.ts";
@@ -59,10 +60,10 @@ test("v0.1.2 P1 (#102, #107, #108): AGENTS.md no solo Turn-1 wait, git mv baseli
     gitRun(dir107, ["add", ".tectum", "AGENTS.md", ".githooks", ".agents"]);
     gitRun(dir107, ["commit", "-m", "add tectum baseline"]);
 
-    // Baseline check passes cleanly before renames
+    // Baseline check passes cleanly before renames (2 silent_except + 3 empty strict starter layers)
     const preCheck = evaluateContract(dir107, loadContract(dir107), { useCache: false });
     assert.equal(preCheck.ok, true, JSON.stringify(preCheck.violations));
-    assert.equal(preCheck.baselinedViolations, 2);
+    assert.equal(preCheck.baselinedViolations, 5);
 
     // Rename extension (.ts -> .tsx, T101) AND move directory (integration -> recurrence, T134)
     gitRun(dir107, ["mv", "src/ui/Toast.ts", "src/ui/Toast.tsx"]);
@@ -71,7 +72,7 @@ test("v0.1.2 P1 (#102, #107, #108): AGENTS.md no solo Turn-1 wait, git mv baseli
 
     const afterRename = evaluateContract(dir107, loadContract(dir107), { useCache: false });
     assert.equal(afterRename.ok, true, `renamed legacy files must match baseline without editing baseline.json:\n${JSON.stringify(afterRename.violations)}`);
-    assert.equal(afterRename.baselinedViolations, 2);
+    assert.equal(afterRename.baselinedViolations, 5);
 
     // RED proof for #107: adding a SECOND (new) silent_except inside the renamed file MUST fail closed!
     fs.appendFileSync(path.join(dir107, "src/ui/Toast.tsx"), "\nexport function secondBad(v: string): void { try { JSON.parse(v); } catch {} }\n");
@@ -90,7 +91,8 @@ test("v0.1.2 P1 (#102, #107, #108): AGENTS.md no solo Turn-1 wait, git mv baseli
       "src/keep.ts": "export const KEEP = 1;\n",
     });
     initProject(dir108, { strict: true });
-    const c108 = loadContract(dir108);
+    const raw108 = loadContract(dir108);
+    const c108: JsonObject = { ...raw108, hygiene: { ...(raw108.hygiene as JsonObject), forbid_empty_layers: false } };
     const files108 = collectSourceFiles(dir108, c108);
     assert.ok(!files108.includes("src/component-index.js"), `gitignored barrel must be excluded: ${JSON.stringify(files108)}`);
     assert.ok(!files108.includes("src/generated/autogen.ts"), `gitignored dir must be excluded: ${JSON.stringify(files108)}`);

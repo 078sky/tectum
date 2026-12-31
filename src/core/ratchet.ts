@@ -41,7 +41,7 @@ const TOP_NON_SHRINKING = [
   "languages", "scan_roots", "scan_extensions", "frozen", "isolated_siblings",
   "strict_type_cycle_layers", "entry_doors", "coupled_extra_globs",
 ] as const;
-const TOP_NON_GROWING = ["scan_excludes"] as const;
+const TOP_NON_GROWING = ["scan_excludes", "test_roots"] as const;
 
 function canonicalLang(raw: string): string {
   const low = raw.trim().toLowerCase();
@@ -141,9 +141,13 @@ function checkHooksHygieneAndCaps(
   const newHh = isPlainObject(newData.hygiene) ? newData.hygiene : null;
   const hasEntryDoorGate = Boolean(
     oldHh &&
-      ["forbid_orphan_modules_layers", "forbid_unused_exports_layers", "forbid_dead_default_flags_layers"].some(
-        (k) => Array.isArray(oldHh[k]) && (oldHh[k] as unknown[]).length > 0,
-      ),
+      (oldHh.strict_entry_doors === true ||
+        [
+          "forbid_orphan_modules_layers",
+          "forbid_unused_exports_layers",
+          "forbid_unused_methods_layers",
+          "forbid_dead_default_flags_layers",
+        ].some((k) => Array.isArray(oldHh[k]) && (oldHh[k] as unknown[]).length > 0)),
   );
   if (hasEntryDoorGate) {
     errs.push(
@@ -362,6 +366,7 @@ export const UNBASELINABLE_RULES: ReadonlySet<string> = new Set([
   "unassigned_file",
   "baseline_schema",
   "gateway_zero_owner",
+  "unscanned_source_dir",
 ]);
 
 export function violationFingerprint(rule: string, detail: string): string {

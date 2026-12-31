@@ -4,10 +4,15 @@
 import path from "node:path";
 
 import { DEFAULT_SCAN_ROOTS, isPlainObject, isStrictInt, knownLayerIds } from "../core/contract.ts";
-import { detectDuplicateConstants, detectShingleClones, detectStructuralTypeDuplicates } from "../core/dedup.ts";
+import {
+  detectDuplicateConstants,
+  detectDuplicateFunctionNames,
+  detectShingleClones,
+  detectStructuralTypeDuplicates,
+} from "../core/dedup.ts";
 import { isTestFilePath, matchGlob } from "../core/glob.ts";
 import { cmpStr } from "../core/graph.ts";
-import type { DependencyEdge, GraphIR, JsonObject } from "../core/ir.ts";
+import type { GraphIR, JsonObject } from "../core/ir.ts";
 import { checkBrokenCalls } from "./broken-calls.ts";
 
 export interface DedupExceptionMaps {
@@ -17,6 +22,8 @@ export interface DedupExceptionMaps {
   readonly funcClonesUsed: Set<number>;
   readonly dupConsts: ReadonlyMap<string, number>;
   readonly dupConstsUsed: Set<number>;
+  readonly dupFnNames?: ReadonlyMap<string, number>;
+  readonly dupFnNamesUsed?: Set<number>;
 }
 
 export function checkDataBoundaries(
@@ -250,9 +257,18 @@ export function checkStructuralHygiene(
   for (const bk of [
     "forbid_silent_except", "forbid_missing_context_manager", "forbid_private_imports",
     "forbid_sys_path_mutation", "forbid_hardcoded_user_paths", "forbid_broken_calls",
+    "strict_entry_doors", "forbid_unscanned_source_dirs",
   ] as const) {
     if (bk in hh && typeof hh[bk] !== "boolean") {
       addV("hygiene", `hygiene.${bk} must be a boolean (fail-closed)`);
+    }
+  }
+  if (hh.strict_entry_doors === true) {
+    const entryDoors = Array.isArray(contract.entry_doors)
+      ? contract.entry_doors.filter((g): g is string => typeof g === "string" && g.trim().length > 0)
+      : [];
+    if (entryDoors.length === 0) {
+      addV("hygiene", "hygiene.strict_entry_doors requires a non-empty contract.entry_doors list (fail-closed)");
     }
   }
   const maxFileLoc = checkPosInt("max_file_loc");
@@ -354,117 +370,13 @@ export function checkStructuralHygiene(
   }
 }
 
-export function checkOrphanModules(
-  graph: GraphIR,
-  edges: readonly DependencyEdge[],
-  contract: JsonObject,
-  exOrphan: ReadonlyMap<string, number>,
-  exOrphanUsed: Set<number>,
-  addV: (rule: string, detail: string) => void,
-  isTestOnlyFile?: (rel: string) => boolean,
-): void {
-  const hh = contract.hygiene;
-  if (!isPlainObject(hh) || !("forbid_orphan_modules_layers" in hh)) return;
-  const knownLayers = knownLayerIds(contract);
-  const rawOrphan = hh.forbid_orphan_modules_layers;
-  if (!Array.isArray(rawOrphan) || rawOrphan.some((x) => typeof x !== "string" || !knownLayers.has(x))) {
-    addV("hygiene", "hygiene.forbid_orphan_modules_layers must be a list of known layer IDs (fail-closed)");
-    return;
-  }
-  if (rawOrphan.length === 0) return;
-
-  const orphanLayers = new Set<string>(rawOrphan as string[]);
-  const isTestOnly = (rel: string): boolean => (isTestOnlyFile ? isTestOnlyFile(rel) : isTestFilePath(rel));
-  const entryDoors = Array.isArray(contract.entry_doors)
-    ? contract.entry_doors.filter((g): g is string => typeof g === "string" && g.trim().length > 0)
-    : [];
-  const doorFiles = new Set<string>(graph.doors.map((d) => d.file));
-  const allFiles = Object.keys(graph.files).sort(cmpStr);
-
-  const prodAdj = new Map<string, string[]>();
-  const reachable = new Set<string>();
-  const queue: string[] = [];
-  const enqueue = (rel: string): void => {
-    if (!reachable.has(rel)) {
-      reachable.add(rel);
-      queue.push(rel);
-    }
-  };
-
-  for (const e of edges) {
-    if (!Object.hasOwn(graph.files, e.to) || isTestOnly(e.to)) continue;
-    if (Object.hasOwn(graph.files, e.from)) {
-      if (isTestOnly(e.from)) continue;
-      let next = prodAdj.get(e.from);
-      if (!next) {
-        next = [];
-        prodAdj.set(e.from, next);
-      }
-      next.push(e.to);
-    } else if (e.symbols.includes("<dir-symlink>") && e.fromLayer !== null && !orphanLayers.has(e.fromLayer)) {
-      const dirProbe = e.from ? `${e.from}/__dir__` : "__dir__";
-      if (!isTestOnly(dirProbe)) enqueue(e.to);
-    }
-  }
-
-  for (const rel of allFiles) {
-    if (isTestOnly(rel)) continue;
-    const info = graph.files[rel]!;
-    if (
-      (info.layer !== null && !orphanLayers.has(info.layer)) ||
-      doorFiles.has(rel) ||
-      info.doors.length > 0 ||
-      entryDoors.some((g) => matchGlob(rel, g))
-    ) {
-      enqueue(rel);
-    }
-  }
-
-  for (let head = 0; head < queue.length; head += 1) {
-    const cur = queue[head]!;
-    if (cur.endsWith(".py")) {
-      let dir = path.posix.dirname(cur);
-      while (dir && dir !== ".") {
-        const initRel = `${dir}/__init__.py`;
-        if (Object.hasOwn(graph.files, initRel) && !isTestOnly(initRel)) enqueue(initRel);
-        const parent = path.posix.dirname(dir);
-        if (parent === dir) break;
-        dir = parent;
-      }
-    }
-    const nexts = prodAdj.get(cur);
-    if (nexts) {
-      for (const nxt of nexts) enqueue(nxt);
-    }
-  }
-
-  for (const rel of allFiles) {
-    if (isTestOnly(rel) || path.posix.basename(rel) === "__init__.py") continue;
-    const info = graph.files[rel]!;
-    if (!info.layer || !orphanLayers.has(info.layer) || reachable.has(rel)) continue;
-    const exIdx = exOrphan.get(rel);
-    if (exIdx !== undefined) {
-      exOrphanUsed.add(exIdx);
-      continue;
-    }
-    const importers = Object.hasOwn(graph.usedBy, rel) ? graph.usedBy[rel]! : [];
-    const testImporters = importers.filter((imp) => isTestOnly(imp));
-    const fixNote = testImporters.length > 0
-      ? `Wire '${rel}' into production code (currently imported only by tests: ${testImporters.slice(0, 3).join(", ")}), mark it in entry_doors, or delete it.`
-      : `Wire '${rel}' into production code, mark it in entry_doors if dynamically loaded, or delete the unused module.`;
-    addV(
-      "orphan_module",
-      `${rel} (${info.layer}) is unreachable from any production entrypoint or non-checked layer | FIX: ${fixNote}`,
-    );
-  }
-}
-
 export function checkDedupRules(
   graph: GraphIR,
   contract: JsonObject,
   layerRank: Readonly<Record<string, number>>,
   ex: DedupExceptionMaps,
   addV: (rule: string, detail: string) => void,
+  isTestOnlyFile?: (rel: string) => boolean,
 ): void {
   const dd = contract.dedup;
   if ("dedup" in contract && !isPlainObject(dd)) {
@@ -487,9 +399,14 @@ export function checkDedupRules(
       return;
     }
   }
-  for (const bk of ["forbid_type_duplicates", "forbid_function_clones", "forbid_duplicate_constants"] as const) {
+  for (const bk of ["forbid_type_duplicates", "forbid_function_clones", "forbid_duplicate_constants", "forbid_duplicate_function_names"] as const) {
     if (bk in dd && typeof dd[bk] !== "boolean") {
       addV("dedup", `dedup.${bk} must be a boolean (fail-closed)`);
+    }
+  }
+  for (const lk of ["allow_constant_names", "allow_function_names"] as const) {
+    if (lk in dd && (!Array.isArray(dd[lk]) || (dd[lk] as unknown[]).some((x) => typeof x !== "string"))) {
+      addV("dedup", `dedup.${lk} must be a list of strings (fail-closed)`);
     }
   }
   if (dd.forbid_type_duplicates === true) {
@@ -526,22 +443,38 @@ export function checkDedupRules(
   }
   if (dd.forbid_duplicate_constants === true) {
     const rawAllow = "allow_constant_names" in dd ? dd.allow_constant_names : [];
-    if (!Array.isArray(rawAllow) || rawAllow.some((x) => typeof x !== "string")) {
-      addV("dedup", "dedup.allow_constant_names must be a list of strings (fail-closed)");
-      return;
+    if (Array.isArray(rawAllow) && rawAllow.every((x) => typeof x === "string")) {
+      const cdups = detectDuplicateConstants(graph.files, { layerRank, allowNames: new Set(rawAllow as string[]) });
+      const shortVal = (v: string): string => {
+        const c = v.replace(/\s+/g, " ").trim();
+        return c.length > 60 ? `${c.slice(0, 57)}...` : c;
+      };
+      for (const cd of cdups) {
+        const exIdx = ex.dupConsts.get(`${cd.name}\0${cd.dupFile}`);
+        if (exIdx !== undefined) { ex.dupConstsUsed.add(exIdx); continue; }
+        if (cd.valueDrift) {
+          addV("duplicate_constant", `${cd.dupFile}:${cd.dupLine} constant '${cd.name}'=${shortVal(cd.dupValue)} drifts from canonical ${cd.canonFile}:${cd.canonLine} (${shortVal(cd.canonValue)}) | FIX: Import '${cd.name}' from ${cd.canonFile}.`);
+        } else {
+          addV("duplicate_constant", `${cd.dupFile}:${cd.dupLine} constant '${cd.name}' duplicates ${cd.canonFile}:${cd.canonLine} '${cd.canonName}' | FIX: Import '${cd.canonName}' from ${cd.canonFile}.`);
+        }
+      }
     }
-    const cdups = detectDuplicateConstants(graph.files, { layerRank, allowNames: new Set(rawAllow) });
-    const shortVal = (v: string): string => {
-      const c = v.replace(/\s+/g, " ").trim();
-      return c.length > 60 ? `${c.slice(0, 57)}...` : c;
-    };
-    for (const cd of cdups) {
-      const exIdx = ex.dupConsts.get(`${cd.name}\0${cd.dupFile}`);
-      if (exIdx !== undefined) { ex.dupConstsUsed.add(exIdx); continue; }
-      if (cd.valueDrift) {
-        addV("duplicate_constant", `${cd.dupFile}:${cd.dupLine} constant '${cd.name}'=${shortVal(cd.dupValue)} drifts from canonical ${cd.canonFile}:${cd.canonLine} (${shortVal(cd.canonValue)}) | FIX: Import '${cd.name}' from ${cd.canonFile}.`);
-      } else {
-        addV("duplicate_constant", `${cd.dupFile}:${cd.dupLine} constant '${cd.name}' duplicates ${cd.canonFile}:${cd.canonLine} '${cd.canonName}' | FIX: Import '${cd.canonName}' from ${cd.canonFile}.`);
+  }
+  if (dd.forbid_duplicate_function_names === true) {
+    const rawAllowFns = "allow_function_names" in dd ? dd.allow_function_names : [];
+    if (Array.isArray(rawAllowFns) && rawAllowFns.every((x) => typeof x === "string")) {
+      const fdups = detectDuplicateFunctionNames(graph.files, {
+        layerRank,
+        allowNames: new Set(rawAllowFns as string[]),
+        ...(isTestOnlyFile ? { isTestOnlyFile } : {}),
+      });
+      for (const fd of fdups) {
+        const exIdx = ex.dupFnNames?.get(`${fd.name}\0${fd.dupFile}`);
+        if (exIdx !== undefined) { ex.dupFnNamesUsed?.add(exIdx); continue; }
+        addV(
+          "duplicate_function_name",
+          `${fd.dupFile}:${fd.dupLine} public function '${fd.name}' duplicates canonical ${fd.canonFile}:${fd.canonLine} | FIX: Reuse '${fd.name}' from ${fd.canonFile} or rename if genuinely distinct.`,
+        );
       }
     }
   }

@@ -14,7 +14,7 @@ All schema validation is **fail-closed**: invalid types, unknown exception categ
 | `description` | `string` | — | Unrestricted | Human-readable summary of the contract. |
 | `languages` | `string[]` | Inferred from `scan_extensions` | Non-shrinking | Active extractors. Aliases (`ts`, `tsx`, `js`, `jsx`, `javascript` → `"typescript"`; `py` → `"python"`) are canonicalized. |
 | `scan_roots` | `string[]` | Required (`["src"]` fallback in FS helper; empty fails `scan_zero_files`) | Non-shrinking, non-empty | Repo-relative directories or files to scan (no `..` or absolute paths). |
-| `test_roots` | `string[]` | `[]` | Unrestricted | Optional repo-relative test directories indexed for map views (`area`/`flow`) while excluded from production-only hygiene/naming caps. |
+| `test_roots` | `string[]` | `[]` | Non-growing | Optional repo-relative test directories indexed for map views (`area`/`flow`) while excluded from production-only hygiene/naming caps. |
 | `scan_extensions` | `string[]` | `[".ts", ".tsx", ".py"]` | Non-shrinking | File extensions included in graph extraction. |
 | `scan_excludes` | `string[]` | `["**/.build/**", "**/DerivedData/**", "**/.venv/**", "**/__pycache__/**", "**/node_modules/**", "**/dist/**", "**/.claude/**"]` | Non-growing | POSIX globs excluded from scanning. Does not hide governance or TS/JS resolution config files from `git-guard` partial-index checks. |
 | `layers` | `Layer[]` | **Required (non-empty)** | Monotonic (partitioning allowed) | Ordered layer definitions; **first matching glob wins**. |
@@ -26,14 +26,14 @@ All schema validation is **fail-closed**: invalid types, unknown exception categ
 | `effects` | `EffectRule[]` | `[]` | No deletions or mutations; `forbidden_layers` non-shrinking | Bans specific imports or source regex patterns inside pure layers. |
 | `gateways` | `GatewayRule[]` | `[]` | No deletions or regex mutations; `owners` non-growing; `scopes` non-shrinking (partition-aware) | Single-gateway / approved-owner enforcement: restricts matching imports or source patterns in `scopes` to approved `owners` globs. |
 | `capabilities` | `Record<string, CapabilitySpec>` | `{}` | No deletions; `single_owner` & `owner_layer` locked | Declares architectural capability ownership IDs used by `@capability: <id>` tags. |
-| `entry_doors` | `string[]` | `[]` | Non-shrinking (also non-growing once `hygiene.forbid_orphan_modules_layers`, `forbid_unused_exports_layers`, or `forbid_dead_default_flags_layers` is active) | File globs that must each carry a valid `@capability: <id>` tag (`capability_missing`) and act as reachability/exemption roots for wiring gates. A glob matching 0 files fails `entry_door_zero_match`. |
+| `entry_doors` | `string[]` | `[]` | Non-shrinking (also non-growing once `hygiene.strict_entry_doors`, `forbid_orphan_modules_layers`, `forbid_unused_exports_layers`, `forbid_unused_methods_layers`, or `forbid_dead_default_flags_layers` is active) | File globs that must each carry a valid `@capability: <id>` tag (`capability_missing`) and act as reachability/exemption roots for wiring gates. A glob matching 0 files fails `entry_door_zero_match`. |
 | `naming` | `NamingConfig` | `{}` | Lists/flags monotonic; `capability_id_regex` immutable | File, directory, function, docstring, capability-ID, and physical-unit naming rules. |
-| `public_api_boundary` | `PublicApiBoundary` | — | `module_root` immutable; types non-shrinking; globs non-growing (and cannot introduce non-empty `allowed_public_globs` once `hygiene.forbid_unused_exports_layers` is active) | Restricts which files under a module root may expose public symbols and what types appear in their signatures. |
-| `extra_public_api_boundaries` | `PublicApiBoundary[]` | `[]` | Same per `module_root`; no deletions or duplicates of `public_api_boundary.module_root` (cannot add new entries with non-empty `allowed_public_globs` once `hygiene.forbid_unused_exports_layers` is active) | Additional `public_api_boundary` entries for multi-package repos (unique `module_root` per entry). |
+| `public_api_boundary` | `PublicApiBoundary` | — | `module_root` immutable; types non-shrinking; globs non-growing (and cannot introduce non-empty `allowed_public_globs` once `hygiene.forbid_unused_exports_layers` or `forbid_unused_methods_layers` is active) | Restricts which files under a module root may expose public symbols and what types appear in their signatures. |
+| `extra_public_api_boundaries` | `PublicApiBoundary[]` | `[]` | Same per `module_root`; no deletions or duplicates of `public_api_boundary.module_root` (cannot add new entries with non-empty `allowed_public_globs` once `hygiene.forbid_unused_exports_layers` or `forbid_unused_methods_layers` is active) | Additional `public_api_boundary` entries for multi-package repos (unique `module_root` per entry). |
 | `manifest_checks` | `ManifestCheck[]` | `[]` | No deletions, mutations, or newly narrowed scopes | Regex prohibitions on repository manifest files (e.g., `package.json`, `pyproject.toml`). |
 | `coupled_extra_globs` | `string[]` | `[]` | Non-shrinking | Non-scanned repo-relative globs (docs, SQL, config, scripts) scanned for `COUPLED: <id>` tags. |
 | `data_boundaries` | `DataBoundariesConfig` | — | Flags monotonic; `model_layers` non-growing once set; `forbid_untyped_dict_layers` non-shrinking | Domain-model placement, immutability, untyped `dict`/`any` bans, and Single-Writer state ownership. |
-| `dedup` | `DedupConfig` | — | Flags monotonic; numeric caps non-increasing; `allow_constant_names` non-growing | Structural type-duplicate, function-clone, and duplicate-constant checks. |
+| `dedup` | `DedupConfig` | — | Flags monotonic; numeric caps non-increasing; `allow_constant_names` & `allow_function_names` non-growing | Structural type-duplicate, function-clone, duplicate-constant, and duplicate-function-name checks. |
 | `hygiene` | `HygieneConfig` | — | Flags monotonic; numeric caps non-increasing; layer lists non-shrinking | LOC/size caps, silent-catch bans, resource hygiene, inline imports, hardcoded paths, and Python broken-call checks. |
 | `hooks` | `HooksConfig` | See [`hooks`](#hooks) | Lists/flags monotonic; `stamp_filename` & `check_command` immutable | Protected branches, append-only ledgers, isolated commits, and verification stamps. |
 | `exceptions` | `ExceptionsConfig` | All lists `[]` | **Debt may only shrink** (no new entries) | Temporary grandfathered violations. Unused entries fail `stale_exception`. |
@@ -194,6 +194,8 @@ Array of regex guardrails over arbitrary repo files:
 | `min_clone_jaccard` | `number ∈ (0, 1]` | `0.45` (`0.65` in `init`, `0.55` in `--strict`) | — | Minimum Jaccard similarity to report a clone. |
 | `forbid_duplicate_constants` | `boolean` | `false` (`true` in `init`) | `duplicate_constant` | Detects duplicated or value-drifting exported constants across files. |
 | `allow_constant_names` | `string[]` | `[]` | — | Exact constant names exempt from `duplicate_constant`. |
+| `forbid_duplicate_function_names` | `boolean` | `false` (`true` in `init --strict`) | `duplicate_function_name` | Detects public top-level functions with identical names across distinct production modules of the same language (excludes tests, barrels, `main`, `default`, and dunders). |
+| `allow_function_names` | `string[]` | `[]` | — | Exact function names exempt from `duplicate_function_name`. |
 
 ---
 
@@ -219,9 +221,12 @@ Array of regex guardrails over arbitrary repo files:
 | `forbid_empty_layers` | `boolean` | `false` | `layer_zero_match` | Fails if any declared layer matches 0 scanned files. |
 | `forbid_missing_literal_layer_globs` | `boolean` | `false` | `layer_glob_zero_match` | Fails if any non-wildcard literal glob in `layers[].globs` matches 0 files. |
 | `forbid_stored_static_var_layers` | `string[]` | `[]` | `stored_static_var` | Layer IDs forbidding mutable static/file-scope stored properties. |
-| `forbid_orphan_modules_layers` | `string[]` | `[]` | `orphan_module` | Layer IDs requiring every production module to be transitively reachable (via production imports/symlinks, excluding test-only files) from a non-checked layer, `entry_doors` match, or detected door in `graph.doors` (skips Python `__init__.py`). |
-| `forbid_unused_exports_layers` | `string[]` | `[]` | `unused_export` | Layer IDs requiring every public top-level function (excluding tests, barrels, `entry_doors`, doors, framework-decorated handlers, `main`, and dunders) to have at least 1 non-barrel production caller or reference (ignoring non-entrypoint `if __name__ == "__main__":` guards). |
-| `forbid_dead_default_flags_layers` | `string[]` | `[]` | `dead_default_flag` | Layer IDs flagging public top-level functions with boolean default-`False`/`false` parameters (including TS options-object defaults) that are called in production (`>= 1` call site) yet never enabled across any production call site (conservatively honors `**kwargs`, `*args`/`...spread`, dynamic expressions, and callback references). |
+| `forbid_orphan_modules_layers` | `string[]` | `[]` | `orphan_module` | Layer IDs requiring every production module to be transitively reachable (via production imports/symlinks, excluding test-only files) from a non-checked layer, `entry_doors` match, or (when `strict_entry_doors` is false) detected door in `graph.doors` (skips Python `__init__.py`). |
+| `forbid_unused_exports_layers` | `string[]` | `[]` | `unused_export` | Layer IDs requiring every public top-level function (excluding tests, barrels, `entry_doors`, framework-decorated handlers, and dunders; plus auto-detected doors and `main` when `strict_entry_doors` is false) to have at least 1 non-barrel production caller or reference (ignoring non-entrypoint `if __name__ == "__main__":` guards, and local `main()` calls when `strict_entry_doors` is true). |
+| `forbid_unused_methods_layers` | `string[]` | `[]` | `unused_method` | Layer IDs conservatively flagging public class methods (excluding tests, barrels, `entry_doors`, `public_api_boundary` allowed files, dunders, `constructor`, lifecycle hooks, `visit_*`, decorated/`@property`/TS `get`/`set` accessors, and subclasses/protocols with non-trivial bases including `Protocol`) that have 0 production member/attribute references across the repository. |
+| `forbid_dead_default_flags_layers` | `string[]` | `[]` | `dead_default_flag` | Layer IDs flagging public top-level functions with boolean default-`False`/`false` parameters (including TS options-object defaults) that are called in production (`>= 1` call site) yet never enabled across any production call site (conservatively honors `**kwargs`, `*args`/`...spread`, dynamic expressions, and callback references; ignores non-entrypoint `main()` calls when `strict_entry_doors` is true). |
+| `strict_entry_doors` | `boolean` | `false` | `hygiene` (schema) | Requires non-empty `contract.entry_doors`; disables auto-detected door and local `main()` escape hatches inside checked library layers across `orphan_module`, `unused_export`, `unused_method`, and `dead_default_flag`. |
+| `forbid_unscanned_source_dirs` | `boolean` | `false` (`true` in `init --strict`) | `unscanned_source_dir` | Fails closed (non-baselinable) when top-level source directories exist outside `scan_roots` / `test_roots` (same detector as the non-blocking notice). |
 
 ---
 
@@ -256,10 +261,12 @@ Each key holds an array of grandfathered exception objects. Unknown categories f
 | `type_duplicates` | `{ "file_a": "src/a.ts", "type_a": "Foo", "file_b": "src/b.ts", "type_b": "Bar" }` |
 | `function_clones` | `{ "file_a": "src/a.ts", "func_a": "fnA", "file_b": "src/b.ts", "func_b": "fnB" }` |
 | `duplicate_constants` | `{ "name": "MAX_RETRIES", "file": "src/b.ts" }` |
+| `duplicate_function_names` | `{ "name": "normalize_id", "file": "src/b.py" }` |
 | `single_writer` | `{ "name": "cacheStore", "file": "src/store.ts" }` (`"state"` is accepted as an alias for `"name"`) |
 | `write_only_state` | `{ "name": "auditLog", "file": "src/store.py" }` (`"state"` is accepted as an alias for `"name"`) |
 | `orphan_modules` | `{ "file": "src/legacy.ts" }` (grandfathered unreachable module under `hygiene.forbid_orphan_modules_layers`) |
 | `unused_exports` | `{ "file": "src/a.py", "symbol": "legacy_fn" }` (grandfathered unused public function under `hygiene.forbid_unused_exports_layers`) |
+| `unused_methods` | `{ "file": "src/a.py", "symbol": "Service.legacy_method" }` (grandfathered unused public class method under `hygiene.forbid_unused_methods_layers`) |
 | `dead_default_flags` | `{ "file": "src/a.py", "symbol": "run_task", "param": "enable_v2" }` (grandfathered dead default-false flag under `hygiene.forbid_dead_default_flags_layers`) |
 
 ---
@@ -270,7 +277,7 @@ For existing brownfield repositories, `tectum init` automatically snapshots pre-
 
 - **Monotonic ratchet:** `tectum git-guard` enforces `checkBaselineRatchet` — legacy fingerprint counts may only shrink or be removed (never raised, and a new baseline cannot be introduced once `.tectum/contract.json` already exists).
 - **Fail-closed schema:** An empty, malformed, or schema-invalid `.tectum/baseline.json` fails closed with `baseline_schema`.
-- **Non-baselinable rules:** Structural, schema, and security-critical rules (`contract_schema`, `baseline_schema`, `parse_error`, `scan_zero_files`, `unassigned_file`, `symlink_escape`, `stale_exception`, `manifest`, `layer_zero_match`, `layer_glob_zero_match`, `entry_door_zero_match`, `gateway_zero_owner`, `hooks_schema`) can never be suppressed via `.tectum/baseline.json`.
+- **Non-baselinable rules:** Structural, schema, and security-critical rules (`contract_schema`, `baseline_schema`, `scan_zero_files`, `unassigned_file`, `symlink_escape`, `gateway_zero_owner`, `unscanned_source_dir`) can never be suppressed via `.tectum/baseline.json`.
 - **Rename tolerance:** `git mv` and JS↔TS extension swaps (`.js` → `.ts`, `.jsx` → `.tsx`) automatically reconcile against prior baseline fingerprints without re-triggering grandfathered legacy debt.
 
 ---

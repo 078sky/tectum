@@ -5,6 +5,13 @@ import { canonicalFieldType, isTestFilePath, splitIdentifierWords } from "./glob
 import { cmpStr } from "./graph.ts";
 import type { FileInfo, TypeFact } from "./ir.ts";
 
+export {
+  type DuplicateConstantMatch,
+  type DuplicateFunctionNameMatch,
+  detectDuplicateConstants,
+  detectDuplicateFunctionNames,
+} from "./dedup-symbols.ts";
+
 export interface ShingleCloneMatch {
   readonly jaccard: number;
   readonly sharedShingles: number;
@@ -34,19 +41,6 @@ export interface StructuralTypeDuplicate {
   readonly layerB: string;
   readonly capsB: readonly string[];
   readonly fieldsB: number;
-}
-
-export interface DuplicateConstantMatch {
-  readonly name: string;
-  readonly canonName: string;
-  readonly canonFile: string;
-  readonly canonLine: number;
-  readonly canonValue: string;
-  readonly dupFile: string;
-  readonly dupLine: number;
-  readonly dupValue: string;
-  readonly valueDrift: boolean;
-  readonly renamedValueDup: boolean;
 }
 
 interface FuncBag {
@@ -606,85 +600,4 @@ export function detectStructuralTypeDuplicates(
     (a, b) => b.similarity - a.similarity || b.sharedFields.length - a.sharedFields.length ||
       cmpStr(a.fileA, b.fileA) || a.lineA - b.lineA || cmpStr(a.fileB, b.fileB) || a.lineB - b.lineB,
   );
-}
-
-export function detectDuplicateConstants(
-  files: Readonly<Record<string, FileInfo>>,
-  opts: { readonly layerRank?: Readonly<Record<string, number>>; readonly allowNames?: ReadonlySet<string> } = {},
-): DuplicateConstantMatch[] {
-  const layerRank = opts.layerRank ?? {};
-  const allowed = opts.allowNames ?? new Set<string>();
-  interface ConstOcc {
-    readonly name: string;
-    readonly file: string;
-    readonly line: number;
-    readonly value: string;
-    readonly valueHash: string;
-    readonly layer: string;
-    readonly caps: readonly string[];
-  }
-  const byName = new Map<string, ConstOcc[]>();
-  const byVal = new Map<string, ConstOcc[]>();
-
-  for (const rel of Object.keys(files).sort(cmpStr)) {
-    if (isTestFilePath(rel)) continue;
-    const info = files[rel]!;
-    const layer = info.layer ?? "UNASSIGNED";
-    const caps = [...new Set(info.capabilities.map((c) => c.id).filter(Boolean))].sort(cmpStr);
-    const seenInFile = new Set<string>();
-    for (const c of info.publicConstants) {
-      if (!c.name || allowed.has(c.name) || seenInFile.has(c.name)) continue;
-      seenInFile.add(c.name);
-      const arr = byName.get(c.name) ?? [];
-      arr.push({ name: c.name, file: rel, line: c.line, value: c.value, valueHash: c.valueHash || c.value, layer, caps });
-      byName.set(c.name, arr);
-    }
-    const seenValInFile = new Set<string>();
-    for (const hc of info.highEntropyConstants) {
-      if (!hc.name || !hc.valueKey || allowed.has(hc.name) || seenValInFile.has(hc.valueKey)) continue;
-      seenValInFile.add(hc.valueKey);
-      const arr = byVal.get(hc.valueKey) ?? [];
-      arr.push({ name: hc.name, file: rel, line: hc.line, value: hc.value, valueHash: hc.valueKey, layer, caps });
-      byVal.set(hc.valueKey, arr);
-    }
-  }
-
-  const rankOf = (layer: string): number => (Object.hasOwn(layerRank, layer) ? (layerRank[layer] ?? 999) : 999);
-  const cmpOcc = (a: ConstOcc, b: ConstOcc): number =>
-    rankOf(a.layer) - rankOf(b.layer) ||
-    (a.caps.length > 0 ? 0 : 1) - (b.caps.length > 0 ? 0 : 1) ||
-    cmpStr(a.file, b.file) || a.line - b.line;
-
-  const out: DuplicateConstantMatch[] = [];
-  const reported = new Set<string>();
-  for (const nm of [...byName.keys()].sort(cmpStr)) {
-    const occs = byName.get(nm)!;
-    if (occs.length < 2) continue;
-    occs.sort(cmpOcc);
-    const canon = occs[0]!;
-    for (const dup of occs.slice(1)) {
-      reported.add(`${dup.name}\0${dup.file}`);
-      out.push({
-        name: nm, canonName: nm, canonFile: canon.file, canonLine: canon.line, canonValue: canon.value,
-        dupFile: dup.file, dupLine: dup.line, dupValue: dup.value,
-        valueDrift: dup.valueHash !== canon.valueHash, renamedValueDup: false,
-      });
-    }
-  }
-  for (const vk of [...byVal.keys()].sort(cmpStr)) {
-    const occs = byVal.get(vk)!;
-    if (new Set(occs.map((o) => o.file)).size < 2) continue;
-    occs.sort(cmpOcc);
-    const canon = occs[0]!;
-    for (const dup of occs.slice(1)) {
-      if (dup.file === canon.file || reported.has(`${dup.name}\0${dup.file}`)) continue;
-      reported.add(`${dup.name}\0${dup.file}`);
-      out.push({
-        name: dup.name, canonName: canon.name, canonFile: canon.file, canonLine: canon.line, canonValue: canon.value,
-        dupFile: dup.file, dupLine: dup.line, dupValue: dup.value,
-        valueDrift: false, renamedValueDup: dup.name !== canon.name,
-      });
-    }
-  }
-  return out.sort((a, b) => Number(b.valueDrift) - Number(a.valueDrift) || cmpStr(a.name, b.name) || cmpStr(a.dupFile, b.dupFile) || a.dupLine - b.dupLine);
 }

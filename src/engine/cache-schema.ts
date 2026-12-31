@@ -26,6 +26,10 @@ const FILE_INFO_ARRAY_KEYS = [
   "localStates",
 ] as const;
 
+function isOptionalStringArray(val: unknown): boolean {
+  return val === undefined || (Array.isArray(val) && val.every((x) => typeof x === "string"));
+}
+
 function isValidFileInfo(val: unknown): val is FileInfo {
   if (!isPlainObject(val)) return false;
   if (typeof val.path !== "string" || typeof val.language !== "string") return false;
@@ -35,13 +39,16 @@ function isValidFileInfo(val: unknown): val is FileInfo {
   if (typeof val.loc !== "number" || !Number.isFinite(val.loc)) return false;
   if (val.parseError !== null && typeof val.parseError !== "string") return false;
   if (!isPlainObject(val.fnSigs)) return false;
-  if (val.explicitAll !== undefined && (!Array.isArray(val.explicitAll) || val.explicitAll.some((x) => typeof x !== "string"))) {
-    return false;
-  }
-  if (val.localFnRefs !== undefined && (!Array.isArray(val.localFnRefs) || val.localFnRefs.some((x) => typeof x !== "string"))) {
-    return false;
-  }
-  if (val.nonCallFnRefs !== undefined && (!Array.isArray(val.nonCallFnRefs) || val.nonCallFnRefs.some((x) => typeof x !== "string"))) {
+  if (
+    !isOptionalStringArray(val.explicitAll) ||
+    !isOptionalStringArray(val.localFnRefs) ||
+    !isOptionalStringArray(val.mainLocalFnRefs) ||
+    !isOptionalStringArray(val.nonCallFnRefs) ||
+    !isOptionalStringArray(val.mainNonCallFnRefs) ||
+    !isOptionalStringArray(val.memberRefs) ||
+    !isOptionalStringArray(val.mainMemberRefs) ||
+    !isOptionalStringArray(val.mainGuardMemberRefs)
+  ) {
     return false;
   }
   if (val.defaultExportFn !== undefined && typeof val.defaultExportFn !== "string") {
