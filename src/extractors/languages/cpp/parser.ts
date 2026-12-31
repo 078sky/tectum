@@ -5,7 +5,9 @@ import { emptyFileInfo, type FileInfo } from "../../../core/ir.ts";
 import { analyzeCppFunctionBody } from "./body-analysis.ts";
 import { findFunctionBodyOrSemi, findMatchingBrace, findMatchingParen } from "./body-hygiene.ts";
 import {
+  cleanCppReturnType,
   CPP_CONTROL_KEYWORDS,
+  CPP_POST_TYPE_QUALIFIERS,
   CPP_STORAGE_AND_QUALIFIERS,
   detectCppDialect,
   isHeaderExt,
@@ -129,7 +131,8 @@ function recordCppCallable(
       break;
     }
   }
-  if (!retType) retType = collapseCppType(tokens, stmtStart, nameStart - 1) || "void";
+  if (!retType) retType = cleanCppReturnType(collapseCppType(tokens, stmtStart, nameStart - 1) || "void");
+  else retType = cleanCppReturnType(retType);
 
   const fullOwner = owner ? qualName(scope.namespaces, owner) : null;
   const displayName = fullOwner ? `${fullOwner}.${fnSimple}` : qualName(scope.namespaces, fnSimple);
@@ -158,10 +161,11 @@ function recordCppCallable(
 
   const body = analyzeCppFunctionBody(tokens, bodyOpen, stmtEnd, {
     fnName: displayName,
+    ownerType: fullOwner,
     isTestFile: acc.isTestFile,
     swallowSpans: acc.swallowSpans,
     fileConstStrings: acc.fileConstStrings,
-    paramNames: params.map((p) => p.name),
+    params,
   });
   recordBodyOutput(acc, body);
 
@@ -272,7 +276,16 @@ function recordCppVarOrConst(
       }
       continue;
     }
-    if (tokens[k]!.kind === "ident" && !CPP_STORAGE_AND_QUALIFIERS.has(tokens[k]!.text)) {
+    if (tokens[k]!.text === ">") {
+      let ad = 0;
+      while (k >= stmtStart) {
+        if (tokens[k]!.text === ">") ad += 1;
+        else if (tokens[k]!.text === "<") { ad -= 1; if (ad === 0) break; }
+        k -= 1;
+      }
+      continue;
+    }
+    if (tokens[k]!.kind === "ident" && !CPP_POST_TYPE_QUALIFIERS.has(tokens[k]!.text)) {
       nameIdx = k;
       break;
     }

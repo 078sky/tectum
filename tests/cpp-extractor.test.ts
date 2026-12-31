@@ -1,16 +1,20 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { checkContractRatchet } from "../src/core/ratchet.ts";
 import { buildRepoGraph } from "../src/engine/build-map.ts";
 import { evaluateContract } from "../src/engine/gate.ts";
-import { renderArea, renderCompact, renderFlow } from "../src/engine/views.ts";
+import { renderArea, renderCatalogSummary, renderCompact, renderFlow } from "../src/engine/views.ts";
 import { createCppExtractor } from "../src/extractors/languages/cpp/index.ts";
 import { extractorsForContract } from "../src/extractors/registry.ts";
 import { initProject } from "../src/templates/scaffold.ts";
+
+const CLI_DIST = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../dist/src/cli.js");
 
 function writeFiles(root: string, files: Record<string, string>): void {
   for (const [rel, content] of Object.entries(files)) {
@@ -1397,6 +1401,240 @@ test("C++ nested Impl types, comma-separated fields, k=8/:: shingle precision, I
     assert.ok(sibDup?.detail.includes("Hoist shared type into a common allowed layer ([L0_Policies, L1_Contracts])"), sibDup?.detail);
     const constDup = res.violations.find((v) => v.rule === "duplicate_constant" && v.detail.includes("kSharedTileSize"));
     assert.ok(constDup?.detail.includes("Hoist 'kSharedTileSize' into a common allowed layer ([L0_Policies, L1_Contracts])"), constDup?.detail);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("C++ call resolution (0 STL pollution, typed receivers, argTypes, transitive loop-I/O), unnamed params, device fields, file::sym keys, and :: views", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tectum-cpp-views-calls-"));
+  try {
+    writeFiles(tmp, {
+      "src/contracts/model.hpp": [
+        "#pragma once",
+        "#include <cstdint>",
+        "#include <span>",
+        "#include <string_view>",
+        "namespace app::contracts {",
+        "struct TreeSpec { std::uint32_t nodes = 0U; };",
+        "class IModel {",
+        "public:",
+        "  virtual ~IModel() = default;",
+        "  virtual bool save_prefix(std::string_view /*path*/, const TreeSpec& /*tree*/, std::span<const std::uint32_t> /*ids*/) noexcept;",
+        "};",
+        "}",
+      ].join("\n"),
+      "src/contracts/model.cpp": [
+        '#include "model.hpp"',
+        "namespace app::contracts {",
+        "bool IModel::save_prefix(std::string_view /*path*/, const TreeSpec& /*tree*/, std::span<const std::uint32_t> /*ids*/) noexcept {",
+        "  return false;",
+        "}",
+        "}",
+      ].join("\n"),
+      "src/drivers/slab.hpp": [
+        "#pragma once",
+        "#include <cstddef>",
+        "namespace app::drivers {",
+        "class AlignedSlab {",
+        "public:",
+        "  void* data() const noexcept;",
+        "  bool valid() const noexcept;",
+        "};",
+        "}",
+      ].join("\n"),
+      "src/drivers/slab.cpp": [
+        '#include "slab.hpp"',
+        "namespace app::drivers {",
+        "void* AlignedSlab::data() const noexcept { return nullptr; }",
+        "bool AlignedSlab::valid() const noexcept { return true; }",
+        "}",
+      ].join("\n"),
+      "src/drivers/io.hpp": [
+        "#pragma once",
+        "#include <cstdint>",
+        "#include <span>",
+        "namespace app::drivers {",
+        "class FileReader {",
+        "public:",
+        "  bool pread_exact(std::uint64_t off, std::span<std::uint8_t> dst) const noexcept;",
+        "};",
+        "}",
+      ].join("\n"),
+      "src/drivers/io.cpp": [
+        '#include "io.hpp"',
+        "#include <unistd.h>",
+        "namespace app::drivers {",
+        "static inline bool pread_fd_exact(int fd, std::uint64_t off, std::span<std::uint8_t> dst) noexcept {",
+        "  return ::pread(fd, dst.data(), dst.size(), static_cast<off_t>(off)) >= 0;",
+        "}",
+        "bool FileReader::pread_exact(std::uint64_t off, std::span<std::uint8_t> dst) const noexcept {",
+        "  return pread_fd_exact(0, off, dst);",
+        "}",
+        "}",
+      ].join("\n"),
+      "src/drivers/metal_ctx.hpp": [
+        "#pragma once",
+        "#include <memory>",
+        "namespace app::metal {",
+        "class MetalContext {",
+        "public:",
+        "  static std::shared_ptr<MetalContext> create() noexcept;",
+        "  bool valid() const noexcept;",
+        "  void reset() noexcept;",
+        "private:",
+        "  struct Impl;",
+        "  std::unique_ptr<Impl> impl_;",
+        "};",
+        "struct MetalContextAccess {",
+        "  static std::shared_ptr<MetalContext> resolve_or_create() noexcept;",
+        "};",
+        "}",
+      ].join("\n"),
+      "src/drivers/metal_ctx.mm": [
+        '#include "metal_ctx.hpp"',
+        "@import Metal;",
+        "namespace app::metal {",
+        "struct MetalContext::Impl {",
+        "  id<MTLDevice> device = nil;",
+        "  id<MTLLibrary> library = nil;",
+        "  void ping() const noexcept {}",
+        "};",
+        "static id<MTLComputePipelineState> load_pipe(id<MTLDevice> device, id<MTLLibrary> lib) {",
+        "  (void)device; (void)lib; return nil;",
+        "}",
+        "std::shared_ptr<MetalContext> MetalContext::create() noexcept { return std::make_shared<MetalContext>(); }",
+        "bool MetalContext::valid() const noexcept { impl_->ping(); return impl_ != nullptr; }",
+        "void MetalContext::reset() noexcept {}",
+        "std::shared_ptr<MetalContext> MetalContextAccess::resolve_or_create() noexcept { return MetalContext::create(); }",
+        "}",
+      ].join("\n"),
+      "src/drivers/params.h": [
+        "#pragma once",
+        "#include <stdint.h>",
+        "struct ShaderTileParams { uint32_t m_rows; uint32_t n_cols; };",
+      ].join("\n"),
+      "src/runtime/adapter.hpp": [
+        "#pragma once",
+        '#include "contracts/model.hpp"',
+        '#include "drivers/io.hpp"',
+        '#include "drivers/metal_ctx.hpp"',
+        '#include "drivers/slab.hpp"',
+        "namespace app::runtime {",
+        "class TokenCache { public: std::size_t size() const noexcept; void clear() noexcept; };",
+        "class QwenAdapter : public contracts::IModel {",
+        "public:",
+        "  bool run_batch(std::uint32_t n, const drivers::FileReader& reader, const drivers::AlignedSlab& slab);",
+        "};",
+        "}",
+      ].join("\n"),
+      "src/runtime/adapter.cpp": [
+        '#include "adapter.hpp"',
+        "#include <vector>",
+        "namespace app::runtime {",
+        "std::size_t TokenCache::size() const noexcept { return 0U; }",
+        "void TokenCache::clear() noexcept {}",
+        "static constexpr bool is_ready(std::uint32_t n) noexcept { return n > 0U; }",
+        "bool QwenAdapter::run_batch(std::uint32_t n, const drivers::FileReader& reader, const drivers::AlignedSlab& slab) {",
+        "  std::vector<std::uint8_t> buf(64U);",
+        "  if (buf.size() == 0U || !is_ready(n)) { buf.clear(); return false; }",
+        "  auto ctx = metal::MetalContextAccess::resolve_or_create();",
+        "  if (!ctx->valid() || !slab.valid()) { ctx.reset(); return false; }",
+        "  void* p = slab.data(); (void)p;",
+        "  for (std::uint32_t i = 0U; i < n; ++i) {",
+        "    if (!reader.pread_exact(i * 64ULL, buf)) return false;",
+        "  }",
+        "  return true;",
+        "}",
+        "}",
+      ].join("\n"),
+      "src/cli/main.cpp": [
+        '#include "runtime/adapter.hpp"',
+        "int main() {",
+        "  auto ctx = app::metal::MetalContext::create();",
+        "  app::drivers::FileReader r;",
+        "  app::drivers::AlignedSlab s;",
+        "  app::runtime::QwenAdapter ad;",
+        "  return (ctx && ad.run_batch(4U, r, s)) ? 0 : 1;",
+        "}",
+      ].join("\n"),
+    });
+
+    const contract = {
+      schema_version: 2,
+      languages: ["cpp"],
+      scan_roots: ["src"],
+      layers: [
+        { id: "L0_Contracts", rank: 0, globs: ["src/contracts/**"], allow: [] },
+        { id: "L1_Drivers", rank: 1, globs: ["src/drivers/**"], allow: ["L0_Contracts"] },
+        { id: "L2_Runtime", rank: 2, globs: ["src/runtime/**"], allow: ["L0_Contracts", "L1_Drivers"] },
+        { id: "L3_CLI", rank: 3, globs: ["src/cli/**"], allow: ["L0_Contracts", "L1_Drivers", "L2_Runtime"] },
+      ],
+    };
+
+    const g = buildRepoGraph(tmp, contract, { useCache: false });
+
+    // 1. Unnamed C++ params, `id<MTLDevice> device` fields/params, and stripped returnType specifiers
+    const saveFn = g.files["src/contracts/model.cpp"]!.functions.find((f) => f.name === "save_prefix");
+    assert.deepEqual(saveFn?.paramTypes, ["std::string_view", "const TreeSpec&", "std::span<const std::uint32_t>"]);
+    const implProps = g.files["src/drivers/metal_ctx.mm"]!.typeStoredProps.filter((p) => p.ownerType?.endsWith("MetalContext::Impl"));
+    assert.ok(implProps.some((p) => p.name === "device" && p.type === "id<MTLDevice>"), JSON.stringify(implProps));
+    const loadPipeFn = g.files["src/drivers/metal_ctx.mm"]!.functions.find((f) => f.name === "load_pipe");
+    assert.deepEqual(loadPipeFn?.paramTypes, ["id<MTLDevice>", "id<MTLLibrary>"]);
+    const preadHelper = g.files["src/drivers/io.cpp"]!.functions.find((f) => f.name === "pread_fd_exact");
+    assert.equal(preadHelper?.returnType, "bool");
+    const readyFn = g.files["src/runtime/adapter.cpp"]!.functions.find((f) => f.name === "is_ready");
+    assert.equal(readyFn?.returnType, "bool");
+
+    // 2. `symbolUsedBy` uses canonical `file::sym` separator (zero `file:sym` single-colon keys)
+    const symKeys = Object.keys(g.symbolUsedBy);
+    assert.ok(symKeys.length > 0 && symKeys.every((k) => k.includes("::") && Object.hasOwn(g.files, k.slice(0, k.indexOf("::")))), JSON.stringify(symKeys));
+
+    // 3. Receiver-aware call resolution: ZERO STL pollution, exact typed receivers, smart-ptr dot isolation, argTypes, transitive loop-I/O
+    const adapterCalls = g.callEdges.filter((c) => c.fromFile === "src/runtime/adapter.cpp");
+    assert.ok(!adapterCalls.some((c) => c.toFn.endsWith(".size") || c.toFn.endsWith(".clear")), `STL buf.size()/clear() must NOT pollute TokenCache: ${JSON.stringify(adapterCalls)}`);
+    assert.ok(!adapterCalls.some((c) => c.toFn.endsWith("MetalContext.reset")), `shared_ptr dot ctx.reset() must NOT resolve to MetalContext.reset: ${JSON.stringify(adapterCalls)}`);
+    assert.ok(adapterCalls.some((c) => c.toFn.endsWith("MetalContext.valid")), `auto @ret ctx->valid() must resolve to MetalContext.valid: ${JSON.stringify(adapterCalls)}`);
+    assert.ok(adapterCalls.some((c) => c.toFn.endsWith("AlignedSlab.valid")), `slab.valid() must resolve to AlignedSlab.valid: ${JSON.stringify(adapterCalls)}`);
+    assert.ok(adapterCalls.some((c) => c.toFn.endsWith("AlignedSlab.data")), `slab.data() must resolve to AlignedSlab.data: ${JSON.stringify(adapterCalls)}`);
+    const ioLoopEdge = adapterCalls.find((c) => c.toFn.endsWith("FileReader.pread_exact"));
+    assert.ok(ioLoopEdge?.inLoop && ioLoopEdge.effects.includes("fs_read"), `expected transitive loop-I/O edge: ${JSON.stringify(ioLoopEdge)}`);
+    assert.deepEqual(ioLoopEdge.argTypes, ["std::uint64_t", "std::span<std::uint8_t>"]);
+    const pimplPing = g.callEdges.find((c) => c.fromFile === "src/drivers/metal_ctx.mm" && c.toFn.endsWith("MetalContext::Impl.ping"));
+    assert.ok(pimplPing, "impl_->ping() must resolve to MetalContext::Impl.ping");
+
+    // 4. Views: compact loop-I/O, C++ :: queries in area/flow, :: subtypes, .h file query without unrelated Symbol Importers, and catalog clean sigs
+    const compactOut = renderCompact(g, contract);
+    assert.ok(compactOut.includes("Loop-I/O hot-spots: 1"), compactOut);
+
+    const areaQual = renderArea(g, "app::metal::MetalContext");
+    assert.ok(areaQual.includes("# Area Card: 'app::metal::MetalContext' (2 file(s))"), areaQual);
+    assert.ok(areaQual.includes("src/drivers/metal_ctx.mm::app::metal::MetalContext.create <- src/cli/main.cpp:3"), areaQual);
+
+    const flowCreate = renderFlow(g, "MetalContext::create");
+    assert.ok(flowCreate.includes("## Incoming Callers (2)") && flowCreate.includes("src/cli/main.cpp:3"), flowCreate);
+    assert.ok(flowCreate.includes("## Definitions (2)"), flowCreate);
+
+    const flowModel = renderFlow(g, "IModel");
+    assert.ok(flowModel.includes("## Subtypes / Implementations (1)") && flowModel.includes("QwenAdapter -> app::contracts::IModel"), flowModel);
+
+    const flowHdr = renderFlow(g, "params.h");
+    assert.ok(flowHdr.includes("ShaderTileParams") && !flowHdr.includes("## Symbol Importers"), flowHdr);
+
+    const catalogOut = renderCatalogSummary(g);
+    assert.ok(catalogOut.includes("fn main() -> int") && !catalogOut.includes("static inline"), catalogOut);
+
+    // 5. CLI EPIPE handling: closing stdout pipe cleanly exits without unhandled EPIPE crash
+    const cPath = path.join(tmp, ".tectum", "contract.json");
+    fs.mkdirSync(path.dirname(cPath), { recursive: true });
+    fs.writeFileSync(cPath, JSON.stringify(contract), "utf-8");
+    const pipeCp = spawnSync(
+      "sh",
+      ["-c", `"${process.execPath}" "${CLI_DIST}" catalog --root "${tmp}" --no-cache | head -n 2`],
+      { encoding: "utf-8" },
+    );
+    assert.equal(pipeCp.status, 0, pipeCp.stderr);
+    assert.ok(!pipeCp.stderr.includes("EPIPE"), pipeCp.stderr);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

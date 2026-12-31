@@ -9,7 +9,7 @@ import type { CallEdge, EffectTag, FileInfo, GraphIR, JsonObject } from "../core
 const IO_EFFECTS: ReadonlySet<EffectTag> = new Set(["db_read", "db_write", "http", "fs_read", "fs_write", "exec"]);
 const IDENT_SYM_RE = /^[\p{ID_Start}_$][\p{ID_Continue}$.]*$/u;
 const TEST_LAYER_RE = /(?:^|_)tests?$/i;
-const EXT_STRIP_RE = /\.(?:[cm]?[jt]sx?|py|cpp|cc|cxx|hpp|hh|hxx|h|inl|ipp|ixx|cppm|ccm|mm|m|metal)$/i;
+const EXT_STRIP_RE = /\.(?:[cm]?[jt]sx?|py|c|cpp|cc|cxx|hpp|hh|hxx|h|inl|ipp|ixx|cppm|ccm|mm|m|metal|metalh)$/i;
 
 export interface SubtypeRef {
   readonly name: string;
@@ -21,13 +21,18 @@ export interface SubtypeRef {
 export function ownGet<T>(rec: Readonly<Record<string, T>>, key: string): T | undefined {
   return Object.hasOwn(rec, key) ? rec[key] : undefined;
 }
-
 export function isTestFile(graph: GraphIR, filePath: string): boolean {
   return isTestFilePath(filePath) || TEST_LAYER_RE.test(ownGet(graph.files, filePath)?.layer ?? "");
 }
-
-export function normQuery(s: string): string {
-  return s.trim().toLowerCase().replaceAll("-", "_");
+export function normQuery(s: string): string { return s.trim().toLowerCase().replaceAll("-", "_"); }
+export function normSymPath(s: string): string { return normQuery(s).replaceAll("::", "."); }
+export function isExactSymPath(qualified: string, symQ: string): boolean {
+  const n = normSymPath(qualified), q = normSymPath(symQ);
+  return Boolean(q) && (n === q || n.endsWith(`.${q}`));
+}
+export function splitFileSymKey(k: string): readonly [string, string] {
+  const sep = k.indexOf("::");
+  return sep >= 0 ? [k.slice(0, sep), k.slice(sep + 2)] : [k, k];
 }
 
 const QUERY_STOPWORDS: ReadonlySet<string> = new Set([
@@ -84,48 +89,47 @@ export function identHasToken(ident: string, tok: string): boolean {
 }
 
 export function matchesQueryOrTokens(name: string, nq: string, tokens: readonly string[]): boolean {
-  const nn = normQuery(name);
-  if (nq && nn.includes(nq)) return true;
-  if (nq.includes(".")) {
-    const rhs = nq.slice(nq.lastIndexOf(".") + 1);
-    if (rhs.length >= 2 && nn === rhs) return true;
+  const nn = normSymPath(name);
+  const nsQ = normSymPath(nq);
+  if (nsQ && nn.includes(nsQ)) return true;
+  if (nsQ.includes(".")) {
+    const rhs = nsQ.slice(nsQ.lastIndexOf(".") + 1);
+    if (rhs.length >= 2 && (nn === rhs || nn.endsWith(`.${rhs}`))) return true;
   }
   if (tokens.length < 2) return false;
   const joined = tokens.join("");
   return nn.includes(joined) || tokens.some((t) => identHasToken(name, t));
 }
 
+function looksLikeFilePrefix(normLeft: string, disallowTrailingSpace: boolean): boolean {
+  return (
+    (normLeft.includes("/") || normLeft.includes(".")) &&
+    !normLeft.endsWith("/") &&
+    (!disallowTrailingSpace || !/\s$/.test(normLeft)) &&
+    !/[\r\n\t]/.test(normLeft) &&
+    !/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(normLeft)
+  );
+}
+
 export function parseTargetQuery(raw?: string): { readonly q: string; readonly filePart: string; readonly symPart: string } {
   const trimmed = (raw ?? "").trim();
   const sep = trimmed.indexOf("::");
-  if (sep >= 0) {
-    return {
-      q: normQuery(trimmed),
-      filePart: normQuery(trimmed.slice(0, sep)),
-      symPart: normQuery(trimmed.slice(sep + 2)),
-    };
+  if (sep > 0) {
+    const normLeft = trimmed.slice(0, sep).replaceAll("\\", "/");
+    const right = trimmed.slice(sep + 2);
+    if (looksLikeFilePrefix(normLeft, false) && right.trim().length > 0) {
+      return { q: normQuery(trimmed), filePart: normQuery(normLeft), symPart: normQuery(right) };
+    }
   }
   const colon = trimmed.lastIndexOf(":");
   if (colon > 0 && colon < trimmed.length - 1) {
-    const left = trimmed.slice(0, colon);
+    const normLeft = trimmed.slice(0, colon).replaceAll("\\", "/");
     const right = trimmed.slice(colon + 1);
-    const normLeft = left.replaceAll("\\", "/");
-    const looksLikeFile =
-      (normLeft.includes("/") || normLeft.includes(".")) &&
-      !normLeft.endsWith("/") &&
-      !/\s$/.test(normLeft) &&
-      !/[\r\n\t]/.test(normLeft) &&
-      !/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(normLeft);
-    if (looksLikeFile && IDENT_SYM_RE.test(right)) {
-      return {
-        q: normQuery(trimmed),
-        filePart: normQuery(normLeft),
-        symPart: normQuery(right),
-      };
+    if (looksLikeFilePrefix(normLeft, true) && IDENT_SYM_RE.test(right)) {
+      return { q: normQuery(trimmed), filePart: normQuery(normLeft), symPart: normQuery(right) };
     }
   }
-  const nq = normQuery(trimmed);
-  return { q: nq, filePart: "", symPart: "" };
+  return { q: normQuery(trimmed), filePart: "", symPart: "" };
 }
 
 export function appendBudgetedSection(
@@ -252,7 +256,7 @@ export function collectSubtypesMap(graph: GraphIR): Map<string, SubtypeRef[]> {
     for (const t of info.types) {
       for (const rawBase of t.bases) {
         const clean = rawBase.replace(/<.*$/, "").trim();
-        const simple = clean.split(".").pop()?.trim() ?? "";
+        const simple = clean.split(/\.|::/).pop()?.trim() ?? "";
         const key = normQuery(simple);
         if (!key) continue;
         const arr = byBase.get(key) ?? [];
@@ -316,15 +320,16 @@ function formatSymbolImporterEntries(
 ): string[] {
   const prodImporters = (imps: readonly string[]): number => imps.reduce((n, p) => n + (isTestFile(graph, p) ? 0 : 1), 0);
   const isBarrelKey = (k: string): boolean => {
-    const fi = ownGet(graph.files, k.split("::")[0] ?? "");
+    const [file] = splitFileSymKey(k);
+    const fi = ownGet(graph.files, file);
     return Boolean(fi && isReexportOrLazyBarrel(fi));
   };
   symHits.sort((a, b) => {
-    const aSym = normQuery(a[0].split("::")[1] ?? a[0]);
-    const bSym = normQuery(b[0].split("::")[1] ?? b[0]);
+    const [, aSym] = splitFileSymKey(a[0]);
+    const [, bSym] = splitFileSymKey(b[0]);
     const ap = prodImporters(a[1]), bp = prodImporters(b[1]);
     return (
-      Number(Boolean(target) && aSym !== target) - Number(Boolean(target) && bSym !== target) ||
+      Number(Boolean(target) && !isExactSymPath(aSym, target)) - Number(Boolean(target) && !isExactSymPath(bSym, target)) ||
       Number(isBarrelKey(a[0])) - Number(isBarrelKey(b[0])) ||
       Number(ap === 0) - Number(bp === 0) ||
       bp - ap ||
@@ -337,7 +342,8 @@ function formatSymbolImporterEntries(
   const coveredBySym = new Map<string, Set<string>>();
   const deduped: [string, readonly string[]][] = [];
   for (const [k, importers] of symHits) {
-    const symNorm = normQuery(k.split("::")[1] ?? k);
+    const [, rawSym] = splitFileSymKey(k);
+    const symNorm = normSymPath(rawSym);
     if (isBarrelKey(k)) {
       const cov = coveredBySym.get(symNorm);
       const uniq = cov ? importers.filter((imp) => !cov.has(imp)) : importers;
@@ -352,9 +358,7 @@ function formatSymbolImporterEntries(
   }
   const callLines = buildCallLineIndex(graph);
   const items = deduped.map(([k, importers]) => {
-    const sep = k.indexOf("::");
-    const targetFile = sep >= 0 ? k.slice(0, sep) : "";
-    const symName = sep >= 0 ? k.slice(sep + 2) : "";
+    const [targetFile, symName] = k.includes("::") ? splitFileSymKey(k) : ["", ""];
     const formatted = sortProdFirst(graph, importers).map((imp) => formatImporterWithLine(graph, imp, symName, targetFile, callLines));
     return `  - ${k} <- ${formatListPreview(formatted, opts.maxImporters)}`;
   });
@@ -374,12 +378,12 @@ export function renderSymbolImportersLines(
   const maxSymbols = opts.maxSymbols ?? 20;
   const maxImporters = opts.maxImporters ?? 30;
   const charBudget = opts.charBudget ?? Number.POSITIVE_INFINITY;
+  const qSym = normSymPath(q);
+  const symPartNorm = normSymPath(symPart);
   let symHits = Object.entries(graph.symbolUsedBy).filter(([k]) => {
-    const sep = k.indexOf("::");
-    const file = sep >= 0 ? k.slice(0, sep) : k;
-    const sym = sep >= 0 ? k.slice(sep + 2) : k;
-    if (filePart && symPart) return fileMatchesPart(graph, file, filePart) && normQuery(sym).includes(symPart);
-    return normQuery(sym).includes(q) || normQuery(k).includes(q);
+    const [file, sym] = splitFileSymKey(k);
+    if (filePart) return fileMatchesPart(graph, file, filePart) && (!symPart || normSymPath(sym).includes(symPartNorm));
+    return normSymPath(sym).includes(qSym) || normQuery(file).includes(q) || normQuery(k).includes(q);
   });
   if (symHits.length === 0 && !filePart) {
     const toks = splitQueryTokens(q);
@@ -387,7 +391,8 @@ export function renderSymbolImportersLines(
       const joined = toks.join("");
       symHits = Object.entries(graph.symbolUsedBy).filter(([k]) => {
         const nk = normQuery(k);
-        const sym = normQuery(k.split("::")[1] ?? k);
+        const [, rawSym] = splitFileSymKey(k);
+        const sym = normSymPath(rawSym);
         return sym.includes(joined) || toks.filter((t) => nk.includes(t)).length >= 2;
       });
     }
@@ -403,12 +408,13 @@ export function renderAreaFallbackImporters(
   opts: { readonly maxSymbols: number; readonly maxImporters: number; readonly charBudget: number },
 ): string[] {
   if (!nq) return [];
+  const nqSym = normSymPath(nq);
   // 1. Method/function match -> fall back to incoming `callEdges` callers with exact `:line` (#83, #94, #100).
   const byTarget = new Map<string, Map<string, number>>();
   for (const c of graph.callEdges) {
     if (c.fromFile === c.toFile) continue;
-    const fnNorm = normQuery(c.toFn);
-    if (fnNorm !== nq && !fnNorm.endsWith(`.${nq}`) && !fnNorm.includes(nq)) continue;
+    const fnNorm = normSymPath(c.toFn);
+    if (fnNorm !== nqSym && !fnNorm.endsWith(`.${nqSym}`) && !fnNorm.includes(nqSym)) continue;
     const tk = `${c.toFile}::${c.toFn}`;
     let callers = byTarget.get(tk);
     if (!callers) { callers = new Map(); byTarget.set(tk, callers); }
@@ -417,8 +423,8 @@ export function renderAreaFallbackImporters(
   }
   if (byTarget.size > 0) {
     const isExactTk = (tk: string): boolean => {
-      const fnNorm = normQuery(tk.split("::")[1] ?? "");
-      return fnNorm === nq || fnNorm.endsWith(`.${nq}`);
+      const [, sym] = splitFileSymKey(tk);
+      return isExactSymPath(sym, nqSym);
     };
     const prodCount = (m: ReadonlyMap<string, number>): number => {
       let n = 0;
@@ -445,15 +451,15 @@ export function renderAreaFallbackImporters(
   for (const info of matched) {
     for (const p of info.typeStoredProps) {
       if (!p.inLocalType && p.ownerType && matchesQueryOrTokens(p.name, nq, tokens)) {
-        ownerKeys.add(`${info.path}::${normQuery(p.ownerType)}`);
+        ownerKeys.add(`${info.path}::${normSymPath(p.ownerType)}`);
       }
     }
   }
   if (ownerKeys.size === 0) return [];
   const scopedHits = Object.entries(graph.symbolUsedBy).filter(([k]) => {
-    const sep = k.indexOf("::");
-    if (sep < 0) return false;
-    return ownerKeys.has(`${k.slice(0, sep)}::${normQuery(k.slice(sep + 2))}`);
+    if (!k.includes("::")) return false;
+    const [file, sym] = splitFileSymKey(k);
+    return ownerKeys.has(`${file}::${normSymPath(sym)}`);
   });
   return formatSymbolImporterEntries(graph, scopedHits, "", opts);
 }

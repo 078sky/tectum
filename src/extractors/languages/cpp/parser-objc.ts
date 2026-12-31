@@ -10,7 +10,13 @@ import type {
 } from "../../../core/ir.ts";
 import { analyzeCppFunctionBody, type BodyAnalysisResult } from "./body-analysis.ts";
 import { findMatchingAngle, findMatchingBrace, findMatchingParen } from "./body-hygiene.ts";
-import { CPP_STORAGE_AND_QUALIFIERS, METAL_ADDR_SPACES, METAL_GPU_ATTRS, METAL_STAGE_QUALIFIERS } from "./dialect.ts";
+import {
+  CPP_POST_TYPE_QUALIFIERS,
+  CPP_PRIMITIVE_TYPES,
+  CPP_TYPE_PREFIX_ONLY_KW,
+  METAL_GPU_ATTRS,
+  METAL_STAGE_QUALIFIERS,
+} from "./dialect.ts";
 import { type CppComment, type CppToken, decodeCppStringLiteral, findDoxygenBefore } from "./lexer.ts";
 
 export interface ParsedParam {
@@ -150,40 +156,77 @@ export function parseCppParamList(tokens: readonly CppToken[], openParen: number
       }
     }
     // Strip trailing `[[...]]` Metal parameter attributes or array brackets `[N]`
-    let nameIdx = -1;
-    for (let i = e; i >= s; i--) {
-      const t = tokens[i]!;
-      if (t.text === "]") {
-        let j = i;
-        let bd = 0;
-        while (j >= s) {
-          if (tokens[j]!.text === "]") bd += 1;
-          else if (tokens[j]!.text === "[") {
-            bd -= 1;
-            if (bd === 0) break;
-          }
-          j -= 1;
+    let declEnd = e;
+    while (declEnd >= s && tokens[declEnd]!.text === "]") {
+      let j = declEnd;
+      let bd = 0;
+      while (j >= s) {
+        if (tokens[j]!.text === "]") bd += 1;
+        else if (tokens[j]!.text === "[") {
+          bd -= 1;
+          if (bd === 0) break;
         }
-        i = j;
-        continue;
+        j -= 1;
       }
-      if (t.kind === "ident" && !CPP_STORAGE_AND_QUALIFIERS.has(t.text) && !METAL_ADDR_SPACES.has(t.text)) {
-        nameIdx = i;
-        break;
-      }
-      if (t.text === "...") {
-        params.push({ name: "...", type: "..." });
-        nameIdx = -2;
-        break;
-      }
+      if (bd !== 0) break;
+      declEnd = j - 1;
     }
-    if (nameIdx === -2) continue;
-    if (nameIdx > s) {
-      const name = tokens[nameIdx]!.text;
-      const type = collapseCppType(tokens, s, nameIdx - 1) || "unknown";
+    if (declEnd < s) continue;
+    const lastTok = tokens[declEnd]!;
+    if (lastTok.text === "...") {
+      params.push({ name: "...", type: "..." });
+      continue;
+    }
+    // Function-pointer / ObjC-block parameter: `void (*cb)(int)` or `void (^cb)(int)`
+    if (lastTok.text === ")") {
+      let fpName: string | null = null;
+      let pd = 0;
+      let argsOpen = -1;
+      for (let j = declEnd; j >= s; j--) {
+        if (tokens[j]!.text === ")") pd += 1;
+        else if (tokens[j]!.text === "(") {
+          pd -= 1;
+          if (pd === 0) { argsOpen = j; break; }
+        }
+      }
+      if (argsOpen > s && tokens[argsOpen - 1]!.text === ")") {
+        let pd2 = 0;
+        let ptrOpen = -1;
+        for (let j = argsOpen - 1; j >= s; j--) {
+          if (tokens[j]!.text === ")") pd2 += 1;
+          else if (tokens[j]!.text === "(") {
+            pd2 -= 1;
+            if (pd2 === 0) { ptrOpen = j; break; }
+          }
+        }
+        if (ptrOpen !== -1) {
+          for (let j = argsOpen - 2; j > ptrOpen; j--) {
+            if (tokens[j]!.kind === "ident" && !CPP_POST_TYPE_QUALIFIERS.has(tokens[j]!.text)) {
+              fpName = tokens[j]!.text;
+              break;
+            }
+          }
+        }
+      }
+      const type = collapseCppType(tokens, s, declEnd) || "unknown";
+      params.push({ name: fpName ?? `arg${params.length}`, type });
+      continue;
+    }
+
+    const isNamedIdent =
+      declEnd > s &&
+      lastTok.kind === "ident" &&
+      !CPP_POST_TYPE_QUALIFIERS.has(lastTok.text) &&
+      !CPP_PRIMITIVE_TYPES.has(lastTok.text) &&
+      tokens[declEnd - 1]!.text !== "::" &&
+      tokens.slice(s, declEnd).some((tk) => tk.kind !== "pp" && !(tk.kind === "ident" && CPP_TYPE_PREFIX_ONLY_KW.has(tk.text)));
+
+    if (isNamedIdent) {
+      const name = lastTok.text;
+      const type = collapseCppType(tokens, s, declEnd - 1) || "unknown";
       params.push({ name, type });
     } else {
-      const type = collapseCppType(tokens, s, e) || "unknown";
+      const type = collapseCppType(tokens, s, declEnd) || "unknown";
       params.push({ name: `arg${params.length}`, type });
     }
   }
@@ -292,7 +335,16 @@ function parseObjcPropertyDecl(
   if (semi > endIdx) return endIdx;
   let nameIdx = -1;
   for (let j = semi - 1; j >= i; j--) {
-    if (tokens[j]!.kind === "ident" && !CPP_STORAGE_AND_QUALIFIERS.has(tokens[j]!.text)) {
+    if (tokens[j]!.text === ">") {
+      let ad = 0;
+      while (j >= i) {
+        if (tokens[j]!.text === ">") ad += 1;
+        else if (tokens[j]!.text === "<") { ad -= 1; if (ad === 0) break; }
+        j -= 1;
+      }
+      continue;
+    }
+    if (tokens[j]!.kind === "ident" && !CPP_POST_TYPE_QUALIFIERS.has(tokens[j]!.text)) {
       nameIdx = j;
       break;
     }
@@ -351,10 +403,11 @@ function recordObjcMethod(
       const mEndLine = tokens[closeB]!.endLine;
       const body = analyzeCppFunctionBody(tokens, mh.headerEnd, closeB, {
         fnName: `${ownerName}.${mh.selector}`,
+        ownerType: ownerName,
         isTestFile: sink.isTestFile,
         swallowSpans: sink.swallowSpans,
         fileConstStrings: sink.fileConstStrings,
-        paramNames: mh.params.map((p) => p.name),
+        params: mh.params,
       });
       sink.onBody(body);
       sink.functions.push({

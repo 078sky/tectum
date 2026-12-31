@@ -8,6 +8,7 @@ import type {
   UnclosedResourceFact,
 } from "../../../core/ir.ts";
 import type { RawStateRef } from "../../protocol.ts";
+import { detectCppCallEffect } from "./body-effects.ts";
 import {
   computeCppShingles,
   CPP_PERSONAL_PATH_RE,
@@ -15,19 +16,29 @@ import {
   findMatchingAngle,
   findMatchingDelim,
   findMatchingParen,
+  isObjcMessageOpen,
   type LocalStaticVar,
+  parseObjcMessageSend,
   recordControlNesting,
   scanLocalMutableStatics,
   scanResourceTracker,
 } from "./body-hygiene.ts";
-import { CPP_CONTROL_KEYWORDS, CPP_PRIMITIVE_TYPES, CPP_STORAGE_AND_QUALIFIERS } from "./dialect.ts";
+import { CPP_CONTROL_KEYWORDS, CPP_PRIMITIVE_TYPES, CPP_STORAGE_AND_QUALIFIERS, unwrapCppTypeName } from "./dialect.ts";
 import { type CppToken, decodeCppStringLiteral } from "./lexer.ts";
 
 export interface CppRawCall {
   readonly fromFn: string;
+  readonly fromOwner?: string | null;
+  readonly callKind: "free" | "member" | "scoped" | "objc";
+  readonly accessOp?: "." | "->" | "::";
   readonly callee: string;
   readonly leaf: string;
   readonly receiver: string;
+  readonly receiverType?: string;
+  readonly receiverIsSmartWrapper?: boolean;
+  readonly parentReceiver?: string;
+  readonly parentReceiverType?: string;
+  readonly argCount: number;
   readonly line: number;
   readonly inLoop: boolean;
   readonly isAsync: boolean;
@@ -158,86 +169,6 @@ const NON_STATE_IDENTS = new Set([
   "NS",
 ]);
 
-const FS_READ_FUNCS = new Set(["ifstream", "fread", "pread", "preadv", "directory_iterator", "recursive_directory_iterator", "dataWithContentsOfFile", "stringWithContentsOfFile", "contentsAtPath"]);
-const FS_WRITE_FUNCS = new Set(["ofstream", "fwrite", "pwrite", "pwritev", "fsync", "fdatasync", "unlink", "create_directory", "create_directories", "remove_all", "copy_file", "writeToFile", "createFileAtPath"]);
-const FS_QUAL_WRITE_FUNCS = new Set(["remove", "rename", "resize_file"]);
-const POSIX_OPEN_WRITE_FLAGS = new Set(["O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "O_APPEND"]);
-const POSIX_OPEN_READ_FLAGS = new Set(["O_RDONLY"]);
-const EXEC_FUNCS = new Set(["system", "popen", "execv", "execve", "execvp", "execl", "execlp", "posix_spawn", "fork"]);
-const HTTP_FUNCS = new Set(["curl_easy_perform", "curl_multi_perform", "dataTaskWithURL", "dataTaskWithRequest", "downloadTaskWithURL"]);
-const ENV_FUNCS = new Set(["getenv", "setenv", "unsetenv", "putenv"]);
-const TIMER_FUNCS = new Set(["sleep_for", "sleep_until", "usleep", "nanosleep", "dispatch_after", "scheduledTimerWithTimeInterval"]);
-const SQL_FUNCS = new Set(["sqlite3_exec", "sqlite3_prepare_v2", "sqlite3_prepare_v3"]);
-
-function detectMmapEffect(argStart: number, argEnd: number, tokens: readonly CppToken[]): EffectTag | null {
-  let hasShared = false;
-  let hasWrite = false;
-  let commaCount = 0;
-  let pD = 0;
-  const fdToks: string[] = [];
-  for (let i = argStart; i <= argEnd; i++) {
-    const tx = tokens[i]!.text;
-    if (tx === "MAP_ANON" || tx === "MAP_ANONYMOUS") return null;
-    if (tx === "MAP_SHARED") hasShared = true;
-    else if (tx === "PROT_WRITE") hasWrite = true;
-    if (tx === "(") pD += 1;
-    else if (tx === ")") pD = Math.max(0, pD - 1);
-    else if (tx === "," && pD === 0) { commaCount += 1; continue; }
-    if (commaCount === 4) fdToks.push(tx);
-  }
-  if (fdToks.join("") === "-1") return null;
-  return hasShared && hasWrite ? "fs_write" : "fs_read";
-}
-
-function detectCallEffect(leaf: string, callee: string, argStart: number, argEnd: number, tokens: readonly CppToken[], isGlobalScope = false): EffectTag | null {
-  if (leaf === "fopen") {
-    for (let i = argStart; i <= argEnd; i++) {
-      if (tokens[i]!.kind === "string") {
-        const mode = decodeCppStringLiteral(tokens[i]!.text);
-        if (/[wa+]/.test(mode)) return "fs_write";
-        if (mode.includes("r")) return "fs_read";
-      }
-    }
-    return "fs_read";
-  }
-  if (leaf === "open") {
-    let sawRead = false;
-    let topCommas = 0;
-    let pD = 0;
-    for (let i = argStart; i <= argEnd; i++) {
-      const tx = tokens[i]!.text;
-      if (POSIX_OPEN_WRITE_FLAGS.has(tx)) return "fs_write";
-      if (POSIX_OPEN_READ_FLAGS.has(tx)) sawRead = true;
-      if (tx === "(") pD += 1;
-      else if (tx === ")") pD = Math.max(0, pD - 1);
-      else if (tx === "," && pD === 0) topCommas += 1;
-    }
-    if (sawRead) return "fs_read";
-    if (isGlobalScope) return topCommas >= 2 ? "fs_write" : "fs_read";
-  }
-  if (leaf === "mmap") return detectMmapEffect(argStart, argEnd, tokens);
-  if (SQL_FUNCS.has(leaf)) {
-    for (let i = argStart; i <= argEnd; i++) {
-      if (tokens[i]!.kind === "string") {
-        const sql = decodeCppStringLiteral(tokens[i]!.text);
-        if (/^\s*(?:INSERT|UPDATE|DELETE|REPLACE|CREATE|ALTER|DROP|TRUNCATE)\b/i.test(sql)) return "db_write";
-        if (/^\s*(?:SELECT|WITH|EXPLAIN|PRAGMA)\b/i.test(sql)) return "db_read";
-      }
-    }
-    return "db_read";
-  }
-  if (FS_WRITE_FUNCS.has(leaf)) return "fs_write";
-  if (FS_QUAL_WRITE_FUNCS.has(leaf) && (isGlobalScope || callee.startsWith("filesystem::") || callee.startsWith("fs::"))) return "fs_write";
-  if (FS_READ_FUNCS.has(leaf)) return "fs_read";
-  if (EXEC_FUNCS.has(leaf)) return "exec";
-  if (HTTP_FUNCS.has(leaf)) return "http";
-  if (ENV_FUNCS.has(leaf)) return "env";
-  if (TIMER_FUNCS.has(leaf)) return "timer";
-  if (callee.includes("NSURLSession") || callee.includes("httplib::")) return "http";
-  if (callee.includes("NSFileManager")) return /create|remove|write|move|copy/i.test(leaf) ? "fs_write" : "fs_read";
-  return null;
-}
-
 const SHADER_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]{2,}$/;
 
 function extractStringFromExpr(
@@ -283,13 +214,13 @@ function extractCallArgHints(
   constStrings: ReadonlyMap<string, string>,
   paramIndexByName: ReadonlyMap<string, number>,
   splitByComma: boolean,
-): { readonly stringArgs: string[]; readonly argParamMap: [number, number][] } {
+): { readonly stringArgs: string[]; readonly argParamMap: [number, number][]; readonly argCount: number } {
   const seen = new Set<string>();
   const stringArgs: string[] = [];
   const argParamMap: [number, number][] = [];
   const spans: [number, number][] = [];
   if (!splitByComma) {
-    spans.push([start, end]);
+    if (start <= end) spans.push([start, end]);
   } else {
     let segStart = start;
     let pD = 0;
@@ -325,107 +256,97 @@ function extractCallArgHints(
     const pIdx = findForwardedParamIdx(tokens, s, e, paramIndexByName);
     if (pIdx !== -1) argParamMap.push([argIdx, pIdx]);
   }
-  return { stringArgs, argParamMap };
+  return { stringArgs, argParamMap, argCount: spans.length };
 }
 
-function isObjcMessageOpen(tokens: readonly CppToken[], idx: number, endIdx: number): number {
-  const t = tokens[idx]!;
-  if (t.kind !== "punct" || t.text !== "[") return -1;
-  const prev = idx > 0 ? tokens[idx - 1] : undefined;
-  const next = idx + 1 <= endIdx ? tokens[idx + 1] : undefined;
-  if (!next || next.text === "]") return -1;
-  if (prev && (prev.kind === "ident" || prev.kind === "number" || prev.kind === "string" || prev.text === ")" || prev.text === "]" || prev.text === "@")) {
-    return -1;
-  }
-  const closeIdx = findMatchingDelim(tokens, idx, "[", "]", endIdx);
-  if (closeIdx === -1 || closeIdx <= idx + 2) return -1;
-  // Distinguish C++ `[[attr]]` from Objective-C nested message `[[recv msg] outerSel:]`
-  if (next.text === "[") {
-    const innerClose = findMatchingDelim(tokens, idx + 1, "[", "]", closeIdx - 1);
-    if (innerClose === -1 || innerClose + 1 === closeIdx) return -1;
-  }
-  if (prev?.text === "[" && closeIdx + 1 <= endIdx && tokens[closeIdx + 1]!.text === "]") {
-    return -1;
-  }
-  const after = closeIdx + 1 <= endIdx ? tokens[closeIdx + 1] : undefined;
-  if (after && (after.text === "(" || after.text === "{" || after.text === "<" || after.text === "mutable" || after.text === "constexpr" || after.text === "->")) {
-    return -1;
-  }
-  if (next.kind !== "ident" && next.text !== "[") return -1;
-  return closeIdx;
+interface VarTypeHint {
+  readonly type: string;
+  readonly isSmartWrapper: boolean;
 }
 
-function parseObjcMessageSend(
+const CAST_OR_MAKE_RE = /^(?:make_unique|make_shared|static_cast|dynamic_cast|reinterpret_cast|const_cast)$/;
+
+function inferAutoRhsType(tokens: readonly CppToken[], rhsStart: number, bodyEnd: number): VarTypeHint | null {
+  let k = rhsStart;
+  while (k < bodyEnd && tokens[k]!.text === "::") k += 1;
+  if (k >= bodyEnd || tokens[k]!.kind !== "ident") return null;
+  const parts = [tokens[k]!.text];
+  let cur = k;
+  while (cur + 2 < bodyEnd && tokens[cur + 1]!.text === "::" && tokens[cur + 2]!.kind === "ident") {
+    parts.push(tokens[cur + 2]!.text);
+    cur += 2;
+  }
+  const leaf = parts[parts.length - 1]!;
+  if (CAST_OR_MAKE_RE.test(leaf) && cur + 1 < bodyEnd && tokens[cur + 1]!.text === "<") {
+    const ca = findMatchingAngle(tokens, cur + 1, bodyEnd);
+    if (ca !== -1 && ca > cur + 2) {
+      const inner = tokens.slice(cur + 2, ca).map((x) => x.text).join(" ").replace(/\s*::\s*/g, "::").replace(/\s*<\s*/g, "<").replace(/\s*>\s*/g, ">").replace(/\s*([*&])\s*/g, "$1");
+      const unw = unwrapCppTypeName(inner);
+      if (unw.type) return { type: unw.type, isSmartWrapper: leaf.startsWith("make_") || unw.isSmartWrapper };
+    }
+  }
+  if (cur + 1 < bodyEnd && tokens[cur + 1]!.text === "(") {
+    return { type: `@ret:${parts.join("::")}`, isSmartWrapper: false };
+  }
+  return null;
+}
+
+function collectLocalVarsAndTypes(
   tokens: readonly CppToken[],
-  openIdx: number,
-  closeIdx: number,
-): { readonly receiver: string; readonly firstSel: string; readonly fullSel: string; readonly firstArgStart: number; readonly firstArgEnd: number } | null {
-  let i = openIdx + 1;
-  let receiver = "";
-  if (tokens[i]!.text === "[") {
-    const nestedClose = findMatchingDelim(tokens, i, "[", "]", closeIdx - 1);
-    if (nestedClose === -1) return null;
-    receiver = "<expr>";
-    i = nestedClose + 1;
-  } else if (tokens[i]!.kind === "ident") {
-    receiver = tokens[i]!.text;
-    i += 1;
-    while (i < closeIdx && (tokens[i]!.text === "." || tokens[i]!.text === "->" || tokens[i]!.text === "::") && tokens[i + 1]?.kind === "ident") {
-      receiver += `${tokens[i]!.text}${tokens[i + 1]!.text}`;
-      i += 2;
-    }
-  } else {
-    return null;
+  bodyStart: number,
+  bodyEnd: number,
+  params: readonly { readonly name: string; readonly type: string }[],
+): { readonly localVars: Set<string>; readonly varTypes: Map<string, VarTypeHint> } {
+  const localVars = new Set<string>();
+  const varTypes = new Map<string, VarTypeHint>();
+  for (const p of params) {
+    if (!p.name) continue;
+    localVars.add(p.name);
+    const unw = unwrapCppTypeName(p.type);
+    if (unw.type && unw.type !== "auto" && unw.type !== "unknown") varTypes.set(p.name, unw);
   }
-  if (i >= closeIdx || tokens[i]!.kind !== "ident") return null;
-  if (i === closeIdx - 1) {
-    const sel = tokens[i]!.text;
-    return { receiver, firstSel: sel, fullSel: sel, firstArgStart: closeIdx, firstArgEnd: closeIdx - 1 };
-  }
-  if (tokens[i + 1]?.text !== ":") return null;
-  const parts: string[] = [];
-  let firstArgStart = -1;
-  let firstArgEnd = -1;
-  let pDepth = 0;
-  let bDepth = 0;
-  let brDepth = 0;
-  for (let j = i; j < closeIdx; j++) {
-    const tk = tokens[j]!;
-    if (tk.kind === "punct") {
-      if (tk.text === "(") pDepth += 1;
-      else if (tk.text === ")") pDepth = Math.max(0, pDepth - 1);
-      else if (tk.text === "[") bDepth += 1;
-      else if (tk.text === "]") bDepth = Math.max(0, bDepth - 1);
-      else if (tk.text === "{") brDepth += 1;
-      else if (tk.text === "}") brDepth = Math.max(0, brDepth - 1);
-    }
-    if (pDepth === 0 && bDepth === 0 && brDepth === 0 && tk.kind === "ident" && j + 1 < closeIdx && tokens[j + 1]!.text === ":") {
-      if (parts.length === 1 && firstArgEnd === -1) firstArgEnd = j - 1;
-      parts.push(tk.text);
-      if (parts.length === 1) firstArgStart = j + 2;
-    }
-  }
-  if (parts.length === 0) return null;
-  if (firstArgEnd === -1) firstArgEnd = closeIdx - 1;
-  return { receiver, firstSel: parts[0]!, fullSel: `${parts.join(":")}:`, firstArgStart, firstArgEnd };
-}
-
-function collectLocalVarNames(tokens: readonly CppToken[], bodyStart: number, bodyEnd: number, paramNames: readonly string[]): Set<string> {
-  const locals = new Set<string>(paramNames);
   for (let i = bodyStart + 1; i < bodyEnd; i++) {
     const t = tokens[i]!;
-    if (t.kind !== "ident") continue;
+    if (t.kind !== "ident" || NON_STATE_IDENTS.has(t.text)) continue;
     const prev = tokens[i - 1];
     const next = tokens[i + 1];
-    // Simple local declaration heuristic: `(auto|const|Type|*|&|>) name (=|;|{|()` at statement start
     const looksTypedBefore =
       prev !== undefined &&
       (prev.text === "*" || prev.text === "&" || prev.text === ">" || (prev.kind === "ident" && !CPP_CONTROL_KEYWORDS.has(prev.text) && prev.text !== "return"));
-    if (looksTypedBefore && next && (next.text === "=" || next.text === ";" || next.text === "{") && !NON_STATE_IDENTS.has(t.text)) {
-      locals.add(t.text);
+    if (!looksTypedBefore || !next || (next.text !== "=" && next.text !== ";" && next.text !== "{" && next.text !== "(")) continue;
+    if (next.text !== "(") localVars.add(t.text);
+    // Find declaration start back to statement boundary (`;`, `{`, `}`, `(`)
+    let ds = i - 1;
+    let ad = 0;
+    while (ds > bodyStart) {
+      const tx = tokens[ds]!.text;
+      if (tx === ">") ad += 1;
+      else if (tx === "<") ad = Math.max(0, ad - 1);
+      else if (ad === 0 && (tx === ";" || tx === "{" || tx === "}" || tx === "(" || tx === "," || tx === ":")) { ds += 1; break; }
+      ds -= 1;
+    }
+    if (ds <= bodyStart) ds = bodyStart + 1;
+    if (ds >= i) continue;
+    const typeToks = tokens.slice(ds, i);
+    const rawTy = typeToks.map((x) => x.text).join(" ").replace(/\s*::\s*/g, "::").replace(/\s*<\s*/g, "<").replace(/\s*>\s*/g, ">").replace(/\s*([*&])\s*/g, "$1").trim();
+    if (!rawTy || typeToks.some((x) => x.text === "=" || x.text === "?" || x.text === "return")) continue;
+    if (next.text === "(" && !varTypes.has(t.text)) {
+      // Distinguish `Type var(args)` from a function call `foo(args)`: must start with a type/qualifier token
+      const firstT = typeToks[0]!;
+      if (firstT.kind !== "ident" || CPP_CONTROL_KEYWORDS.has(firstT.text)) continue;
+      localVars.add(t.text);
+    }
+    const unw = unwrapCppTypeName(rawTy);
+    if (unw.type === "auto") {
+      if (next.text === "=" && i + 2 < bodyEnd) {
+        const rhsHint = inferAutoRhsType(tokens, i + 2, bodyEnd);
+        if (rhsHint && !varTypes.has(t.text)) varTypes.set(t.text, rhsHint);
+      }
+    } else if (unw.type && !varTypes.has(t.text)) {
+      varTypes.set(t.text, unw);
     }
   }
-  return locals;
+  return { localVars, varTypes };
 }
 
 interface BodyScanCtx {
@@ -433,9 +354,11 @@ interface BodyScanCtx {
   readonly bodyStart: number;
   readonly bodyEnd: number;
   readonly fnName: string;
+  readonly ownerType: string | null;
   readonly fileConstStrings: ReadonlyMap<string, string>;
   readonly paramIndexByName: ReadonlyMap<string, number>;
   readonly localVars: ReadonlySet<string>;
+  readonly varTypes: ReadonlyMap<string, VarTypeHint>;
   readonly callsSet: Set<string>;
   readonly rawCalls: CppRawCall[];
   readonly effectsSet: Set<EffectTag>;
@@ -455,16 +378,21 @@ function handleObjcMessageToken(ctx: BodyScanCtx, i: number, inLoop: boolean): v
   const t = tokens[i]!;
   ctx.callsSet.add(msg.fullSel);
   ctx.closerNames.add(msg.firstSel);
-  const eff = detectCallEffect(msg.firstSel, `${msg.receiver}.${msg.firstSel}`, msg.firstArgStart, msg.firstArgEnd, tokens);
+  const eff = detectCppCallEffect(msg.firstSel, `${msg.receiver}.${msg.firstSel}`, msg.firstArgStart, msg.firstArgEnd, tokens);
   if (eff) ctx.effectsSet.add(eff);
   const hints = msg.firstArgStart <= closeBracket - 1
     ? extractCallArgHints(tokens, msg.firstArgStart, closeBracket - 1, fileConstStrings, paramIndexByName, false)
-    : { stringArgs: [], argParamMap: [] };
+    : { stringArgs: [], argParamMap: [], argCount: 0 };
+  const recvHint = ctx.varTypes.get(msg.receiver);
   ctx.rawCalls.push({
     fromFn: fnName,
+    fromOwner: ctx.ownerType,
+    callKind: "objc",
     callee: `${msg.receiver}.${msg.fullSel}`,
     leaf: msg.firstSel,
     receiver: msg.receiver,
+    ...(recvHint ? { receiverType: recvHint.type, receiverIsSmartWrapper: recvHint.isSmartWrapper } : {}),
+    argCount: msg.fullSel.includes(":") ? msg.fullSel.split(":").length - 1 : 0,
     line: t.line,
     inLoop,
     isAsync: msg.firstSel === "dispatch_async",
@@ -508,28 +436,72 @@ function handleCppIdentToken(ctx: BodyScanCtx, i: number, inLoop: boolean): void
     if (closeP !== -1) {
       let callee = t.text;
       let receiver = "";
+      let callKind: "free" | "member" | "scoped" = "free";
+      let accessOp: "." | "->" | "::" | undefined;
+      let parentReceiver: string | undefined;
       let isGlobalScope = false;
-      if (i >= bodyStart + 2 && (tokens[i - 1]!.text === "::" || tokens[i - 1]!.text === "." || tokens[i - 1]!.text === "->")) {
-        const prevTok = tokens[i - 2]!;
-        if (prevTok.kind === "ident" && !CPP_CONTROL_KEYWORDS.has(prevTok.text) && !CPP_STORAGE_AND_QUALIFIERS.has(prevTok.text)) {
-          receiver = prevTok.text;
-          callee = `${prevTok.text}${tokens[i - 1]!.text}${t.text}`;
-        } else if (tokens[i - 1]!.text === "::") {
+      const prev1 = i > bodyStart ? tokens[i - 1] : undefined;
+      if (prev1 && prev1.text === "::") {
+        callKind = "scoped";
+        accessOp = "::";
+        let q = i - 2;
+        const scopeParts: string[] = [];
+        while (q > bodyStart) {
+          if (tokens[q]!.text === ">") {
+            let ad = 0;
+            while (q > bodyStart) {
+              if (tokens[q]!.text === ">") ad += 1;
+              else if (tokens[q]!.text === "<") { ad -= 1; if (ad === 0) break; }
+              q -= 1;
+            }
+            q -= 1;
+          }
+          if (q > bodyStart && tokens[q]!.kind === "ident" && !CPP_CONTROL_KEYWORDS.has(tokens[q]!.text) && !CPP_STORAGE_AND_QUALIFIERS.has(tokens[q]!.text)) {
+            scopeParts.unshift(tokens[q]!.text);
+            if (q - 1 > bodyStart && tokens[q - 1]!.text === "::") { q -= 2; continue; }
+          }
+          break;
+        }
+        if (scopeParts.length > 0) {
+          receiver = scopeParts.join("::");
+          callee = `${receiver}::${t.text}`;
+        } else {
           isGlobalScope = true;
+          callee = `::${t.text}`;
+        }
+      } else if (prev1 && (prev1.text === "." || prev1.text === "->")) {
+        callKind = "member";
+        accessOp = prev1.text;
+        const prev2 = i >= bodyStart + 2 ? tokens[i - 2] : undefined;
+        if (prev2 && prev2.kind === "ident" && !CPP_CONTROL_KEYWORDS.has(prev2.text) && !CPP_STORAGE_AND_QUALIFIERS.has(prev2.text)) {
+          receiver = prev2.text;
+          callee = `${receiver}${accessOp}${t.text}`;
+          if (i >= bodyStart + 4 && (tokens[i - 3]!.text === "." || tokens[i - 3]!.text === "->") && tokens[i - 4]!.kind === "ident") {
+            parentReceiver = tokens[i - 4]!.text;
+          }
         }
       }
       ctx.callsSet.add(callee);
       ctx.closerNames.add(t.text);
-      const eff = detectCallEffect(t.text, callee, openP + 1, closeP - 1, tokens, isGlobalScope);
+      const eff = detectCppCallEffect(t.text, callee, openP + 1, closeP - 1, tokens, isGlobalScope);
       if (eff) ctx.effectsSet.add(eff);
       const hints = openP + 1 <= closeP - 1
         ? extractCallArgHints(tokens, openP + 1, closeP - 1, fileConstStrings, paramIndexByName, true)
-        : { stringArgs: [], argParamMap: [] };
+        : { stringArgs: [], argParamMap: [], argCount: 0 };
+      const recvHint = callKind === "member" && receiver ? ctx.varTypes.get(receiver) : undefined;
+      const parentHint = parentReceiver ? ctx.varTypes.get(parentReceiver) : undefined;
       ctx.rawCalls.push({
         fromFn: fnName,
+        fromOwner: ctx.ownerType,
+        callKind,
+        ...(accessOp ? { accessOp } : {}),
         callee,
         leaf: t.text,
         receiver,
+        ...(recvHint ? { receiverType: recvHint.type, receiverIsSmartWrapper: recvHint.isSmartWrapper } : {}),
+        ...(parentReceiver ? { parentReceiver } : {}),
+        ...(parentHint ? { parentReceiverType: parentHint.type } : {}),
+        argCount: hints.argCount,
         line: t.line,
         inLoop,
         isAsync: t.text === "dispatch_async",
@@ -595,21 +567,24 @@ export function analyzeCppFunctionBody(
   bodyEnd: number,
   opts: {
     readonly fnName: string;
+    readonly ownerType?: string | null;
     readonly isTestFile: boolean;
     readonly swallowSpans: readonly [number, number][];
     readonly fileConstStrings: ReadonlyMap<string, string>;
     readonly paramNames?: readonly string[];
+    readonly params?: readonly { readonly name: string; readonly type: string }[];
   },
 ): BodyAnalysisResult {
-  const { fnName, isTestFile, swallowSpans, fileConstStrings, paramNames = [] } = opts;
+  const { fnName, ownerType = null, isTestFile, swallowSpans, fileConstStrings, paramNames = [], params } = opts;
+  const effParams = params ?? paramNames.map((name) => ({ name, type: "unknown" }));
   const bodyLoc = Math.max(1, tokens[bodyEnd]!.endLine - tokens[bodyStart]!.line + 1);
   const { maxNesting, loopDepthAt, bodyStmts } = recordControlNesting(tokens, bodyStart, bodyEnd);
   const paramIndexByName = new Map<string, number>();
-  for (let pi = 0; pi < paramNames.length; pi++) {
-    const pn = paramNames[pi];
+  for (let pi = 0; pi < effParams.length; pi++) {
+    const pn = effParams[pi]?.name;
     if (pn && !paramIndexByName.has(pn)) paramIndexByName.set(pn, pi);
   }
-  const localVars = collectLocalVarNames(tokens, bodyStart, bodyEnd, paramNames);
+  const { localVars, varTypes } = collectLocalVarsAndTypes(tokens, bodyStart, bodyEnd, effParams);
 
   let isAsync = false;
   const callsSet = new Set<string>();
@@ -627,7 +602,7 @@ export function analyzeCppFunctionBody(
   const seenHardcoded = new Set<string>();
 
   const ctx: BodyScanCtx = {
-    tokens, bodyStart, bodyEnd, fnName, fileConstStrings, paramIndexByName, localVars, callsSet, rawCalls, effectsSet, shaderRefs, directShaderLoaders, dynamicShaderCalls, closerNames,
+    tokens, bodyStart, bodyEnd, fnName, ownerType, fileConstStrings, paramIndexByName, localVars, varTypes, callsSet, rawCalls, effectsSet, shaderRefs, directShaderLoaders, dynamicShaderCalls, closerNames,
     pushStateRef: (name, line, mode) => {
       const k = `${name}:${line}:${mode}`;
       if (seenStateRef.has(k)) return;

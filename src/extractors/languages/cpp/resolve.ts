@@ -17,8 +17,9 @@ import type {
   StateNode,
 } from "../../../core/ir.ts";
 import type { BatchExtractionResult } from "../../protocol.ts";
-import { isHeaderExt, isImplExt } from "./dialect.ts";
+import { isHeaderExt } from "./dialect.ts";
 import type { CppParsedFile } from "./parser-types.ts";
+import { resolveCppCalls } from "./resolve-calls.ts";
 
 function tokenizeShellFlags(cmd: string): string[] {
   const out: string[] = [];
@@ -229,132 +230,6 @@ function detectPrivateHeaderImport(srcRel: string, dstRel: string, line: number)
     return { line, module: dstRel, name: base };
   }
   return null;
-}
-
-function buildHeaderToImplMap(
-  parsedByRel: ReadonlyMap<string, CppParsedFile>,
-  directDeps: ReadonlyMap<string, ReadonlySet<string>>,
-): Map<string, Set<string>> {
-  const out = new Map<string, Set<string>>();
-  const stemOf = (p: string): string => path.posix.basename(p, path.posix.extname(p));
-  for (const [implRel, implParsed] of parsedByRel) {
-    if (!isImplExt(implRel)) continue;
-    const implStem = stemOf(implRel);
-    const implDefs = new Set(implParsed.definedSymbols);
-    const hdrClosure = new Set<string>();
-    const q: string[] = [];
-    for (const dep of directDeps.get(implRel) ?? []) {
-      if (isHeaderExt(dep) && !hdrClosure.has(dep)) {
-        hdrClosure.add(dep);
-        q.push(dep);
-      }
-    }
-    for (let head = 0; head < q.length; head += 1) {
-      for (const nxt of directDeps.get(q[head]!) ?? []) {
-        if (isHeaderExt(nxt) && !hdrClosure.has(nxt)) {
-          hdrClosure.add(nxt);
-          q.push(nxt);
-        }
-      }
-    }
-    for (const dep of hdrClosure) {
-      const hdrParsed = parsedByRel.get(dep);
-      if (!hdrParsed) continue;
-      const stemMatch = stemOf(dep) === implStem;
-      const symMatch = hdrParsed.declaredSymbols.some((s) => implDefs.has(s));
-      if (stemMatch || symMatch) {
-        const s = out.get(dep) ?? new Set<string>();
-        s.add(implRel);
-        out.set(dep, s);
-      }
-    }
-  }
-  return out;
-}
-
-function collectTransitiveReachable(
-  start: string,
-  directDeps: ReadonlyMap<string, ReadonlySet<string>>,
-  headerToImpls: ReadonlyMap<string, ReadonlySet<string>>,
-): Set<string> {
-  const visited = new Set<string>([start]);
-  const q = [start];
-  for (let head = 0; head < q.length; head += 1) {
-    const cur = q[head]!;
-    for (const nxt of directDeps.get(cur) ?? []) {
-      if (!visited.has(nxt)) { visited.add(nxt); q.push(nxt); }
-      for (const impl of headerToImpls.get(nxt) ?? []) {
-        if (!visited.has(impl)) { visited.add(impl); q.push(impl); }
-      }
-    }
-  }
-  return visited;
-}
-
-function resolveCppCalls(
-  relList: readonly string[],
-  files: Readonly<Record<string, FileInfo>>,
-  parsedByRel: ReadonlyMap<string, CppParsedFile>,
-  directDeps: ReadonlyMap<string, ReadonlySet<string>>,
-  addSymUse: (targetFile: string, sym: string, callerFile: string) => void,
-  callEdges: CallEdge[],
-): Map<string, Set<string>> {
-  const headerToImpls = buildHeaderToImplMap(parsedByRel, directDeps);
-  const fnDefsByFile = new Map<string, Map<string, { readonly name: string; readonly returnType: string; readonly effects: readonly FileInfo["functions"][number]["effects"][number][] }>>();
-  for (const rel of relList) {
-    const m = new Map<string, { readonly name: string; readonly returnType: string; readonly effects: readonly FileInfo["functions"][number]["effects"][number][] }>();
-    for (const fn of files[rel]!.functions) {
-      const full = fn.owner ? `${fn.owner}.${fn.name}` : fn.name;
-      const entry = { name: full, returnType: fn.returnType, effects: fn.effects };
-      m.set(full, entry);
-      if (fn.owner) {
-        const simpleOwner = fn.owner.split("::").pop()!;
-        m.set(`${simpleOwner}.${fn.name}`, entry);
-        m.set(`${simpleOwner}::${fn.name}`, entry);
-      }
-      if (!m.has(fn.name)) m.set(fn.name, entry);
-    }
-    fnDefsByFile.set(rel, m);
-  }
-
-  const reachableByFile = new Map<string, Set<string>>();
-  for (const rel of relList) {
-    const reachable = collectTransitiveReachable(rel, directDeps, headerToImpls);
-    reachableByFile.set(rel, reachable);
-    const parsed = parsedByRel.get(rel)!;
-    const seenCall = new Set<string>();
-    for (const rc of parsed.rawCalls) {
-      let target: { readonly file: string; readonly name: string; readonly returnType: string; readonly effects: readonly FileInfo["functions"][number]["effects"][number][] } | null = null;
-      const candidates = [rc.callee, rc.callee.replace("::", "."), rc.leaf];
-      for (const candFile of reachable) {
-        const defs = fnDefsByFile.get(candFile);
-        if (!defs) continue;
-        for (const c of candidates) {
-          const hit = defs.get(c);
-          if (hit) { target = { file: candFile, ...hit }; break; }
-        }
-        if (target) break;
-      }
-      if (!target || (target.file === rel && target.name === rc.fromFn)) continue;
-      const cKey = `${rel}:${rc.fromFn}:${target.file}:${target.name}:${rc.line}`;
-      if (seenCall.has(cKey)) continue;
-      seenCall.add(cKey);
-      if (target.file !== rel) addSymUse(target.file, target.name, rel);
-      callEdges.push({
-        fromFile: rel,
-        fromFn: rc.fromFn,
-        toFile: target.file,
-        toFn: target.name,
-        line: rc.line,
-        inLoop: rc.inLoop,
-        isAsync: rc.isAsync,
-        argTypes: [],
-        returnType: target.returnType,
-        effects: [...new Set([...rc.effects, ...target.effects])].sort(),
-      });
-    }
-  }
-  return reachableByFile;
 }
 
 function mergeCppStates(
@@ -597,7 +472,7 @@ export function assembleCppBatch(
     (usedBySets.get(to) ?? usedBySets.set(to, new Set()).get(to)!).add(from);
   };
   const addSymUse = (targetFile: string, sym: string, callerFile: string): void => {
-    const k = `${targetFile}:${sym}`;
+    const k = `${targetFile}::${sym}`;
     (symbolUsedBySets.get(k) ?? symbolUsedBySets.set(k, new Set()).get(k)!).add(callerFile);
   };
 

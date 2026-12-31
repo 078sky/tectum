@@ -3,7 +3,7 @@
 import { formatSignatureCompact } from "../../../core/glob.ts";
 import { analyzeCppFunctionBody } from "./body-analysis.ts";
 import { findFunctionBodyOrSemi, findMatchingAngle, findMatchingBrace, findMatchingParen } from "./body-hygiene.ts";
-import { CPP_STORAGE_AND_QUALIFIERS } from "./dialect.ts";
+import { cleanCppReturnType, CPP_POST_TYPE_QUALIFIERS, CPP_STORAGE_AND_QUALIFIERS } from "./dialect.ts";
 import { type CppToken, findDoxygenBefore } from "./lexer.ts";
 import { collapseCppType, hasGpuStageOrAttr, parseCppParamList, skipCppAttributes } from "./parser-objc.ts";
 import {
@@ -92,7 +92,7 @@ function recordClassMethod(
   if (ownerKey !== meta.simpleName) acc.declaredSymbols.add(`${meta.simpleName}.${mName}`);
 
   const params = parseCppParamList(tokens, openP, closeP);
-  const retType = isCtor || isDtor ? "void" : collapseCppType(tokens, stmtStart, Math.max(stmtStart - 1, nameIdx - 1)) || "void";
+  const retType = isCtor || isDtor ? "void" : cleanCppReturnType(collapseCppType(tokens, stmtStart, Math.max(stmtStart - 1, nameIdx - 1)) || "void");
   const sigStr = formatSignatureCompact(params.map((p) => `${p.name}: ${p.type}`).join(", "), ` -> ${retType}`, { maxLen: 240 });
   const mLine = tokens[stmtStart]!.line;
   const effAccess = meta.scope.inAnonNs ? "private" : access;
@@ -103,10 +103,11 @@ function recordClassMethod(
 
   const body = analyzeCppFunctionBody(tokens, bodyOpen, stmtEnd, {
     fnName: `${meta.typeName}.${mName}`,
+    ownerType: meta.typeName,
     isTestFile: acc.isTestFile,
     swallowSpans: acc.swallowSpans,
     fileConstStrings: acc.fileConstStrings,
-    paramNames: params.map((p) => p.name),
+    params,
   });
   recordBodyOutput(acc, body);
   if (isCtor) {
@@ -203,7 +204,19 @@ function extractDeclaratorNameAndArrays(
       }
       continue;
     }
-    if (tokens[k]!.kind === "ident" && !CPP_STORAGE_AND_QUALIFIERS.has(tokens[k]!.text)) {
+    if (tokens[k]!.text === ">") {
+      let ad = 0;
+      while (k >= segStart) {
+        if (tokens[k]!.text === ">") ad += 1;
+        else if (tokens[k]!.text === "<") {
+          ad -= 1;
+          if (ad === 0) break;
+        }
+        k -= 1;
+      }
+      continue;
+    }
+    if (tokens[k]!.kind === "ident" && !CPP_POST_TYPE_QUALIFIERS.has(tokens[k]!.text)) {
       nameIdx = k;
       break;
     }

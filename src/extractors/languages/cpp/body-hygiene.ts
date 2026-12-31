@@ -368,26 +368,41 @@ export function recordControlNesting(
   const braceKinds: { readonly isCtrl: boolean; readonly isLoop: boolean }[] = [];
   let ctrlDepth = 0;
   let loopDepth = 0;
+  let parenDepth = 0;
   let pendingCtrl = false;
   let pendingLoop = false;
+  let pendingHeaderOpen = false;
 
   for (let i = bodyStart + 1; i < bodyEnd; i++) {
     const t = tokens[i]!;
-    loopDepthAt.set(i, loopDepth);
+    loopDepthAt.set(i, loopDepth + (pendingLoop && !pendingHeaderOpen && parenDepth === 0 ? 1 : 0));
     if (t.kind === "punct") {
-      if (t.text === ";") {
-        bodyStmts += 1;
-        pendingCtrl = false;
-        pendingLoop = false;
+      if (t.text === "(") {
+        parenDepth += 1;
+        if (pendingHeaderOpen && parenDepth === 1) pendingHeaderOpen = false;
+      } else if (t.text === ")") {
+        parenDepth = Math.max(0, parenDepth - 1);
+      } else if (t.text === ";") {
+        if (parenDepth === 0) {
+          bodyStmts += 1;
+          pendingCtrl = false;
+          pendingLoop = false;
+          pendingHeaderOpen = false;
+        }
       } else if (t.text === "{") {
-        braceKinds.push({ isCtrl: pendingCtrl, isLoop: pendingLoop });
-        if (pendingCtrl) {
+        const enterCtrl = parenDepth === 0 && pendingCtrl;
+        const enterLoop = parenDepth === 0 && pendingLoop;
+        braceKinds.push({ isCtrl: enterCtrl, isLoop: enterLoop });
+        if (enterCtrl) {
           ctrlDepth += 1;
           if (ctrlDepth > maxNesting) maxNesting = ctrlDepth;
         }
-        if (pendingLoop) loopDepth += 1;
-        pendingCtrl = false;
-        pendingLoop = false;
+        if (enterLoop) loopDepth += 1;
+        if (parenDepth === 0) {
+          pendingCtrl = false;
+          pendingLoop = false;
+          pendingHeaderOpen = false;
+        }
       } else if (t.text === "}") {
         const popped = braceKinds.pop();
         if (popped?.isCtrl) ctrlDepth = Math.max(0, ctrlDepth - 1);
@@ -395,15 +410,18 @@ export function recordControlNesting(
       }
       continue;
     }
-    if ((t.kind === "ident" || t.kind === "objc_kw") && NESTING_KW.has(t.text)) {
+    if (parenDepth === 0 && (t.kind === "ident" || t.kind === "objc_kw") && NESTING_KW.has(t.text)) {
       const isElseIf = t.text === "if" && i > bodyStart + 1 && tokens[i - 1]!.text === "else";
       if (!isElseIf) {
         bodyStmts += 1;
         pendingCtrl = true;
-        if (LOOP_KW.has(t.text)) pendingLoop = true;
+        if (LOOP_KW.has(t.text)) {
+          pendingLoop = true;
+          pendingHeaderOpen = t.text !== "do";
+        }
       }
       if (ctrlDepth + (isElseIf ? 0 : 1) > maxNesting) maxNesting = ctrlDepth + (isElseIf ? 0 : 1);
-    } else if (t.kind === "ident" && (t.text === "return" || t.text === "co_return" || t.text === "throw" || t.text === "break" || t.text === "continue")) {
+    } else if (parenDepth === 0 && t.kind === "ident" && (t.text === "return" || t.text === "co_return" || t.text === "throw" || t.text === "break" || t.text === "continue")) {
       bodyStmts += 1;
     }
   }
@@ -536,4 +554,86 @@ export function scanResourceTracker(
     }
   }
   return { unclosed, acquired };
+}
+
+export function isObjcMessageOpen(tokens: readonly CppToken[], idx: number, endIdx: number): number {
+  const t = tokens[idx]!;
+  if (t.kind !== "punct" || t.text !== "[") return -1;
+  const prev = idx > 0 ? tokens[idx - 1] : undefined;
+  const next = idx + 1 <= endIdx ? tokens[idx + 1] : undefined;
+  if (!next || next.text === "]") return -1;
+  if (prev && (prev.kind === "ident" || prev.kind === "number" || prev.kind === "string" || prev.text === ")" || prev.text === "]" || prev.text === "@")) {
+    return -1;
+  }
+  const closeIdx = findMatchingDelim(tokens, idx, "[", "]", endIdx);
+  if (closeIdx === -1 || closeIdx <= idx + 2) return -1;
+  // Distinguish C++ `[[attr]]` from Objective-C nested message `[[recv msg] outerSel:]`
+  if (next.text === "[") {
+    const innerClose = findMatchingDelim(tokens, idx + 1, "[", "]", closeIdx - 1);
+    if (innerClose === -1 || innerClose + 1 === closeIdx) return -1;
+  }
+  if (prev?.text === "[" && closeIdx + 1 <= endIdx && tokens[closeIdx + 1]!.text === "]") {
+    return -1;
+  }
+  const after = closeIdx + 1 <= endIdx ? tokens[closeIdx + 1] : undefined;
+  if (after && (after.text === "(" || after.text === "{" || after.text === "<" || after.text === "mutable" || after.text === "constexpr" || after.text === "->")) {
+    return -1;
+  }
+  if (next.kind !== "ident" && next.text !== "[") return -1;
+  return closeIdx;
+}
+
+export function parseObjcMessageSend(
+  tokens: readonly CppToken[],
+  openIdx: number,
+  closeIdx: number,
+): { readonly receiver: string; readonly firstSel: string; readonly fullSel: string; readonly firstArgStart: number; readonly firstArgEnd: number } | null {
+  let i = openIdx + 1;
+  let receiver = "";
+  if (tokens[i]!.text === "[") {
+    const nestedClose = findMatchingDelim(tokens, i, "[", "]", closeIdx - 1);
+    if (nestedClose === -1) return null;
+    receiver = "<expr>";
+    i = nestedClose + 1;
+  } else if (tokens[i]!.kind === "ident") {
+    receiver = tokens[i]!.text;
+    i += 1;
+    while (i < closeIdx && (tokens[i]!.text === "." || tokens[i]!.text === "->" || tokens[i]!.text === "::") && tokens[i + 1]?.kind === "ident") {
+      receiver += `${tokens[i]!.text}${tokens[i + 1]!.text}`;
+      i += 2;
+    }
+  } else {
+    return null;
+  }
+  if (i >= closeIdx || tokens[i]!.kind !== "ident") return null;
+  if (i === closeIdx - 1) {
+    const sel = tokens[i]!.text;
+    return { receiver, firstSel: sel, fullSel: sel, firstArgStart: closeIdx, firstArgEnd: closeIdx - 1 };
+  }
+  if (tokens[i + 1]?.text !== ":") return null;
+  const parts: string[] = [];
+  let firstArgStart = -1;
+  let firstArgEnd = -1;
+  let pDepth = 0;
+  let bDepth = 0;
+  let brDepth = 0;
+  for (let j = i; j < closeIdx; j++) {
+    const tk = tokens[j]!;
+    if (tk.kind === "punct") {
+      if (tk.text === "(") pDepth += 1;
+      else if (tk.text === ")") pDepth = Math.max(0, pDepth - 1);
+      else if (tk.text === "[") bDepth += 1;
+      else if (tk.text === "]") bDepth = Math.max(0, bDepth - 1);
+      else if (tk.text === "{") brDepth += 1;
+      else if (tk.text === "}") brDepth = Math.max(0, brDepth - 1);
+    }
+    if (pDepth === 0 && bDepth === 0 && brDepth === 0 && tk.kind === "ident" && j + 1 < closeIdx && tokens[j + 1]!.text === ":") {
+      if (parts.length === 1 && firstArgEnd === -1) firstArgEnd = j - 1;
+      parts.push(tk.text);
+      if (parts.length === 1) firstArgStart = j + 2;
+    }
+  }
+  if (parts.length === 0) return null;
+  if (firstArgEnd === -1) firstArgEnd = closeIdx - 1;
+  return { receiver, firstSel: parts[0]!, fullSel: `${parts.join(":")}:`, firstArgStart, firstArgEnd };
 }

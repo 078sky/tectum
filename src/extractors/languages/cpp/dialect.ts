@@ -78,36 +78,16 @@ export const CPP_CONTROL_KEYWORDS = new Set([
   "new",
 ]);
 
-export const CPP_STORAGE_AND_QUALIFIERS = new Set([
-  "static",
-  "inline",
-  "constexpr",
-  "consteval",
-  "constinit",
-  "extern",
-  "virtual",
-  "explicit",
-  "friend",
-  "mutable",
-  "thread_local",
-  "register",
-  "volatile",
+export const CPP_POST_TYPE_QUALIFIERS = new Set([
   "const",
+  "volatile",
   "restrict",
   "__restrict",
   "__restrict__",
-  "override",
-  "final",
-  "noexcept",
-  "typename",
-  "export",
   "__strong",
   "__weak",
   "__unsafe_unretained",
   "__autoreleasing",
-  "__bridge",
-  "__bridge_retained",
-  "__bridge_transfer",
   "_Nullable",
   "_Nonnull",
   "_Null_unspecified",
@@ -115,12 +95,106 @@ export const CPP_STORAGE_AND_QUALIFIERS = new Set([
   "nonnull",
   "__nullable",
   "__nonnull",
-  "IBAction",
-  "IBOutlet",
-  "__forceinline",
-  "__inline__",
+]);
+
+export const CPP_TYPE_PREFIX_ONLY_KW = new Set([
+  ...CPP_POST_TYPE_QUALIFIERS,
+  "struct",
+  "class",
+  "union",
+  "enum",
+  "typename",
+  "signed",
+  "unsigned",
+  "short",
+  "long",
+  "register",
+  "mutable",
+  ...METAL_ADDR_SPACES,
+]);
+
+const CPP_FN_SPECIFIERS = new Set([
+  "static",
+  "inline",
   "__inline",
+  "__inline__",
+  "__forceinline",
+  "constexpr",
+  "consteval",
+  "constinit",
+  "virtual",
+  "explicit",
+  "extern",
+  "friend",
+  "export",
+  "IBAction",
   ...METAL_STAGE_QUALIFIERS,
+]);
+
+export function cleanCppReturnType(raw: string): string {
+  const parts = raw.trim().split(/\s+/).filter(Boolean);
+  let start = 0;
+  while (start < parts.length && CPP_FN_SPECIFIERS.has(parts[start]!)) start += 1;
+  return parts.slice(start).join(" ") || "void";
+}
+
+const SMART_WRAPPER_RE = /^(?:std::)?(?:unique_ptr|shared_ptr|weak_ptr|optional|reference_wrapper)\s*<(.+)>$/;
+const EXTERNAL_NS_PREFIXES = new Set([
+  "std", "simd", "posix", "boost", "fmt", "absl", "llvm", "eigen", "torch", "mlx", "cv", "dispatch",
+]);
+const EXTERNAL_OBJC_TYPE_RE = /^(?:id<|(?:NS|MTL|CF|CG|CV|CI|AV|CA|UI|WK|SK|SC|CL|CM|GL|VK|OS_)[A-Z])/;
+
+/** Unwrap cv-qualifiers, pointers/refs, and owning smart-pointer/optional wrappers to the underlying C++ type name. */
+export function unwrapCppTypeName(rawType: string): { readonly type: string; readonly isSmartWrapper: boolean } {
+  let s = rawType.trim().replace(/^::/, "");
+  let isSmartWrapper = false;
+  for (let pass = 0; pass < 4; pass++) {
+    s = s.replace(/^(?:(?:const|volatile|struct|class|union|enum|typename|mutable|static|inline|thread_local|register|device|constant|thread|threadgroup|__strong|__weak|__unsafe_unretained)\s+)+/, "");
+    s = s.replace(/(?:\s*(?:\*|&&?|\bconst\b|\bvolatile\b|\brestrict\b|\b_Nullable\b|\b_Nonnull\b|\bnullable\b|\bnonnull\b|\[\s*[^\]]*\s*\]))+$/, "").trim();
+    const wm = SMART_WRAPPER_RE.exec(s);
+    if (!wm?.[1]) break;
+    isSmartWrapper = true;
+    // Take first top-level template argument (e.g. `std::unique_ptr<T, Deleter>` -> `T`)
+    const inner = wm[1];
+    let depth = 0;
+    let firstArg = inner;
+    for (let i = 0; i < inner.length; i++) {
+      const ch = inner[i]!;
+      if (ch === "<" || ch === "(") depth += 1;
+      else if (ch === ">" || ch === ")") depth = Math.max(0, depth - 1);
+      else if (ch === "," && depth === 0) { firstArg = inner.slice(0, i); break; }
+    }
+    s = firstArg.trim().replace(/^::/, "");
+  }
+  if (!EXTERNAL_OBJC_TYPE_RE.test(s)) {
+    const lt = s.indexOf("<");
+    if (lt !== -1) s = s.slice(0, lt).trim();
+  }
+  return { type: s, isSmartWrapper };
+}
+
+export function isExternalCppType(unwrappedType: string): boolean {
+  if (!unwrappedType) return false;
+  if (EXTERNAL_OBJC_TYPE_RE.test(unwrappedType)) return true;
+  if (CPP_PRIMITIVE_TYPES.has(unwrappedType)) return true;
+  const firstSeg = unwrappedType.split("::")[0] ?? "";
+  return EXTERNAL_NS_PREFIXES.has(firstSeg);
+}
+
+export const CPP_STORAGE_AND_QUALIFIERS = new Set([
+  ...CPP_FN_SPECIFIERS,
+  ...CPP_POST_TYPE_QUALIFIERS,
+  "mutable",
+  "thread_local",
+  "register",
+  "override",
+  "final",
+  "noexcept",
+  "typename",
+  "__bridge",
+  "__bridge_retained",
+  "__bridge_transfer",
+  "IBOutlet",
   ...METAL_ADDR_SPACES,
 ]);
 
