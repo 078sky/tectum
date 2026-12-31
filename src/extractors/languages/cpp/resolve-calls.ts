@@ -103,6 +103,9 @@ function collectTransitiveReachable(
   const q = [start];
   for (let head = 0; head < q.length; head += 1) {
     const cur = q[head]!;
+    for (const impl of headerToImpls.get(cur) ?? []) {
+      if (!visited.has(impl)) { visited.add(impl); q.push(impl); }
+    }
     for (const nxt of directDeps.get(cur) ?? []) {
       if (!visited.has(nxt)) { visited.add(nxt); q.push(nxt); }
       for (const impl of headerToImpls.get(nxt) ?? []) {
@@ -456,6 +459,7 @@ export function resolveCppCalls(
     const reachable = collectTransitiveReachable(rel, directDeps, headerToImpls);
     reachableByFile.set(rel, reachable);
     const directAndSelf = new Set<string>([rel]);
+    for (const impl of headerToImpls.get(rel) ?? []) directAndSelf.add(impl);
     for (const d of directDeps.get(rel) ?? []) {
       directAndSelf.add(d);
       for (const impl of headerToImpls.get(d) ?? []) directAndSelf.add(impl);

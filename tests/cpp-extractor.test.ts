@@ -1639,3 +1639,89 @@ test("C++ call resolution (0 STL pollution, typed receivers, argTypes, transitiv
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("C++20 range-for & local-init param-taint forwarding links initializer_list batch Metal loaders and resolves loop-var receivers", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tectum-cpp-rangefor-loader-"));
+  try {
+    writeFiles(tmp, {
+      "src/drivers/shaders/batch.metal": [
+        "#include <metal_stdlib>",
+        "using namespace metal;",
+        "kernel void k_batch_a(device float* x [[buffer(0)]], uint i [[thread_position_in_grid]]) { x[i] += 1.0f; }",
+        "kernel void k_batch_b(device float* x [[buffer(0)]], uint i [[thread_position_in_grid]]) { x[i] += 2.0f; }",
+      ].join("\n"),
+      "src/drivers/shaders/dead.metal": [
+        "#include <metal_stdlib>",
+        "kernel void k_unused_batch(device float* x [[buffer(0)]], uint i [[thread_position_in_grid]]) { x[i] = 0.0f; }",
+      ].join("\n"),
+      "src/drivers/metal_ctx_objc.h": [
+        "#pragma once",
+        "@import Metal;",
+        "#include <initializer_list>",
+        "struct PipeSpec { id<MTLComputePipelineState>* slot; NSString* name; };",
+        "struct MetalCtx {",
+        "  static id<MTLComputePipelineState> load_pipeline(id<MTLLibrary> lib, NSString* name);",
+        "  static bool load_batch(id<MTLLibrary> lib, std::initializer_list<PipeSpec> specs) {",
+        "    for (const PipeSpec& spec : specs) {",
+        "      NSString* nm = spec.name;",
+        "      if (load_pipeline(lib, nm) == nil) return false;",
+        "    }",
+        "    return true;",
+        "  }",
+        "};",
+        "struct Worker { void run(); };",
+      ].join("\n"),
+      "src/drivers/metal_ctx.mm": [
+        '#include "metal_ctx_objc.h"',
+        "id<MTLComputePipelineState> MetalCtx::load_pipeline(id<MTLLibrary> lib, NSString* name) {",
+        "  (void)[lib newFunctionWithName:name];",
+        "  return nil;",
+        "}",
+        "void Worker::run() {}",
+      ].join("\n"),
+      "src/drivers/ops.h": [
+        "#pragma once",
+        '#include "metal_ctx_objc.h"',
+        "void init_ops(id<MTLLibrary> lib, const Worker* items, int n);",
+      ].join("\n"),
+      "src/drivers/ops.mm": [
+        '#include "ops.h"',
+        "void init_ops(id<MTLLibrary> lib, const Worker* items, int n) {",
+        "  id<MTLComputePipelineState> a = nil, b = nil;",
+        '  (void)MetalCtx::load_batch(lib, { {&a, @"k_batch_a"}, {&b, @"k_batch_b"} });',
+        "  for (const Worker& w : items) { w.run(); }",
+        "  (void)n;",
+        "}",
+      ].join("\n"),
+      "src/cli/main.mm": [
+        '#include "../drivers/ops.h"',
+        "int main() { Worker w; init_ops(nil, &w, 1); return 0; }",
+      ].join("\n"),
+    });
+    const contract = {
+      schema_version: 2,
+      languages: ["cpp"],
+      scan_roots: ["src"],
+      layers: [
+        { id: "L1_Drivers", rank: 0, globs: ["src/drivers/**"], allow: [] },
+        { id: "L2_Cli", rank: 1, globs: ["src/cli/**"], allow: ["L1_Drivers"] },
+      ],
+      hygiene: {
+        forbid_orphan_modules_layers: ["L1_Drivers"],
+      },
+    };
+    const g = buildRepoGraph(tmp, contract, { useCache: false });
+    const edge = g.edges.find((e) => e.from === "src/drivers/ops.mm" && e.to === "src/drivers/shaders/batch.metal");
+    assert.ok(edge?.symbols.includes("k_batch_a") && edge.symbols.includes("k_batch_b"), JSON.stringify(g.edges));
+
+    const runCall = g.callEdges.find((c) => c.fromFile === "src/drivers/ops.mm" && c.toFn === "Worker.run");
+    assert.ok(runCall?.inLoop, `expected inLoop call to Worker.run: ${JSON.stringify(g.callEdges)}`);
+
+    const res = evaluateContract(tmp, contract, { useCache: false });
+    const orphans = res.violations.filter((v) => v.rule === "orphan_module").map((v) => v.detail);
+    assert.ok(!orphans.some((d) => d.includes("batch.metal")), JSON.stringify(orphans));
+    assert.ok(orphans.some((d) => d.includes("dead.metal")), JSON.stringify(orphans));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

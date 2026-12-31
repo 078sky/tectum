@@ -23,7 +23,7 @@ import type { CppParsedFile } from "./parser-types.ts";
 import { assembleCppBatch } from "./resolve.ts";
 
 const CPP_CACHE_DIR = ".tectum/.cache/cpp_ast_v1";
-const CPP_CACHE_SCHEMA = 9;
+const CPP_CACHE_SCHEMA = 10;
 
 interface CachedCppEntry {
   readonly hash: string;

@@ -13,9 +13,11 @@ import {
   computeCppShingles,
   CPP_PERSONAL_PATH_RE,
   detectSilentCatchAt,
+  findInitExprEnd,
   findMatchingAngle,
   findMatchingDelim,
   findMatchingParen,
+  findRangeForCloseParen,
   isObjcMessageOpen,
   type LocalStaticVar,
   parseObjcMessageSend,
@@ -296,6 +298,7 @@ function collectLocalVarsAndTypes(
   bodyStart: number,
   bodyEnd: number,
   params: readonly { readonly name: string; readonly type: string }[],
+  paramIndexByName: Map<string, number>,
 ): { readonly localVars: Set<string>; readonly varTypes: Map<string, VarTypeHint> } {
   const localVars = new Set<string>();
   const varTypes = new Map<string, VarTypeHint>();
@@ -313,8 +316,19 @@ function collectLocalVarsAndTypes(
     const looksTypedBefore =
       prev !== undefined &&
       (prev.text === "*" || prev.text === "&" || prev.text === ">" || (prev.kind === "ident" && !CPP_CONTROL_KEYWORDS.has(prev.text) && prev.text !== "return"));
-    if (!looksTypedBefore || !next || (next.text !== "=" && next.text !== ";" && next.text !== "{" && next.text !== "(")) continue;
+    const rangeForClose = next?.text === ":" ? findRangeForCloseParen(tokens, i, bodyStart, bodyEnd) : -1;
+    if (!looksTypedBefore || !next || (next.text !== "=" && next.text !== ";" && next.text !== "{" && next.text !== "(" && rangeForClose === -1)) continue;
     if (next.text !== "(") localVars.add(t.text);
+    if (rangeForClose !== -1 && i + 2 <= rangeForClose - 1 && !paramIndexByName.has(t.text)) {
+      const pIdx = findForwardedParamIdx(tokens, i + 2, rangeForClose - 1, paramIndexByName);
+      if (pIdx !== -1) paramIndexByName.set(t.text, pIdx);
+    } else if (next.text === "=" && i + 2 < bodyEnd && !paramIndexByName.has(t.text)) {
+      const rhsEnd = findInitExprEnd(tokens, i + 2, bodyEnd);
+      if (rhsEnd >= i + 2) {
+        const pIdx = findForwardedParamIdx(tokens, i + 2, rhsEnd, paramIndexByName);
+        if (pIdx !== -1) paramIndexByName.set(t.text, pIdx);
+      }
+    }
     // Find declaration start back to statement boundary (`;`, `{`, `}`, `(`)
     let ds = i - 1;
     let ad = 0;
@@ -584,7 +598,7 @@ export function analyzeCppFunctionBody(
     const pn = effParams[pi]?.name;
     if (pn && !paramIndexByName.has(pn)) paramIndexByName.set(pn, pi);
   }
-  const { localVars, varTypes } = collectLocalVarsAndTypes(tokens, bodyStart, bodyEnd, effParams);
+  const { localVars, varTypes } = collectLocalVarsAndTypes(tokens, bodyStart, bodyEnd, effParams, paramIndexByName);
 
   let isAsync = false;
   const callsSet = new Set<string>();

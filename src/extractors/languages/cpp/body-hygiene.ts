@@ -562,8 +562,21 @@ export function isObjcMessageOpen(tokens: readonly CppToken[], idx: number, endI
   const prev = idx > 0 ? tokens[idx - 1] : undefined;
   const next = idx + 1 <= endIdx ? tokens[idx + 1] : undefined;
   if (!next || next.text === "]") return -1;
-  if (prev && (prev.kind === "ident" || prev.kind === "number" || prev.kind === "string" || prev.text === ")" || prev.text === "]" || prev.text === "@")) {
+  if (prev && (prev.kind === "ident" || prev.kind === "number" || prev.kind === "string" || prev.text === "]" || prev.text === "@")) {
     return -1;
+  }
+  if (prev?.text === ")") {
+    let d = 1;
+    let openP = idx - 2;
+    while (openP >= 0 && d > 0) {
+      if (tokens[openP]!.text === ")") d += 1;
+      else if (tokens[openP]!.text === "(") d -= 1;
+      if (d > 0) openP -= 1;
+    }
+    const beforeP = openP > 0 ? tokens[openP - 1] : undefined;
+    if (openP < 0 || (beforeP && (beforeP.kind === "ident" || beforeP.text === ")" || beforeP.text === "]" || beforeP.text === ">"))) {
+      return -1;
+    }
   }
   const closeIdx = findMatchingDelim(tokens, idx, "[", "]", endIdx);
   if (closeIdx === -1 || closeIdx <= idx + 2) return -1;
@@ -636,4 +649,49 @@ export function parseObjcMessageSend(
   if (parts.length === 0) return null;
   if (firstArgEnd === -1) firstArgEnd = closeIdx - 1;
   return { receiver, firstSel: parts[0]!, fullSel: `${parts.join(":")}:`, firstArgStart, firstArgEnd };
+}
+
+export function findRangeForCloseParen(
+  tokens: readonly CppToken[],
+  identIdx: number,
+  bodyStart: number,
+  bodyEnd: number,
+): number {
+  let k = identIdx - 1;
+  let ad = 0;
+  while (k > bodyStart) {
+    const tx = tokens[k]!.text;
+    if (tx === ">") ad += 1;
+    else if (tx === "<") ad = Math.max(0, ad - 1);
+    else if (ad === 0) {
+      if (tx === "(") {
+        if (k > bodyStart && tokens[k - 1]!.text === "for") {
+          return findMatchingDelim(tokens, k, "(", ")", bodyEnd);
+        }
+        return -1;
+      }
+      if (tx === ";" || tx === "{" || tx === "}" || tx === ")" || tx === "," || tx === ":") return -1;
+    }
+    k -= 1;
+  }
+  return -1;
+}
+
+export function findInitExprEnd(tokens: readonly CppToken[], start: number, bodyEnd: number): number {
+  let pD = 0;
+  let bD = 0;
+  let brD = 0;
+  for (let k = start; k < bodyEnd; k++) {
+    const tx = tokens[k]!.text;
+    if (tx === "(") pD += 1;
+    else if (tx === ")") {
+      if (pD === 0) return k - 1;
+      pD -= 1;
+    } else if (tx === "[") bD += 1;
+    else if (tx === "]") bD = Math.max(0, bD - 1);
+    else if (tx === "{") brD += 1;
+    else if (tx === "}") brD = Math.max(0, brD - 1);
+    else if (pD === 0 && bD === 0 && brD === 0 && (tx === ";" || tx === ",")) return k - 1;
+  }
+  return bodyEnd - 1;
 }
