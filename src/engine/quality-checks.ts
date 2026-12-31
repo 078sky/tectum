@@ -442,8 +442,9 @@ function checkCanonicalImportAllowed(
   toLayer: string | null,
   layerRank: Readonly<Record<string, number>>,
   boundary?: DedupBoundaryCtx,
-): { readonly allowed: boolean; readonly commonLayers: readonly string[] } {
-  if (!boundary) return { allowed: true, commonLayers: [] };
+  graph?: GraphIR,
+): { readonly allowed: boolean; readonly commonLayers: readonly string[]; readonly blockedConsumerLayers: readonly string[] } {
+  if (!boundary) return { allowed: true, commonLayers: [], blockedConsumerLayers: [] };
   const isoGlobs = boundary.isolatedGlobs ?? [];
   const isolated = isoGlobs.some((iso) => {
     const g1 = siblingGroup(fromFile, iso);
@@ -454,7 +455,17 @@ function checkCanonicalImportAllowed(
   const disallowedLayer = Boolean(
     layerAllow && fromLayer && toLayer && fromLayer !== toLayer && !layerAllow.get(fromLayer)?.has(toLayer),
   );
-  if (!isolated && !disallowedLayer) return { allowed: true, commonLayers: [] };
+  if (!isolated && !disallowedLayer) {
+    const blocked = new Set<string>();
+    if (graph && layerAllow && toLayer) {
+      for (const cf of graph.usedBy[fromFile] ?? []) {
+        if (isTestFilePath(cf)) continue;
+        const cl = graph.files[cf]?.layer ?? null;
+        if (cl && cl !== toLayer && !layerAllow.get(cl)?.has(toLayer)) blocked.add(cl);
+      }
+    }
+    return { allowed: true, commonLayers: [], blockedConsumerLayers: [...blocked].sort(cmpStr) };
+  }
   const common: string[] = [];
   if (layerAllow && fromLayer && toLayer) {
     const allowA = layerAllow.get(toLayer);
@@ -467,7 +478,7 @@ function checkCanonicalImportAllowed(
   }
   const rankOf = (l: string): number => (Object.hasOwn(layerRank, l) ? (layerRank[l] ?? 999) : 999);
   common.sort((a, b) => rankOf(a) - rankOf(b) || cmpStr(a, b));
-  return { allowed: false, commonLayers: common };
+  return { allowed: false, commonLayers: common, blockedConsumerLayers: [] };
 }
 
 export function checkDedupRules(
@@ -522,15 +533,19 @@ export function checkDedupRules(
       const exIdx = ex.typeDups.get(key);
       if (exIdx !== undefined) { ex.typeDupsUsed.add(exIdx); continue; }
       const capHint = d.capsA.length > 0 ? ` (@capability: ${d.capsA.join(", ")})` : "";
-      const impCheck = checkCanonicalImportAllowed(d.fileB, graph.files[d.fileB]?.layer ?? null, d.fileA, graph.files[d.fileA]?.layer ?? null, layerRank, boundary);
+      const layerA = graph.files[d.fileA]?.layer ?? null;
+      const impCheck = checkCanonicalImportAllowed(d.fileB, graph.files[d.fileB]?.layer ?? null, d.fileA, layerA, layerRank, boundary, graph);
       const hoistHint = impCheck.commonLayers.length > 0
         ? `Hoist shared type into a common allowed layer ([${impCheck.commonLayers.join(", ")}]) instead of duplicating across isolated/disallowed layers.`
         : "Hoist shared type into a common lower layer instead of duplicating across isolated/disallowed layers.";
+      const reexportHint = impCheck.blockedConsumerLayers.length > 0
+        ? `Re-export/alias '${d.typeA}' from ${d.fileA} inside ${d.fileB}${capHint} (consumers in [${impCheck.blockedConsumerLayers.join(", ")}] cannot import ${layerA ?? d.fileA} directly).`
+        : null;
       if (d.matchKind === "methods") {
-        const fix = impCheck.allowed ? `Unify with '${d.typeA}' in ${d.fileA}${capHint}.` : hoistHint;
+        const fix = impCheck.allowed ? (reexportHint ?? `Unify with '${d.typeA}' in ${d.fileA}${capHint}.`) : hoistHint;
         addV("type_duplicate", `${d.fileB}:${d.lineB} '${d.typeB}' shares ${Math.round(d.similarity * 100)}% of lifecycle methods with ${d.fileA}:${d.lineA} '${d.typeA}' (shared: ${d.sharedFields.slice(0, 6).join(", ")}) | FIX: ${fix}`);
       } else {
-        const fix = impCheck.allowed ? `Reuse or extend '${d.typeA}' in ${d.fileA}${capHint}.` : hoistHint;
+        const fix = impCheck.allowed ? (reexportHint ?? `Reuse or extend '${d.typeA}' in ${d.fileA}${capHint}.`) : hoistHint;
         addV("type_duplicate", `${d.fileB}:${d.lineB} '${d.typeB}' is ${Math.round(d.similarity * 100)}% structurally identical to ${d.fileA}:${d.lineA} '${d.typeA}' (shared fields: ${d.sharedFields.slice(0, 6).join(", ")}) | FIX: ${fix}`);
       }
     }
@@ -592,9 +607,12 @@ export function checkDedupRules(
     for (const cd of cdups) {
       const exIdx = ex.dupConsts.get(`${cd.name}\0${cd.dupFile}`);
       if (exIdx !== undefined) { ex.dupConstsUsed.add(exIdx); continue; }
-      const impCheck = checkCanonicalImportAllowed(cd.dupFile, graph.files[cd.dupFile]?.layer ?? null, cd.canonFile, graph.files[cd.canonFile]?.layer ?? null, layerRank, boundary);
+      const canonLayer = graph.files[cd.canonFile]?.layer ?? null;
+      const impCheck = checkCanonicalImportAllowed(cd.dupFile, graph.files[cd.dupFile]?.layer ?? null, cd.canonFile, canonLayer, layerRank, boundary, graph);
       const fix = impCheck.allowed
-        ? `Import '${cd.canonName}' from ${cd.canonFile}.`
+        ? impCheck.blockedConsumerLayers.length > 0
+          ? `Re-export '${cd.canonName}' from ${cd.canonFile} inside ${cd.dupFile} (consumers in [${impCheck.blockedConsumerLayers.join(", ")}] cannot import ${canonLayer ?? cd.canonFile} directly).`
+          : `Import '${cd.canonName}' from ${cd.canonFile}.`
         : impCheck.commonLayers.length > 0
           ? `Hoist '${cd.canonName}' into a common allowed layer ([${impCheck.commonLayers.join(", ")}]) instead of duplicating across isolated/disallowed layers.`
           : `Hoist '${cd.canonName}' into a common lower layer instead of duplicating across isolated/disallowed layers.`;

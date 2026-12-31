@@ -5,6 +5,7 @@ import crypto from "node:crypto";
 import type { SilentExceptFact, UnclosedResourceFact } from "../../../core/ir.ts";
 import { CPP_CONTROL_KEYWORDS, METAL_ADDR_SPACES, METAL_STAGE_QUALIFIERS } from "./dialect.ts";
 import type { CppToken } from "./lexer.ts";
+import { findMatchingBrace, findMatchingDelim, findMatchingParen } from "./pp-balance.ts";
 
 const SHINGLE_PRESERVED_KW = new Set([
   ...CPP_CONTROL_KEYWORDS,
@@ -69,175 +70,16 @@ const RESOURCE_BY_OPENER = new Map(RESOURCE_SPECS.map((s) => [s.opener, s]));
 export const CPP_PERSONAL_PATH_RE =
   /(?:\/Users\/(?!(?:foo|bar|user|test|example|demo)\/)[A-Za-z0-9._-]+\/|\/home\/(?!(?:project|node|app|user|foo|bar|test|example|demo|agent|op|runner|ubuntu)\/)[A-Za-z0-9._-]+\/|[A-Za-z]:\\Users\\(?!(?:foo|bar|user|test|example|demo|runneradmin)\\)[A-Za-z0-9._-]+\\|\/(?:tmp|var\/tmp)\/(?!(?:test|demo|example|foo|bar))[A-Za-z0-9._-]+)/;
 
-export function findMatchingDelim(tokens: readonly CppToken[], openIdx: number, openCh: string, closeCh: string, endIdx: number): number {
-  let depth = 0;
-  for (let i = openIdx; i <= endIdx; i++) {
-    const t = tokens[i]!;
-    if (t.kind === "punct") {
-      if (t.text === openCh) depth += 1;
-      else if (t.text === closeCh) {
-        depth -= 1;
-        if (depth === 0) return i;
-      }
-    }
-  }
-  return -1;
-}
-
-export interface PpIfFrame {
-  readonly entry: number;
-  readonly isIfZero: boolean;
-  readonly branches: number[];
-  sawElse: boolean;
-}
-
-export function stepPreprocessorIfStack(
-  ppText: string,
-  depth: number,
-  ifStack: PpIfFrame[],
-): { readonly depth: number; readonly split: boolean } {
-  const m = /^#\s*(ifdef|ifndef|if|elif|else|endif)\b(.*)/.exec(ppText);
-  if (!m) return { depth, split: false };
-  const dir = m[1]!;
-  const rest = (m[2] ?? "").trim();
-  if (dir === "if" || dir === "ifdef" || dir === "ifndef") {
-    ifStack.push({ entry: depth, isIfZero: dir === "if" && /^0\b/.test(rest), branches: [], sawElse: false });
-    return { depth, split: false };
-  }
-  if (dir === "elif" || dir === "else") {
-    const top = ifStack[ifStack.length - 1];
-    if (!top) return { depth, split: false };
-    if (!(top.isIfZero && !top.sawElse)) top.branches.push(depth);
-    top.sawElse = true;
-    return { depth: top.entry, split: false };
-  }
-  const top = ifStack.pop();
-  if (!top) return { depth, split: false };
-  if (!(top.isIfZero && !top.sawElse)) top.branches.push(depth);
-  const split = new Set(top.branches).size > 1;
-  const nextDepth = top.branches.length > 0 ? Math.max(0, ...top.branches) : top.entry;
-  return { depth: nextDepth, split };
-}
-
-export function findMatchingBrace(tokens: readonly CppToken[], openIdx: number, endIdx = tokens.length - 1): number {
-  let depth = 0;
-  const ifStack: PpIfFrame[] = [];
-  for (let i = openIdx; i <= endIdx; i++) {
-    const t = tokens[i]!;
-    if (t.kind === "pp") {
-      depth = stepPreprocessorIfStack(t.text, depth, ifStack).depth;
-      continue;
-    }
-    if (t.kind === "punct") {
-      if (t.text === "{") depth += 1;
-      else if (t.text === "}") {
-        depth -= 1;
-        if (depth === 0) return i;
-      }
-    }
-  }
-  return -1;
-}
-
-export function findMatchingParen(tokens: readonly CppToken[], openIdx: number, endIdx = tokens.length - 1): number {
-  return findMatchingDelim(tokens, openIdx, "(", ")", endIdx);
-}
-
-export function findMatchingAngle(tokens: readonly CppToken[], openIdx: number, endIdx = tokens.length - 1): number {
-  let depth = 0;
-  for (let i = openIdx; i <= endIdx; i++) {
-    const t = tokens[i]!;
-    if (t.kind !== "punct") continue;
-    if (t.text === ";") return -1;
-    if (t.text === "(" || t.text === "[") {
-      const m = findMatchingDelim(tokens, i, t.text, t.text === "(" ? ")" : "]", endIdx);
-      if (m === -1) return -1;
-      i = m;
-      continue;
-    }
-    if (t.text === "<") depth += 1;
-    else if (t.text === ">") {
-      depth -= 1;
-      if (depth === 0) return i;
-    }
-  }
-  return -1;
-}
-
-/** Advance past C++ constructor member-initializer lists (`: a(1), b{2}`) and C++20 trailing `requires` clauses to locate `{` or `;`. */
-export function findFunctionBodyOrSemi(
+export function computeCppShingles(
   tokens: readonly CppToken[],
-  afterCloseParen: number,
-  endIdx: number,
-): { readonly bodyOpen: number; readonly stmtEnd: number } {
-  let i = afterCloseParen;
-  let inInitList = false;
-  while (i <= endIdx) {
-    const t = tokens[i]!;
-    if (t.kind === "pp") {
-      i += 1;
-      continue;
-    }
-    if (t.text === ";") return { bodyOpen: -1, stmtEnd: i };
-    if (t.text === ":" && !inInitList) {
-      inInitList = true;
-      i += 1;
-      continue;
-    }
-    if (t.text === "requires" && !inInitList) {
-      // Skip C++20 trailing `requires` clause (including nested `requires(T x) { ... }`)
-      i += 1;
-      while (i <= endIdx && tokens[i]!.text !== ";" && tokens[i]!.text !== "{") {
-        if (tokens[i]!.text === "(") {
-          const cp = findMatchingParen(tokens, i, endIdx);
-          i = cp === -1 ? i + 1 : cp + 1;
-          continue;
-        }
-        if (tokens[i]!.text === "requires") {
-          i += 1;
-          if (i <= endIdx && tokens[i]!.text === "(") {
-            const cp = findMatchingParen(tokens, i, endIdx);
-            if (cp !== -1) i = cp + 1;
-          }
-          if (i <= endIdx && tokens[i]!.text === "{") {
-            const cb = findMatchingBrace(tokens, i, endIdx);
-            if (cb !== -1) i = cb + 1;
-          }
-          continue;
-        }
-        i += 1;
-      }
-      continue;
-    }
-    if (t.text === "(") {
-      const cp = findMatchingParen(tokens, i, endIdx);
-      i = cp === -1 ? i + 1 : cp + 1;
-      continue;
-    }
-    if (t.text === "{") {
-      if (inInitList) {
-        // Check if `{` belongs to a member brace-initializer (`m_buf{nullptr}`) vs the constructor body `{ ... }`
-        const prev = i > afterCloseParen ? tokens[i - 1] : undefined;
-        const isMemberBraceInit = prev !== undefined && (prev.kind === "ident" || prev.text === ">");
-        if (isMemberBraceInit) {
-          const cb = findMatchingBrace(tokens, i, endIdx);
-          if (cb !== -1) {
-            i = cb + 1;
-            continue;
-          }
-        }
-      }
-      const cb = findMatchingBrace(tokens, i, endIdx);
-      return { bodyOpen: i, stmtEnd: cb === -1 ? endIdx : cb };
-    }
-    i += 1;
-  }
-  return { bodyOpen: -1, stmtEnd: endIdx };
-}
-
-export function computeCppShingles(tokens: readonly CppToken[], start: number, end: number, k = 8): string[] {
+  start: number,
+  end: number,
+  k = 8,
+  skippedIndices?: ReadonlySet<number>,
+): string[] {
   const norm: string[] = [];
   for (let i = start; i <= end; i++) {
+    if (skippedIndices?.has(i)) continue;
     const t = tokens[i]!;
     if (t.kind === "pp") continue;
     if (t.kind === "punct" && t.text === "::" && i + 1 <= end && tokens[i + 1]!.kind === "ident") {
@@ -280,11 +122,13 @@ export function scanLocalMutableStatics(
   tokens: readonly CppToken[],
   bodyStart: number,
   bodyEnd: number,
+  skippedIndices?: ReadonlySet<number>,
 ): LocalStaticVar[] {
   const out: LocalStaticVar[] = [];
   let parenDepth = 0;
   let atStmtStart = true;
   for (let i = bodyStart + 1; i < bodyEnd; i++) {
+    if (skippedIndices?.has(i)) continue;
     const t = tokens[i]!;
     if (t.kind === "pp") continue;
     if (t.kind === "punct") {
@@ -361,6 +205,7 @@ export function recordControlNesting(
   tokens: readonly CppToken[],
   bodyStart: number,
   bodyEnd: number,
+  skippedIndices?: ReadonlySet<number>,
 ): { readonly maxNesting: number; readonly loopDepthAt: Map<number, number>; readonly bodyStmts: number } {
   let maxNesting = 0;
   let bodyStmts = 0;
@@ -374,6 +219,7 @@ export function recordControlNesting(
   let pendingHeaderOpen = false;
 
   for (let i = bodyStart + 1; i < bodyEnd; i++) {
+    if (skippedIndices?.has(i)) continue;
     const t = tokens[i]!;
     loopDepthAt.set(i, loopDepth + (pendingLoop && !pendingHeaderOpen && parenDepth === 0 ? 1 : 0));
     if (t.kind === "punct") {
@@ -421,8 +267,6 @@ export function recordControlNesting(
         }
       }
       if (ctrlDepth + (isElseIf ? 0 : 1) > maxNesting) maxNesting = ctrlDepth + (isElseIf ? 0 : 1);
-    } else if (parenDepth === 0 && t.kind === "ident" && (t.text === "return" || t.text === "co_return" || t.text === "throw" || t.text === "break" || t.text === "continue")) {
-      bodyStmts += 1;
     }
   }
   return { maxNesting, loopDepthAt, bodyStmts };
@@ -475,12 +319,14 @@ export function scanResourceTracker(
   bodyEnd: number,
   fnName: string,
   closerNames: ReadonlySet<string>,
+  skippedIndices?: ReadonlySet<number>,
 ): { readonly unclosed: UnclosedResourceFact[]; readonly acquired: string[] } {
   const returnedIds = new Set<string>();
   const passedOutIds = new Set<string>();
   const smartWrappedLines = new Set<number>();
 
   for (let i = bodyStart + 1; i < bodyEnd; i++) {
+    if (skippedIndices?.has(i)) continue;
     const tk = tokens[i]!;
     if (tk.kind === "ident" && (tk.text === "return" || tk.text === "co_return")) {
       for (let j = i + 1; j < bodyEnd && tokens[j]!.text !== ";"; j++) {
@@ -508,6 +354,7 @@ export function scanResourceTracker(
   const seenOpen = new Set<string>();
 
   for (let i = bodyStart + 1; i < bodyEnd; i++) {
+    if (skippedIndices?.has(i)) continue;
     const tk = tokens[i]!;
     if (tk.kind !== "ident") continue;
     const spec = RESOURCE_BY_OPENER.get(tk.text);

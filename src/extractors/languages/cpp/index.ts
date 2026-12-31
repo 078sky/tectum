@@ -23,7 +23,7 @@ import type { CppParsedFile } from "./parser-types.ts";
 import { assembleCppBatch } from "./resolve.ts";
 
 const CPP_CACHE_DIR = ".tectum/.cache/cpp_ast_v1";
-const CPP_CACHE_SCHEMA = 10;
+const CPP_CACHE_SCHEMA = 11;
 
 interface CachedCppEntry {
   readonly hash: string;
@@ -93,12 +93,17 @@ function extractCppBatch(
       parsedByRel.set(rel, { ...errParsed, info: { ...errParsed.info, parseError: `ReadError: ${msg}` } });
       continue;
     }
-    const parsed = parseCppFile(rawSrc, rel, keepStripped);
+    const effLayer = keepStripped ? classifyLayer(rel, contract) : null;
+    const needStrip = keepStripped && (targetStripLayers === null || (effLayer !== null && targetStripLayers.has(effLayer)));
+    const parsed = parseCppFile(rawSrc, rel, needStrip);
     parsedByRel.set(rel, parsed);
     if (fhash) {
-      const withoutStripped: CppParsedFile = parsed.info.stripped !== undefined
-        ? { ...parsed, info: { ...parsed.info, stripped: undefined } }
-        : parsed;
+      let withoutStripped: CppParsedFile = parsed;
+      if (parsed.info.stripped !== undefined) {
+        const cleanInfo: FileInfo = { ...parsed.info };
+        delete (cleanInfo as { stripped?: string }).stripped;
+        withoutStripped = { ...parsed, info: cleanInfo };
+      }
       nextCache.set(rel, { hash: fhash, parsed: withoutStripped });
       dirtyShards.add(shardForRel(rel));
     }
@@ -131,7 +136,7 @@ export function createCppExtractor(): LanguageExtractor {
   return {
     name: "cpp",
     extensions: CPP_ALL_EXTENSIONS,
-    parserLabel: "cpp20-objcpp-metal-ast",
+    parserLabel: `cpp20-objcpp-metal-ast-s${CPP_CACHE_SCHEMA}`,
     extractBatch: extractCppBatch,
     parseSource(src: string, relPath: string): FileInfo {
       return parseCppFile(src, relPath, true).info;

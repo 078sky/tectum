@@ -9,7 +9,6 @@ import type {
   TypeFact,
 } from "../../../core/ir.ts";
 import { analyzeCppFunctionBody, type BodyAnalysisResult } from "./body-analysis.ts";
-import { findMatchingAngle, findMatchingBrace, findMatchingParen } from "./body-hygiene.ts";
 import {
   CPP_POST_TYPE_QUALIFIERS,
   CPP_PRIMITIVE_TYPES,
@@ -18,6 +17,7 @@ import {
   METAL_STAGE_QUALIFIERS,
 } from "./dialect.ts";
 import { type CppComment, type CppToken, decodeCppStringLiteral, findDoxygenBefore } from "./lexer.ts";
+import { findMatchingAngle, findMatchingBrace, findMatchingParen } from "./pp-balance.ts";
 
 export interface ParsedParam {
   readonly name: string;

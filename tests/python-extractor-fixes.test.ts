@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -16,7 +17,7 @@ import {
   checkHygieneAndFunctionCaps,
   checkStructuralHygiene,
 } from "../src/engine/quality-checks.ts";
-import { renderArea, renderFlow } from "../src/engine/views.ts";
+import { renderArea, renderCatalogSummary, renderFlow } from "../src/engine/views.ts";
 import { createPythonExtractor } from "../src/extractors/languages/python/index.ts";
 import { initProject } from "../src/templates/scaffold.ts";
 
@@ -1288,6 +1289,114 @@ test("Python duplicate_constant: conditional optional-import feature flags (HAS_
     assert.ok(!dups.some((v) => v.detail.includes("PLATFORM_PAGE")), `multi-branch PLATFORM_PAGE must not fire duplicate_constant: ${JSON.stringify(dups)}`);
     assert.ok(dups.some((v) => v.detail.includes("EVADE_CONST")), `single-value conditional evasion must still fail closed: ${JSON.stringify(dups)}`);
     assert.ok(dups.some((v) => v.detail.includes("REAL_DUP")), `unconditional duplicate constant must still fail closed: ${JSON.stringify(dups)}`);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Python Wave 7 precision: open() mode & POSIX os.pread/os.fsync effects, generic Base[T] subtypes, PEP 695 [T] sigs, cache parity, and <3.10 diagnostics", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tectum-py-wave7-"));
+  try {
+    fs.mkdirSync(path.join(tmp, "pkg"), { recursive: true });
+    fs.writeFileSync(path.join(tmp, "pkg/__init__.py"), "");
+    fs.writeFileSync(
+      path.join(tmp, "pkg/io_ops.py"),
+      [
+        "import os",
+        "from pathlib import Path",
+        "from typing import Generic, TypeVar",
+        "T = TypeVar('T')",
+        "class BaseStore(Generic[T]):",
+        "    pass",
+        "class IntStore(BaseStore[int]):",
+        "    pass",
+        "def write_manifest(path: str) -> None:",
+        "    with open(path, 'w', encoding='utf-8') as fh:",
+        "        fh.write('{}')",
+        "    os.fsync(1)",
+        "def write_path_obj(p: Path) -> None:",
+        "    with p.open('wb') as fh:",
+        "        fh.write(b'ok')",
+        "def read_write_file(path: str) -> None:",
+        "    with open(path, 'r+') as fh:",
+        "        _ = fh.read()",
+        "def pread_nvme(fd: int) -> bytes:",
+        "    return os.pread(fd, 4096, 0)",
+        "def open_wronly(path: str) -> int:",
+        "    fd = os.open(path, os.O_WRONLY | os.O_CREAT)",
+        "    os.pwrite(fd, b'x', 0)",
+        "    os.close(fd)",
+        "    return fd",
+        "def identity[U](x: U) -> U:",
+        "    return x",
+      ].join("\n"),
+    );
+    fs.writeFileSync(
+      path.join(tmp, "pkg/app.py"),
+      "def pick(x: int) -> int:\n    match x:\n        case 1:\n            return 10\n        case _:\n            return 0\n",
+    );
+
+    const contract: JsonObject = {
+      schema_version: 2,
+      languages: ["python"],
+      scan_roots: ["pkg"],
+      layers: [
+        { id: "L0_IO", rank: 0, globs: ["pkg/io_ops.py"], allow: [] },
+        { id: "L1_App", rank: 1, globs: ["pkg/**"], allow: ["L0_IO"] },
+      ],
+      effects: [{ name: "no-eval-in-io", pattern: "\\beval\\s*\\(", forbidden_layers: ["L0_IO"] }],
+    };
+
+    // 1. Cold vs warm cache bit-for-bit parity with layer-scoped effects.pattern
+    const gNo = buildRepoGraph(tmp, contract, { useCache: false, keepStripped: true });
+    const gCold = buildRepoGraph(tmp, contract, { useCache: true, keepStripped: true });
+    const gWarm = buildRepoGraph(tmp, contract, { useCache: true, keepStripped: true });
+    fs.rmSync(path.join(tmp, ".tectum/.cache/graph_ir.json"), { force: true });
+    const gWarmShards = buildRepoGraph(tmp, contract, { useCache: true, keepStripped: true });
+    assert.equal(JSON.stringify(gNo), JSON.stringify(gCold), "noCache !== cold");
+    assert.equal(JSON.stringify(gNo), JSON.stringify(gWarm), "noCache !== warmGraph");
+    assert.equal(JSON.stringify(gNo), JSON.stringify(gWarmShards), "noCache !== warmShards");
+
+    // 2. Effect precision: write-mode open -> fs_write only; r+ -> both; os.pread -> fs_read; os.open(O_WRONLY) -> fs_write
+    const effOf = (nm: string) => gNo.files["pkg/io_ops.py"]!.functions.find((f) => f.name === nm)?.effects ?? [];
+    assert.deepEqual(effOf("write_manifest"), ["fs_write"]);
+    assert.deepEqual(effOf("write_path_obj"), ["fs_write"]);
+    assert.deepEqual(effOf("read_write_file"), ["fs_read", "fs_write"]);
+    assert.deepEqual(effOf("pread_nvme"), ["fs_read"]);
+    assert.deepEqual(effOf("open_wronly"), ["fs_write"]);
+
+    // 3. Generic Python Base[int] subtypes & PEP 695 generic function name in catalog/area
+    const baseFlow = renderFlow(gNo, "BaseStore");
+    assert.ok(baseFlow.includes("## Subtypes / Implementations (1)") && baseFlow.includes("IntStore -> BaseStore"), baseFlow);
+    const catalog = renderCatalogSummary(gNo);
+    assert.ok(catalog.includes("fn identity[U](x: U) -> U"), catalog);
+    const areaOut = renderArea(gNo, "identity");
+    assert.ok(areaOut.includes("identity[U](x: U) -> U"), areaOut);
+
+    // 4. Python < 3.10 diagnostic + cache invalidation when switching to Python 3.10+ (when /usr/bin/python3 is < 3.10)
+    const sysPy = "/usr/bin/python3";
+    const probe = fs.existsSync(sysPy)
+      ? spawnSync(sysPy, ["-c", "import sys;print(f'{sys.version_info[0]}.{sys.version_info[1]}')"], { encoding: "utf-8" })
+      : null;
+    const vm = probe && probe.status === 0 ? /^(\d+)\.(\d+)/.exec((probe.stdout ?? "").trim()) : null;
+    if (vm && (Number(vm[1]) < 3 || (Number(vm[1]) === 3 && Number(vm[2]) < 10))) {
+      const prevEnv = process.env.TECTUM_PYTHON;
+      try {
+        fs.rmSync(path.join(tmp, ".tectum/.cache"), { recursive: true, force: true });
+        process.env.TECTUM_PYTHON = sysPy;
+        const gOld = buildRepoGraph(tmp, contract, { useCache: true });
+        const err = gOld.files["pkg/app.py"]?.parseError ?? "";
+        assert.ok(err.includes("SyntaxError:") && err.includes("set TECTUM_PYTHON to Python 3.10+"), `expected <3.10 hint, got: ${err}`);
+        if (prevEnv === undefined) delete process.env.TECTUM_PYTHON;
+        else process.env.TECTUM_PYTHON = prevEnv;
+        // Switching back to 3.10+ MUST invalidate both py_ast_v2 and graph_ir.json caches and parse cleanly!
+        const gNew = buildRepoGraph(tmp, contract, { useCache: true });
+        assert.equal(gNew.files["pkg/app.py"]?.parseError, null, String(gNew.files["pkg/app.py"]?.parseError));
+      } finally {
+        if (prevEnv === undefined) delete process.env.TECTUM_PYTHON;
+        else process.env.TECTUM_PYTHON = prevEnv;
+      }
+    }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

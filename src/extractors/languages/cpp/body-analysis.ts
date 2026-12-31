@@ -14,9 +14,6 @@ import {
   CPP_PERSONAL_PATH_RE,
   detectSilentCatchAt,
   findInitExprEnd,
-  findMatchingAngle,
-  findMatchingDelim,
-  findMatchingParen,
   findRangeForCloseParen,
   isObjcMessageOpen,
   type LocalStaticVar,
@@ -27,6 +24,7 @@ import {
 } from "./body-hygiene.ts";
 import { CPP_CONTROL_KEYWORDS, CPP_PRIMITIVE_TYPES, CPP_STORAGE_AND_QUALIFIERS, unwrapCppTypeName } from "./dialect.ts";
 import { type CppToken, decodeCppStringLiteral } from "./lexer.ts";
+import { collectSkippedPpIndices, findMatchingAngle, findMatchingDelim, findMatchingParen, findTopLevelTernaryQuestion } from "./pp-balance.ts";
 
 export interface CppRawCall {
   readonly fromFn: string;
@@ -173,23 +171,29 @@ const NON_STATE_IDENTS = new Set([
 
 const SHADER_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]{2,}$/;
 
-function extractStringFromExpr(
+function extractStringsFromExpr(
   tokens: readonly CppToken[],
   start: number,
   end: number,
   constStrings: ReadonlyMap<string, string>,
-): string | null {
+  localVarStrings?: ReadonlyMap<string, readonly string[]>,
+): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (v: string): void => {
+    if (SHADER_IDENT_RE.test(v) && !seen.has(v)) { seen.add(v); out.push(v); }
+  };
   for (let i = start; i <= end; i++) {
     const t = tokens[i]!;
     if (t.kind === "string") {
-      const val = decodeCppStringLiteral(t.text).trim();
-      if (val && /^[A-Za-z_][A-Za-z0-9_]*$/.test(val)) return val;
-    } else if (t.kind === "ident" && constStrings.has(t.text)) {
-      const val = constStrings.get(t.text)!;
-      if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(val)) return val;
+      add(decodeCppStringLiteral(t.text).trim());
+    } else if (t.kind === "ident") {
+      const cs = constStrings.get(t.text);
+      if (cs) add(cs);
+      for (const ls of localVarStrings?.get(t.text) ?? []) add(ls);
     }
   }
-  return null;
+  return out;
 }
 
 function findForwardedParamIdx(
@@ -198,12 +202,15 @@ function findForwardedParamIdx(
   end: number,
   paramIndexByName: ReadonlyMap<string, number>,
 ): number {
-  for (let i = start; i <= end; i++) {
+  // Ignore boolean ternary condition (`cond ? a : b`) so `bool flag ? @"k1" : @"k2"` never taints result with `flag`.
+  const qIdx = findTopLevelTernaryQuestion(tokens, start, end);
+  const scanStart = qIdx !== -1 ? qIdx + 1 : start;
+  for (let i = scanStart; i <= end; i++) {
     const t = tokens[i]!;
     if (t.kind !== "ident") continue;
     const pIdx = paramIndexByName.get(t.text);
     if (pIdx === undefined) continue;
-    const prev = i > start ? tokens[i - 1] : undefined;
+    const prev = i > scanStart ? tokens[i - 1] : undefined;
     if (!prev || (prev.text !== "." && prev.text !== "->" && prev.text !== "::")) return pIdx;
   }
   return -1;
@@ -214,6 +221,7 @@ function extractCallArgHints(
   start: number,
   end: number,
   constStrings: ReadonlyMap<string, string>,
+  localVarStrings: ReadonlyMap<string, readonly string[]>,
   paramIndexByName: ReadonlyMap<string, number>,
   splitByComma: boolean,
 ): { readonly stringArgs: string[]; readonly argParamMap: [number, number][]; readonly argCount: number } {
@@ -245,15 +253,8 @@ function extractCallArgHints(
   }
   for (let argIdx = 0; argIdx < spans.length; argIdx++) {
     const [s, e] = spans[argIdx]!;
-    for (let i = s; i <= e; i++) {
-      const t = tokens[i]!;
-      if (t.kind === "string") {
-        const val = decodeCppStringLiteral(t.text).trim();
-        if (SHADER_IDENT_RE.test(val) && !seen.has(val)) { seen.add(val); stringArgs.push(val); }
-      } else if (t.kind === "ident") {
-        const cs = constStrings.get(t.text);
-        if (cs && SHADER_IDENT_RE.test(cs) && !seen.has(cs)) { seen.add(cs); stringArgs.push(cs); }
-      }
+    for (const val of extractStringsFromExpr(tokens, s, e, constStrings, localVarStrings)) {
+      if (!seen.has(val)) { seen.add(val); stringArgs.push(val); }
     }
     const pIdx = findForwardedParamIdx(tokens, s, e, paramIndexByName);
     if (pIdx !== -1) argParamMap.push([argIdx, pIdx]);
@@ -299,9 +300,16 @@ function collectLocalVarsAndTypes(
   bodyEnd: number,
   params: readonly { readonly name: string; readonly type: string }[],
   paramIndexByName: Map<string, number>,
-): { readonly localVars: Set<string>; readonly varTypes: Map<string, VarTypeHint> } {
+  fileConstStrings: ReadonlyMap<string, string>,
+  skippedIndices?: ReadonlySet<number>,
+): {
+  readonly localVars: Set<string>;
+  readonly varTypes: Map<string, VarTypeHint>;
+  readonly localVarStrings: Map<string, string[]>;
+} {
   const localVars = new Set<string>();
   const varTypes = new Map<string, VarTypeHint>();
+  const localVarStrings = new Map<string, string[]>();
   for (const p of params) {
     if (!p.name) continue;
     localVars.add(p.name);
@@ -309,6 +317,7 @@ function collectLocalVarsAndTypes(
     if (unw.type && unw.type !== "auto" && unw.type !== "unknown") varTypes.set(p.name, unw);
   }
   for (let i = bodyStart + 1; i < bodyEnd; i++) {
+    if (skippedIndices?.has(i)) continue;
     const t = tokens[i]!;
     if (t.kind !== "ident" || NON_STATE_IDENTS.has(t.text)) continue;
     const prev = tokens[i - 1];
@@ -322,11 +331,15 @@ function collectLocalVarsAndTypes(
     if (rangeForClose !== -1 && i + 2 <= rangeForClose - 1 && !paramIndexByName.has(t.text)) {
       const pIdx = findForwardedParamIdx(tokens, i + 2, rangeForClose - 1, paramIndexByName);
       if (pIdx !== -1) paramIndexByName.set(t.text, pIdx);
-    } else if (next.text === "=" && i + 2 < bodyEnd && !paramIndexByName.has(t.text)) {
+    } else if (next.text === "=" && i + 2 < bodyEnd) {
       const rhsEnd = findInitExprEnd(tokens, i + 2, bodyEnd);
       if (rhsEnd >= i + 2) {
-        const pIdx = findForwardedParamIdx(tokens, i + 2, rhsEnd, paramIndexByName);
-        if (pIdx !== -1) paramIndexByName.set(t.text, pIdx);
+        const rhsStrs = extractStringsFromExpr(tokens, i + 2, rhsEnd, fileConstStrings, localVarStrings);
+        if (rhsStrs.length > 0) localVarStrings.set(t.text, rhsStrs);
+        if (!paramIndexByName.has(t.text)) {
+          const pIdx = findForwardedParamIdx(tokens, i + 2, rhsEnd, paramIndexByName);
+          if (pIdx !== -1) paramIndexByName.set(t.text, pIdx);
+        }
       }
     }
     // Find declaration start back to statement boundary (`;`, `{`, `}`, `(`)
@@ -360,7 +373,7 @@ function collectLocalVarsAndTypes(
       varTypes.set(t.text, unw);
     }
   }
-  return { localVars, varTypes };
+  return { localVars, varTypes, localVarStrings };
 }
 
 interface BodyScanCtx {
@@ -370,6 +383,7 @@ interface BodyScanCtx {
   readonly fnName: string;
   readonly ownerType: string | null;
   readonly fileConstStrings: ReadonlyMap<string, string>;
+  readonly localVarStrings: ReadonlyMap<string, readonly string[]>;
   readonly paramIndexByName: ReadonlyMap<string, number>;
   readonly localVars: ReadonlySet<string>;
   readonly varTypes: ReadonlyMap<string, VarTypeHint>;
@@ -384,7 +398,7 @@ interface BodyScanCtx {
 }
 
 function handleObjcMessageToken(ctx: BodyScanCtx, i: number, inLoop: boolean): void {
-  const { tokens, bodyEnd, fnName, fileConstStrings, paramIndexByName, localVars } = ctx;
+  const { tokens, bodyEnd, fnName, fileConstStrings, localVarStrings, paramIndexByName, localVars } = ctx;
   const closeBracket = isObjcMessageOpen(tokens, i, bodyEnd);
   if (closeBracket === -1) return;
   const msg = parseObjcMessageSend(tokens, i, closeBracket);
@@ -395,7 +409,7 @@ function handleObjcMessageToken(ctx: BodyScanCtx, i: number, inLoop: boolean): v
   const eff = detectCppCallEffect(msg.firstSel, `${msg.receiver}.${msg.firstSel}`, msg.firstArgStart, msg.firstArgEnd, tokens);
   if (eff) ctx.effectsSet.add(eff);
   const hints = msg.firstArgStart <= closeBracket - 1
-    ? extractCallArgHints(tokens, msg.firstArgStart, closeBracket - 1, fileConstStrings, paramIndexByName, false)
+    ? extractCallArgHints(tokens, msg.firstArgStart, closeBracket - 1, fileConstStrings, localVarStrings, paramIndexByName, false)
     : { stringArgs: [], argParamMap: [], argCount: 0 };
   const recvHint = ctx.varTypes.get(msg.receiver);
   ctx.rawCalls.push({
@@ -415,9 +429,10 @@ function handleObjcMessageToken(ctx: BodyScanCtx, i: number, inLoop: boolean): v
     ...(hints.argParamMap.length > 0 ? { argParamMap: hints.argParamMap } : {}),
   });
   if (msg.firstSel === "newFunctionWithName" && msg.firstArgStart <= msg.firstArgEnd) {
-    const sh = extractStringFromExpr(tokens, msg.firstArgStart, msg.firstArgEnd, fileConstStrings);
-    if (sh) ctx.shaderRefs.push({ fromFn: fnName, shaderFn: sh, line: t.line, inLoop });
-    else {
+    const shs = extractStringsFromExpr(tokens, msg.firstArgStart, msg.firstArgEnd, fileConstStrings, localVarStrings);
+    if (shs.length > 0) {
+      for (const sh of shs) ctx.shaderRefs.push({ fromFn: fnName, shaderFn: sh, line: t.line, inLoop });
+    } else {
       const pIdx = findForwardedParamIdx(tokens, msg.firstArgStart, msg.firstArgEnd, paramIndexByName);
       if (pIdx !== -1) ctx.directShaderLoaders.push({ fn: fnName, paramIdx: pIdx });
       else ctx.dynamicShaderCalls.push({ fromFn: fnName, line: t.line, inLoop });
@@ -437,7 +452,7 @@ function handleObjcMessageToken(ctx: BodyScanCtx, i: number, inLoop: boolean): v
 }
 
 function handleCppIdentToken(ctx: BodyScanCtx, i: number, inLoop: boolean): void {
-  const { tokens, bodyStart, bodyEnd, fnName, fileConstStrings, paramIndexByName, localVars } = ctx;
+  const { tokens, bodyStart, bodyEnd, fnName, fileConstStrings, localVarStrings, paramIndexByName, localVars } = ctx;
   const t = tokens[i]!;
   let openP = -1;
   if (i + 1 < bodyEnd && tokens[i + 1]!.text === "(") openP = i + 1;
@@ -500,7 +515,7 @@ function handleCppIdentToken(ctx: BodyScanCtx, i: number, inLoop: boolean): void
       const eff = detectCppCallEffect(t.text, callee, openP + 1, closeP - 1, tokens, isGlobalScope);
       if (eff) ctx.effectsSet.add(eff);
       const hints = openP + 1 <= closeP - 1
-        ? extractCallArgHints(tokens, openP + 1, closeP - 1, fileConstStrings, paramIndexByName, true)
+        ? extractCallArgHints(tokens, openP + 1, closeP - 1, fileConstStrings, localVarStrings, paramIndexByName, true)
         : { stringArgs: [], argParamMap: [], argCount: 0 };
       const recvHint = callKind === "member" && receiver ? ctx.varTypes.get(receiver) : undefined;
       const parentHint = parentReceiver ? ctx.varTypes.get(parentReceiver) : undefined;
@@ -524,9 +539,10 @@ function handleCppIdentToken(ctx: BodyScanCtx, i: number, inLoop: boolean): void
         ...(hints.argParamMap.length > 0 ? { argParamMap: hints.argParamMap } : {}),
       });
       if (t.text === "newFunction" || t.text === "newFunctionWithName") {
-        const sh = extractStringFromExpr(tokens, openP + 1, closeP - 1, fileConstStrings);
-        if (sh) ctx.shaderRefs.push({ fromFn: fnName, shaderFn: sh, line: t.line, inLoop });
-        else {
+        const shs = extractStringsFromExpr(tokens, openP + 1, closeP - 1, fileConstStrings, localVarStrings);
+        if (shs.length > 0) {
+          for (const sh of shs) ctx.shaderRefs.push({ fromFn: fnName, shaderFn: sh, line: t.line, inLoop });
+        } else {
           const pIdx = hints.argParamMap.find(([argI]) => argI === 0)?.[1] ?? -1;
           if (pIdx !== -1) ctx.directShaderLoaders.push({ fn: fnName, paramIdx: pIdx });
           else ctx.dynamicShaderCalls.push({ fromFn: fnName, line: t.line, inLoop });
@@ -591,14 +607,17 @@ export function analyzeCppFunctionBody(
 ): BodyAnalysisResult {
   const { fnName, ownerType = null, isTestFile, swallowSpans, fileConstStrings, paramNames = [], params } = opts;
   const effParams = params ?? paramNames.map((name) => ({ name, type: "unknown" }));
+  const skippedPp = collectSkippedPpIndices(tokens, bodyStart + 1, bodyEnd - 1);
   const bodyLoc = Math.max(1, tokens[bodyEnd]!.endLine - tokens[bodyStart]!.line + 1);
-  const { maxNesting, loopDepthAt, bodyStmts } = recordControlNesting(tokens, bodyStart, bodyEnd);
+  const { maxNesting, loopDepthAt, bodyStmts } = recordControlNesting(tokens, bodyStart, bodyEnd, skippedPp);
   const paramIndexByName = new Map<string, number>();
   for (let pi = 0; pi < effParams.length; pi++) {
     const pn = effParams[pi]?.name;
     if (pn && !paramIndexByName.has(pn)) paramIndexByName.set(pn, pi);
   }
-  const { localVars, varTypes } = collectLocalVarsAndTypes(tokens, bodyStart, bodyEnd, effParams, paramIndexByName);
+  const { localVars, varTypes, localVarStrings } = collectLocalVarsAndTypes(
+    tokens, bodyStart, bodyEnd, effParams, paramIndexByName, fileConstStrings, skippedPp,
+  );
 
   let isAsync = false;
   const callsSet = new Set<string>();
@@ -616,7 +635,7 @@ export function analyzeCppFunctionBody(
   const seenHardcoded = new Set<string>();
 
   const ctx: BodyScanCtx = {
-    tokens, bodyStart, bodyEnd, fnName, ownerType, fileConstStrings, paramIndexByName, localVars, varTypes, callsSet, rawCalls, effectsSet, shaderRefs, directShaderLoaders, dynamicShaderCalls, closerNames,
+    tokens, bodyStart, bodyEnd, fnName, ownerType, fileConstStrings, localVarStrings, paramIndexByName, localVars, varTypes, callsSet, rawCalls, effectsSet, shaderRefs, directShaderLoaders, dynamicShaderCalls, closerNames,
     pushStateRef: (name, line, mode) => {
       const k = `${name}:${line}:${mode}`;
       if (seenStateRef.has(k)) return;
@@ -626,6 +645,7 @@ export function analyzeCppFunctionBody(
   };
 
   for (let i = bodyStart + 1; i < bodyEnd; i++) {
+    if (skippedPp.has(i)) continue;
     const t = tokens[i]!;
     const inLoop = (loopDepthAt.get(i) ?? 0) > 0;
     if (t.kind === "pp") {
@@ -650,9 +670,9 @@ export function analyzeCppFunctionBody(
     if (t.kind === "ident" && !CALL_SKIP_KW.has(t.text)) handleCppIdentToken(ctx, i, inLoop);
   }
 
-  const resScan = scanResourceTracker(tokens, bodyStart, bodyEnd, fnName, closerNames);
-  const localStatics = scanLocalMutableStatics(tokens, bodyStart, bodyEnd);
-  const shingles = !isTestFile && bodyStmts >= 3 ? computeCppShingles(tokens, bodyStart + 1, bodyEnd - 1) : [];
+  const resScan = scanResourceTracker(tokens, bodyStart, bodyEnd, fnName, closerNames, skippedPp);
+  const localStatics = scanLocalMutableStatics(tokens, bodyStart, bodyEnd, skippedPp);
+  const shingles = !isTestFile && bodyStmts >= 3 ? computeCppShingles(tokens, bodyStart + 1, bodyEnd - 1, 8, skippedPp) : [];
 
   return {
     bodyLoc, bodyStmts, maxNesting, isAsync, tokenShingles: shingles, calls: [...callsSet].sort(),

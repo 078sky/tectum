@@ -213,10 +213,11 @@ export function detectShingleClones(
     if (kUniq === 0) continue;
     const jacc = Math.min(kBag / (f1.total + f2.total - kBag), kUniq / (f1.bag.size + f2.bag.size - kUniq));
     const maxLoc = Math.max(f1.loc, f2.loc);
+    const maxBloc = Math.max(f1.bloc, f2.bloc);
     const effJacc =
       f1.name === "render" && f2.name === "render"
         ? Math.max(0.85, minJaccard)
-        : maxLoc < 25
+        : maxBloc < 24
           ? Math.max(0.8, minJaccard)
           : minJaccard;
     const isStd =

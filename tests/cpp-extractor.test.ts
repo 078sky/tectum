@@ -1725,3 +1725,301 @@ test("C++20 range-for & local-init param-taint forwarding links initializer_list
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("C++ preprocessor split-header (#if ... { ... #else ... { ... #endif) and #if 0 dead branches preserve exact function boundaries", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tectum-cpp-pp-split-"));
+  try {
+    const bigBody = Array.from({ length: 24 }, (_, idx) => `  acc += static_cast<int>(x + ${idx});`).join("\n");
+    writeFiles(tmp, {
+      "src/runtime/cache.hpp": [
+        "#pragma once",
+        "#include <cstdint>",
+        "namespace app::runtime {",
+        "#if defined(APP_HAS_METAL)",
+        "struct CacheBase { int a; };",
+        "struct SplitHdr : public CacheBase {",
+        "#else",
+        "struct SplitHdr {",
+        "#endif",
+        "  int value = 0;",
+        "};",
+        "class SplitCache {",
+        "public:",
+        "  int initialize(int cfg, const void* drv) noexcept;",
+        "  bool valid() const noexcept;",
+        "  void reset() noexcept;",
+        "  int oversized(int x) const noexcept;",
+        "};",
+        "}",
+      ].join("\n"),
+      "src/runtime/cache.cpp": [
+        '#include "runtime/cache.hpp"',
+        "namespace app::runtime {",
+        "#if 0",
+        "int dead_disabled_fn(int x) {",
+        "  return x;",
+        "#else",
+        "static int live_after_if0(int x) {",
+        "#endif",
+        "  return x + 1;",
+        "}",
+        "#if defined(APP_HAS_METAL)",
+        "int SplitCache::initialize(int cfg, const void* metal_drv) noexcept {",
+        "#else",
+        "int SplitCache::initialize(int cfg, const void* unused_drv) noexcept {",
+        "  (void)unused_drv;",
+        "#endif",
+        "  if (cfg <= 0) { return -1; }",
+        "#if defined(APP_HAS_METAL)",
+        "  if (metal_drv != nullptr) { return live_after_if0(cfg); }",
+        "#endif",
+        "  return cfg;",
+        "}",
+        "bool SplitCache::valid() const noexcept {",
+        "  return true;",
+        "}",
+        "void SplitCache::reset() noexcept {",
+        "  (void)valid();",
+        "}",
+        "int SplitCache::oversized(int x) const noexcept {",
+        "  int acc = 0;",
+        bigBody,
+        "  return acc;",
+        "}",
+        "}",
+      ].join("\n"),
+    });
+
+    const contract = {
+      schema_version: 2,
+      languages: ["cpp"],
+      scan_roots: ["src"],
+      layers: [{ id: "L0_Runtime", rank: 0, globs: ["src/**"], allow: [] }],
+      hygiene: { max_function_loc: 20 },
+    };
+
+    const g = buildRepoGraph(tmp, contract, { useCache: false });
+    const info = g.files["src/runtime/cache.cpp"]!;
+    assert.equal(info.parseError, null, String(info.parseError));
+
+    const names = info.functions.map((f) => f.name);
+    assert.ok(!names.includes("dead_disabled_fn"), `dead #if 0 fn must be skipped: ${JSON.stringify(names)}`);
+    assert.deepEqual(names, ["live_after_if0", "initialize", "valid", "reset", "oversized"]);
+
+    const initFn = info.functions.find((f) => f.name === "initialize")!;
+    assert.ok(initFn.bodyLoc <= 15, `expected initialize bodyLoc <= 15, got ${initFn.bodyLoc}`);
+    assert.ok(initFn.calls.includes("live_after_if0"), JSON.stringify(initFn.calls));
+
+    const hdrType = g.files["src/runtime/cache.hpp"]!.types.find((t) => t.simpleName === "SplitHdr");
+    assert.ok(hdrType, "SplitHdr with split #if/#else class header must parse");
+
+    // GREEN on initialize (<=20L) + RED on genuinely oversized function (>20L) after split-header initialize
+    const res = evaluateContract(tmp, contract, { useCache: false });
+    assert.equal(res.ok, false);
+    const hyg = res.violations.filter((v) => v.rule === "hygiene");
+    assert.equal(hyg.length, 1, JSON.stringify(hyg));
+    assert.ok(hyg[0]!.detail.includes("SplitCache.oversized"), hyg[0]!.detail);
+    assert.ok(!hyg.some((v) => v.detail.includes("SplitCache.initialize")), JSON.stringify(hyg));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("C++ namespaced free functions trace multi-hop doors & transitive effects, ternary Metal loaders link, thin Metal wrappers avoid clone FP, consumer-aware dedup FIX hints work, and cache is bit-for-bit identical", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tectum-cpp-wave7-"));
+  try {
+    writeFiles(tmp, {
+      "src/policies/sampling.hpp": [
+        "#pragma once",
+        "#include <cstdint>",
+        "namespace app::policies {",
+        "struct SamplingParams {",
+        "  float temperature = 0.0F;",
+        "  std::uint32_t top_k = 0U;",
+        "  float top_p = 1.0F;",
+        "  std::uint64_t seed = 0ULL;",
+        "};",
+        "}",
+      ].join("\n"),
+      "src/contracts/model_contracts.hpp": [
+        "#pragma once",
+        "#include <cstdint>",
+        "namespace app::contracts {",
+        "struct ModelSamplingConfig {",
+        "  float temperature = 0.0F;",
+        "  std::uint32_t top_k = 0U;",
+        "  float top_p = 1.0F;",
+        "  std::uint64_t seed = 0ULL;",
+        "};",
+        "}",
+      ].join("\n"),
+      "src/drivers/posix_io.hpp": [
+        "#pragma once",
+        "#include <cstdint>",
+        "namespace app::io {",
+        "int read_exact(int fd, void* buf, std::size_t n);",
+        "inline int internal_mix_check(int a, int b) { return a + b; }",
+        "inline int call_internal_mix(int x) { return internal_mix_check(x, 1); }",
+        "}",
+      ].join("\n"),
+      "src/drivers/posix_io.cpp": [
+        '#include "drivers/posix_io.hpp"',
+        "#include <unistd.h>",
+        "namespace app::io {",
+        "int read_exact(int fd, void* buf, std::size_t n) {",
+        "  return static_cast<int>(::pread(fd, buf, n, 0));",
+        "}",
+        "}",
+      ].join("\n"),
+      "src/drivers/metal/shaders/ops.metal": [
+        "#include <metal_stdlib>",
+        "using namespace metal;",
+        "struct P { uint m; uint h; uint d; uint r; uint cap; uint off; };",
+        "inline void run_shared(device const float* a, device const float* b, device float* c, constant P& p, uint tok, uint hd, uint pos, uint rope) { c[tok] = a[hd] + b[pos] + float(p.m + rope); }",
+        "kernel void k_ternary_full(",
+        "    device const float* a [[buffer(0)]],",
+        "    device const float* b [[buffer(1)]],",
+        "    device float* c [[buffer(2)]],",
+        "    device float* d [[buffer(3)]],",
+        "    device float* e [[buffer(4)]],",
+        "    device float* f [[buffer(5)]],",
+        "    constant P& p [[buffer(6)]],",
+        "    uint tid [[thread_index_in_threadgroup]],",
+        "    uint sg [[simdgroup_index_in_threadgroup]],",
+        "    uint2 tg [[threadgroup_position_in_grid]]) {",
+        "  const uint hd = tg.x;",
+        "  const uint tok = tg.y;",
+        "  const uint total = p.h + p.d;",
+        "  const uint pos = p.off + tok;",
+        "  if (tok >= p.m || hd >= total || p.d == 0u || p.d > 256u ||",
+        "      (p.d & 63u) != 0u || p.r > p.d || (p.r & 1u) != 0u ||",
+        "      pos >= p.cap || sg >= 8u) {",
+        "    return;",
+        "  }",
+        "  (void)d; (void)e; (void)f; (void)tid;",
+        "  run_shared(a, b, c, p, tok, hd, pos, pos);",
+        "}",
+        "kernel void k_ternary_base(",
+        "    device const float* a [[buffer(0)]],",
+        "    device const float* b [[buffer(1)]],",
+        "    device float* c [[buffer(2)]],",
+        "    device float* d [[buffer(3)]],",
+        "    device float* e [[buffer(4)]],",
+        "    device float* f [[buffer(5)]],",
+        "    constant P& p [[buffer(6)]],",
+        "    constant uint* depth [[buffer(7)]],",
+        "    uint tid [[thread_index_in_threadgroup]],",
+        "    uint sg [[simdgroup_index_in_threadgroup]],",
+        "    uint2 tg [[threadgroup_position_in_grid]]) {",
+        "  const uint hd = tg.x;",
+        "  const uint tok = tg.y;",
+        "  const uint total = p.h + p.d;",
+        "  const uint slot = p.off + tok;",
+        "  if (tok >= p.m || tok >= 16u || hd >= total || p.d == 0u || p.d > 256u ||",
+        "      (p.d & 63u) != 0u || p.r > p.d || (p.r & 1u) != 0u ||",
+        "      slot >= p.cap || sg >= 8u) {",
+        "    return;",
+        "  }",
+        "  const uint rope = p.off + depth[tok];",
+        "  (void)d; (void)e; (void)f; (void)tid;",
+        "  run_shared(a, b, c, p, tok, hd, slot, rope);",
+        "}",
+      ].join("\n"),
+      "src/drivers/metal/loader.mm": [
+        "@import Metal;",
+        "namespace app::metal {",
+        "static id<MTLComputePipelineState> load_with_const(id<MTLLibrary> lib, NSString* name) {",
+        "  (void)[lib newFunctionWithName:name constantValues:nil error:nil];",
+        "  return nil;",
+        "}",
+        "id<MTLComputePipelineState> pick_pipe(id<MTLLibrary> lib, bool full) {",
+        '  NSString* const fn = full ? @"k_ternary_full" : @"k_ternary_base";',
+        "  return load_with_const(lib, fn);",
+        "}",
+        "}",
+      ].join("\n"),
+      "src/runtime/runner.hpp": [
+        "#pragma once",
+        '#include "contracts/model_contracts.hpp"',
+        "namespace app::rt {",
+        "int load_weights(const app::contracts::ModelSamplingConfig& cfg);",
+        "}",
+      ].join("\n"),
+      "src/runtime/runner.cpp": [
+        '#include "runtime/runner.hpp"',
+        '#include "drivers/posix_io.hpp"',
+        "namespace app::rt {",
+        "int load_weights(const app::contracts::ModelSamplingConfig& cfg) {",
+        "  char buf[16]{};",
+        "  return app::io::read_exact(0, buf, sizeof(buf)) + static_cast<int>(cfg.top_k);",
+        "}",
+        "}",
+      ].join("\n"),
+      "src/cli/main.cpp": [
+        '#include "contracts/model_contracts.hpp"',
+        '#include "runtime/runner.hpp"',
+        "namespace app::cli {",
+        "int run_generate(const app::contracts::ModelSamplingConfig& cfg) {",
+        "  return app::rt::load_weights(cfg);",
+        "}",
+        "}",
+        "int main() {",
+        "  app::contracts::ModelSamplingConfig cfg{};",
+        "  return app::cli::run_generate(cfg);",
+        "}",
+      ].join("\n"),
+    });
+
+    const contract = {
+      schema_version: 2,
+      languages: ["cpp"],
+      scan_roots: ["src"],
+      layers: [
+        { id: "L0_Policies", rank: 0, globs: ["src/policies/**"], allow: [] },
+        { id: "L1_Contracts", rank: 1, globs: ["src/contracts/**"], allow: ["L0_Policies"] },
+        { id: "L2_Drivers", rank: 2, globs: ["src/drivers/**"], allow: ["L0_Policies", "L1_Contracts"] },
+        { id: "L3_Runtime", rank: 3, globs: ["src/runtime/**"], allow: ["L0_Policies", "L1_Contracts", "L2_Drivers"] },
+        { id: "L4_CLI", rank: 4, globs: ["src/cli/**"], allow: ["L1_Contracts", "L3_Runtime"] },
+      ],
+      effects: [{ name: "no-getenv-in-pure", pattern: "\\bgetenv\\s*\\(", forbidden_layers: ["L0_Policies", "L1_Contracts"] }],
+      dedup: { forbid_type_duplicates: true, forbid_function_clones: true },
+    };
+
+    // 1. Cold vs warm graph_ir.json vs warm cpp_ast_v1 shards bit-for-bit parity (with selective effects.pattern stripping!)
+    const gNo = buildRepoGraph(tmp, contract, { useCache: false, keepStripped: true });
+    const gCold = buildRepoGraph(tmp, contract, { useCache: true, keepStripped: true });
+    const gWarm = buildRepoGraph(tmp, contract, { useCache: true, keepStripped: true });
+    fs.rmSync(path.join(tmp, ".tectum/.cache/graph_ir.json"), { force: true });
+    const gWarmShards = buildRepoGraph(tmp, contract, { useCache: true, keepStripped: true });
+    assert.equal(JSON.stringify(gNo), JSON.stringify(gCold), "noCache !== cold");
+    assert.equal(JSON.stringify(gNo), JSON.stringify(gWarm), "noCache !== warmGraph");
+    assert.equal(JSON.stringify(gNo), JSON.stringify(gWarmShards), "noCache !== warmShards");
+
+    // 2. Multi-hop door trace & multi-hop transitive effects across namespaced C++ free functions
+    const doorFlow = renderFlow(gNo, "main.cpp");
+    assert.ok(doorFlow.includes("app::cli::run_generate") && doorFlow.includes("app::rt::load_weights") && doorFlow.includes("app::io::read_exact"), doorFlow);
+    assert.ok(doorFlow.includes("app::cli::run_generate") && doorFlow.includes("[effects:fs_read]"), doorFlow);
+
+    // 3. `ns::free_fn` flow finds Incoming Callers + Definitions without multi-token Symbol Importers flood
+    const mixFlow = renderFlow(gNo, "app::io::internal_mix_check");
+    assert.ok(mixFlow.includes("## Incoming Callers (1)") && mixFlow.includes("## Definitions (1)"), mixFlow);
+    assert.ok(!mixFlow.includes("## Symbol Importers"), `intra-file ns::fn must not flood Symbol Importers:\n${mixFlow}`);
+
+    // 4. Local-var ternary Metal shader links BOTH `k_ternary_full` and `k_ternary_base` (bool `full` does not taint loader)
+    const metalEdge = gNo.edges.find((e) => e.from === "src/drivers/metal/loader.mm" && e.to === "src/drivers/metal/shaders/ops.metal");
+    assert.ok(metalEdge?.symbols.includes("k_ternary_full") && metalEdge.symbols.includes("k_ternary_base"), JSON.stringify(gNo.edges));
+
+    // 5. Thin Metal wrappers (<24 bodyLoc despite >=25 total loc) do NOT fire false function_clone,
+    //    AND cross-layer consumer-blocked `type_duplicate` emits contract-legal Re-export/alias FIX hint!
+    const res = evaluateContract(tmp, contract, { useCache: false });
+    assert.ok(!res.violations.some((v) => v.rule === "function_clone" && v.detail.includes("k_ternary_")), JSON.stringify(res.violations));
+    const td = res.violations.find((v) => v.rule === "type_duplicate" && v.detail.includes("ModelSamplingConfig"));
+    assert.ok(
+      td?.detail.includes("Re-export/alias 'app::policies::SamplingParams' from src/policies/sampling.hpp inside src/contracts/model_contracts.hpp") &&
+      td.detail.includes("consumers in [L4_CLI] cannot import L0_Policies directly"),
+      `unexpected type_duplicate FIX hint: ${td?.detail}`,
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

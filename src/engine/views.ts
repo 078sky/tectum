@@ -206,11 +206,13 @@ function collectMatchingDefinitions(
         defs.push({ isTest, exact: !symQ || isExactSymName(t.name, symQ), kindOrder: 0, file: info.path, lineNum: t.line, line: `  - ${info.path}:${t.line} ${t.kind} ${t.name}` });
       }
     }
+    const seenFnLine = new Set<string>();
     for (const fn of info.functions) {
       if (isFileQuery && fn.access !== "public" && !fn.topLevel) continue;
       const full = fn.owner ? `${fn.owner}.${fn.name}` : fn.name;
       seenFnKeys.add(`${info.path}:${full}`);
       if (!symQ || normQuery(fn.name).includes(symQ) || (dottedSymQ && normSymPath(full).includes(symQ))) {
+        seenFnLine.add(`${info.path}:${fn.line}:${normQuery(fn.name)}`);
         defs.push({ isTest, exact: !symQ || normQuery(fn.name) === symQ || isExactSymName(full, symQ), kindOrder: 0, file: info.path, lineNum: fn.line, line: `  - ${info.path}:${fn.line} fn ${full}` });
       }
     }
@@ -222,11 +224,17 @@ function collectMatchingDefinitions(
       }
     }
     for (const d of info.publicDecls) {
-      if ((d.kind !== "var" && d.kind !== "const" && d.kind !== "reexport" && d.kind !== "method") || !normSymPath(d.name).includes(symQ)) continue;
+      const isQualFn = d.kind === "function" && d.name.includes("::");
+      if ((d.kind !== "var" && d.kind !== "const" && d.kind !== "reexport" && d.kind !== "method" && !isQualFn) || !normSymPath(d.name).includes(symQ)) continue;
       const key = `${info.path}:${d.name}`;
       if (seenFileScope.has(key) || (d.kind === "method" && seenFnKeys.has(key))) continue;
+      if (isQualFn) {
+        const leaf = d.name.slice(d.name.lastIndexOf("::") + 2);
+        if (seenFnLine.has(`${info.path}:${d.line}:${normQuery(leaf)}`)) continue;
+        seenFnLine.add(`${info.path}:${d.line}:${normQuery(leaf)}`);
+      }
       seenFileScope.add(key);
-      defs.push({ isTest, exact: isExactSymName(d.name, symQ), kindOrder: d.kind === "method" ? 0 : 1, file: info.path, lineNum: d.line, line: `  - ${info.path}:${d.line} ${d.kind} ${d.name}` });
+      defs.push({ isTest, exact: isExactSymName(d.name, symQ), kindOrder: d.kind === "method" || isQualFn ? 0 : 1, file: info.path, lineNum: d.line, line: `  - ${info.path}:${d.line} ${isQualFn ? "fn" : d.kind} ${d.name}` });
     }
     for (const p of info.typeStoredProps) {
       if (p.inLocalType) continue;
@@ -431,7 +439,8 @@ function appendFlowTargetDetails(
     );
   }
   const { ownerRaw, ownerQ } = extractEnclosingOwnerQuery(graph, target, q, filePart, symPart);
-  if (ownerQ && doorsLen === 0 && statesLen === 0 && incoming.length === 0 && directCount === 0) {
+  const ownerIsType = Boolean(ownerQ) && Object.values(graph.files).some((fi) => fi.types.some((t) => isExactSymName(t.name, ownerQ)));
+  if (ownerQ && ownerIsType && doorsLen === 0 && statesLen === 0 && incoming.length === 0 && directCount === 0) {
     const ownerIncoming = spreadDistinctCallerFiles(
       graph.callEdges
         .filter((c) => c.fromFile !== c.toFile && (isExactSymName(c.toFn, ownerQ) || normSymPath(c.toFn).startsWith(`${ownerQ}.`) || normSymPath(c.toFn).includes(`.${ownerQ}.`)))
@@ -446,7 +455,7 @@ function appendFlowTargetDetails(
   lines.push(...collectMatchingSubtypes(graph, q, filePart, symPart));
   const effImpFilePart = filePart || (isLikelyFileQuery(graph, q, filePart, symPart) ? q : "");
   const symImp = renderSymbolImportersLines(graph, q, effImpFilePart, symPart, { maxSymbols: 10, maxImporters: 10, charBudget: FLOW_IMPORTERS_BUDGET });
-  lines.push(...(symImp.length > 0 || !ownerQ ? symImp : renderSymbolImportersLines(graph, ownerQ, "", "", { maxSymbols: 10, maxImporters: 10, charBudget: FLOW_IMPORTERS_BUDGET })));
+  lines.push(...(symImp.length > 0 || !ownerIsType ? symImp : renderSymbolImportersLines(graph, ownerQ, "", "", { maxSymbols: 10, maxImporters: 10, charBudget: FLOW_IMPORTERS_BUDGET })));
 }
 
 export function renderFlow(graph: GraphIR, target?: string): string {
@@ -525,7 +534,7 @@ export function renderCatalogSummary(graph: GraphIR): string {
     lines.push("", `## ${info.path} [${info.layer ?? "UNASSIGNED"}]`);
     for (const t of info.types) lines.push(`  ${t.kind} ${t.name}${t.doc ? ` — ${t.doc}` : ""}`);
     for (const fn of info.functions.filter((f) => f.topLevel && f.access === "public")) {
-      const sigPart = fn.sig.startsWith("(") || fn.sig.startsWith("<") ? `${fn.name}${fn.sig}` : fn.sig;
+      const sigPart = fn.sig.startsWith("(") || fn.sig.startsWith("<") || fn.sig.startsWith("[") ? `${fn.name}${fn.sig}` : fn.sig;
       lines.push(`  fn ${sigPart}${fn.doc ? ` — ${fn.doc}` : ""}`);
     }
   }

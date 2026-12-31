@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import re
+import sys
 from typing import Any
 
 from _py_calls import SAFE_SIG_DECS, collect_fn_sigs_and_calls
@@ -496,7 +497,8 @@ def parse_py_file(src: str, rel_path: str, keep_stripped: bool) -> dict[str, Any
     except (SyntaxError, ValueError, RecursionError) as exc:
         if isinstance(exc, SyntaxError):
             loc_suffix = f" (line {exc.lineno})" if exc.lineno is not None else ""
-            base["parseError"] = f"SyntaxError: {exc.msg}{loc_suffix}"
+            py_hint = f" (running Python {sys.version_info[0]}.{sys.version_info[1]}; set TECTUM_PYTHON to Python 3.10+ for modern syntax)" if sys.version_info < (3, 10) else ""
+            base["parseError"] = f"SyntaxError: {exc.msg}{loc_suffix}{py_hint}"
         else:
             base["parseError"] = f"{type(exc).__name__}: {exc}"
         return base

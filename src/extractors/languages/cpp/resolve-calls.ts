@@ -147,6 +147,7 @@ function indexOwnerKeysForDef(owner: string): string[] {
 function buildCallResolverIndex(
   relList: readonly string[],
   files: Readonly<Record<string, FileInfo>>,
+  parsedByRel: ReadonlyMap<string, CppParsedFile>,
 ): CallResolverIndex {
   const freeFnsByFile = new Map<string, Map<string, FnDef[]>>();
   const methodsByFile = new Map<string, Map<string, Map<string, FnDef>>>();
@@ -157,6 +158,7 @@ function buildCallResolverIndex(
 
   for (const rel of relList) {
     const info = files[rel]!;
+    const fnQualNames = parsedByRel.get(rel)?.fnQualNames;
     const freeMap = new Map<string, FnDef[]>();
     const ownerMap = new Map<string, Map<string, FnDef>>();
     const leafMap = new Map<string, FnDef[]>();
@@ -191,7 +193,7 @@ function buildCallResolverIndex(
     }
 
     for (const fn of info.functions) {
-      const full = fn.owner ? `${fn.owner}.${fn.name}` : fn.name;
+      const full = fn.owner ? `${fn.owner}.${fn.name}` : (fnQualNames?.[`${fn.name}@${fn.line}`] ?? fn.name);
       const def: FnDef = {
         file: rel,
         name: full,
@@ -280,8 +282,10 @@ function lookupFreeFn(
     const defs = idx.freeFnsByFile.get(candFile)?.get(fnName);
     if (!defs || defs.length === 0) continue;
     if (!scopeHint) return defs[0]!;
-    const pubNames = idx.publicDeclNamesByFile.get(candFile);
     const suffix = `${scopeHint}::${fnName}`;
+    const direct = defs.find((d) => d.name === suffix || d.name.endsWith(`::${suffix}`));
+    if (direct) return direct;
+    const pubNames = idx.publicDeclNamesByFile.get(candFile);
     if (pubNames && [...pubNames].some((pn) => pn === suffix || pn.endsWith(`::${suffix}`))) {
       return defs[0]!;
     }
@@ -406,13 +410,15 @@ function resolveSingleRawCall(
 
 function propagateTransitiveCallEffects(
   files: Readonly<Record<string, FileInfo>>,
+  parsedByRel: ReadonlyMap<string, CppParsedFile>,
   callEdges: CallEdge[],
 ): void {
   const effByFn = new Map<string, Set<EffectTag>>();
   for (const [rel, info] of Object.entries(files)) {
+    const fnQualNames = parsedByRel.get(rel)?.fnQualNames;
     for (const fn of info.functions) {
       if (fn.effects.length === 0) continue;
-      const full = fn.owner ? `${fn.owner}.${fn.name}` : fn.name;
+      const full = fn.owner ? `${fn.owner}.${fn.name}` : (fnQualNames?.[`${fn.name}@${fn.line}`] ?? fn.name);
       const set = new Set<EffectTag>();
       for (const e of fn.effects) if (e !== "state_write") set.add(e);
       if (set.size > 0) effByFn.set(`${rel}\0${full}`, set);
@@ -452,7 +458,7 @@ export function resolveCppCalls(
   callEdges: CallEdge[],
 ): Map<string, Set<string>> {
   const headerToImpls = buildHeaderToImplMap(parsedByRel, directDeps);
-  const idx = buildCallResolverIndex(relList, files);
+  const idx = buildCallResolverIndex(relList, files, parsedByRel);
   const reachableByFile = new Map<string, Set<string>>();
 
   for (const rel of relList) {
@@ -491,6 +497,6 @@ export function resolveCppCalls(
     }
   }
 
-  propagateTransitiveCallEffects(files, callEdges);
+  propagateTransitiveCallEffects(files, parsedByRel, callEdges);
   return reachableByFile;
 }

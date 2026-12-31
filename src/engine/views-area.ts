@@ -396,7 +396,7 @@ function renderAreaFileCard(
       const eff = fn.effects.length > 0 ? ` [${fn.effects.join(",")}]` : "";
       const ownerPfx = fn.owner ? `${fn.owner}.` : "";
       const cleanSig = fn.sig.replace(/ -> unknown$/, "");
-      const sigPart = cleanSig.startsWith("(") || cleanSig.startsWith("<") ? `${fn.name}${cleanSig}` : cleanSig;
+      const sigPart = cleanSig.startsWith("(") || cleanSig.startsWith("<") || cleanSig.startsWith("[") ? `${fn.name}${cleanSig}` : cleanSig;
       out.push(`    L${fn.line} ${fn.access} ${ownerPfx}${sigPart}${eff}`);
     }
     if (pubFns.length > fnsToShow.length) out.push(`    ... +${pubFns.length - fnsToShow.length} more functions`);

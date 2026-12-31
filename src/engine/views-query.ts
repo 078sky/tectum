@@ -198,6 +198,8 @@ function buildCallLineIndex(graph: GraphIR): CallLineIndex {
     const fnNames = [c.toFn];
     const dot = c.toFn.lastIndexOf(".");
     if (dot >= 0) fnNames.push(c.toFn.slice(dot + 1));
+    const col = c.toFn.lastIndexOf("::");
+    if (col >= 0) fnNames.push(c.toFn.slice(col + 2));
     for (const fn of fnNames) {
       const k = `${fk}\0${fn}`;
       const prev = byFn.get(k);
@@ -255,7 +257,7 @@ export function collectSubtypesMap(graph: GraphIR): Map<string, SubtypeRef[]> {
   for (const info of Object.values(graph.files)) {
     for (const t of info.types) {
       for (const rawBase of t.bases) {
-        const clean = rawBase.replace(/<.*$/, "").trim();
+        const clean = rawBase.replace(/[<[].*$/, "").trim();
         const simple = clean.split(/\.|::/).pop()?.trim() ?? "";
         const key = normQuery(simple);
         if (!key) continue;
@@ -388,12 +390,13 @@ export function renderSymbolImportersLines(
   if (symHits.length === 0 && !filePart) {
     const toks = splitQueryTokens(q);
     if (toks.length >= 2) {
+      const hasSpaces = /\s/.test(q);
       const joined = toks.join("");
       symHits = Object.entries(graph.symbolUsedBy).filter(([k]) => {
         const nk = normQuery(k);
         const [, rawSym] = splitFileSymKey(k);
         const sym = normSymPath(rawSym);
-        return sym.includes(joined) || toks.filter((t) => nk.includes(t)).length >= 2;
+        return sym.includes(joined) || (hasSpaces && toks.filter((t) => nk.includes(t)).length >= 2);
       });
     }
   }

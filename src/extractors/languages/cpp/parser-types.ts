@@ -21,9 +21,10 @@ import type {
 } from "../../../core/ir.ts";
 import type { RawStateRef } from "../../protocol.ts";
 import type { BodyAnalysisResult, CppDirectShaderLoader, CppDynamicShaderCall, CppRawCall, CppRawShaderRef } from "./body-analysis.ts";
-import { CPP_PERSONAL_PATH_RE, findMatchingAngle, findMatchingParen, type PpIfFrame, stepPreprocessorIfStack } from "./body-hygiene.ts";
+import { CPP_PERSONAL_PATH_RE } from "./body-hygiene.ts";
 import { type CppDialect, CPP_PRIMITIVE_TYPES, CPP_STORAGE_AND_QUALIFIERS, isHeaderExt } from "./dialect.ts";
 import { type CppComment, type CppToken, decodeCppStringLiteral } from "./lexer.ts";
+import { findMatchingAngle, findMatchingParen, type PpIfFrame, stepPreprocessorIfStack } from "./pp-balance.ts";
 
 interface CppRawInclude {
   readonly raw: string;
@@ -65,6 +66,7 @@ export interface CppParsedFile {
   readonly externStates: readonly string[];
   readonly declaredSymbols: readonly string[];
   readonly definedSymbols: readonly string[];
+  readonly fnQualNames?: Readonly<Record<string, string>>;
 }
 
 export interface ScopeCtx {
@@ -110,6 +112,7 @@ export interface ParseAccum {
   readonly externStates: Set<string>;
   readonly declaredSymbols: Set<string>;
   readonly definedSymbols: Set<string>;
+  readonly fnQualNames: Record<string, string>;
   explicitModule: string | null;
   parseError: string | null;
 }

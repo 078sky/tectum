@@ -3,7 +3,6 @@
 import { formatSignatureCompact, isTestFilePath } from "../../../core/glob.ts";
 import { emptyFileInfo, type FileInfo } from "../../../core/ir.ts";
 import { analyzeCppFunctionBody } from "./body-analysis.ts";
-import { findFunctionBodyOrSemi, findMatchingBrace, findMatchingParen } from "./body-hygiene.ts";
 import {
   cleanCppReturnType,
   CPP_CONTROL_KEYWORDS,
@@ -45,6 +44,13 @@ import {
   skipCppOperatorName,
   skipTemplatePrefix,
 } from "./parser-types.ts";
+import {
+  findFunctionBodyOrSemi,
+  findMatchingBrace,
+  findMatchingParen,
+  parsePpCondDirective,
+  skipDeadIfZeroBranch,
+} from "./pp-balance.ts";
 
 function extractFnNameAndOwner(
   tokens: readonly CppToken[],
@@ -170,6 +176,9 @@ function recordCppCallable(
   recordBodyOutput(acc, body);
 
   const endLine = tokens[stmtEnd]!.endLine;
+  if (fullOwner === null && scope.namespaces.length > 0) {
+    acc.fnQualNames[`${fnSimple}@${line}`] = displayName;
+  }
   acc.functions.push({
     name: fnSimple,
     owner: fullOwner,
@@ -480,7 +489,15 @@ function walkCppScope(tokens: readonly CppToken[], startIdx: number, endIdx: num
   let i = startIdx;
   while (i <= endIdx) {
     const t = tokens[i]!;
-    if (t.kind === "pp") { handlePreprocessorToken(t, acc, false); i += 1; continue; }
+    if (t.kind === "pp") {
+      if (parsePpCondDirective(t.text) === "if0") {
+        i = skipDeadIfZeroBranch(tokens, i, endIdx).index + 1;
+        continue;
+      }
+      handlePreprocessorToken(t, acc, false);
+      i += 1;
+      continue;
+    }
     if (t.text === ";" || t.text === "NS_ASSUME_NONNULL_BEGIN" || t.text === "NS_ASSUME_NONNULL_END") { i += 1; continue; }
     const macroNext = tryConsumeMetalKernelMacro(tokens, i, endIdx, acc);
     if (macroNext !== -1) { i = macroNext; continue; }
@@ -578,9 +595,16 @@ function walkCppScope(tokens: readonly CppToken[], startIdx: number, endIdx: num
   }
 }
 
-function makeErrorParsed(relPath: string, loc: number, stripped: string, dialect: ReturnType<typeof detectCppDialect>, parseError: string): CppParsedFile {
+function makeErrorParsed(
+  relPath: string,
+  loc: number,
+  stripped: string | undefined,
+  dialect: ReturnType<typeof detectCppDialect>,
+  parseError: string,
+): CppParsedFile {
   const mp = moduleAndPackageCpp(relPath);
-  const info = { ...emptyFileInfo(relPath, loc, stripped, dialect), parseError };
+  const info: FileInfo = { ...emptyFileInfo(relPath, loc, stripped ?? "", dialect), parseError };
+  if (stripped === undefined) delete (info as { stripped?: string }).stripped;
   info.module = mp.module;
   info.packageName = mp.packageName;
   return {
@@ -592,7 +616,7 @@ function makeErrorParsed(relPath: string, loc: number, stripped: string, dialect
 export function parseCppFile(src: string, relPath: string, keepStripped = false): CppParsedFile {
   const dialect = detectCppDialect(relPath, src);
   const lexed = lexCppSource(src);
-  const stripped = keepStripped ? applyMaskRanges(src, lexed.maskRanges) : "";
+  const stripped = keepStripped ? applyMaskRanges(src, lexed.maskRanges) : undefined;
   if (lexed.parseError) return makeErrorParsed(relPath, lexed.loc, stripped, dialect, lexed.parseError);
 
   const braceErr = checkCppBraceBalance(lexed.tokens);
@@ -605,7 +629,7 @@ export function parseCppFile(src: string, relPath: string, keepStripped = false)
     typeStoredProps: [], publicDecls: [], functions: [], publicConstants: [], highEntropyConstants: [], silentExcepts: [],
     inlineImports: [], hardcodedUserPaths: [], unclosedResources: [], missingCtxManagers: [], doors: [], localStates: [],
     rawCalls: [], shaderRefs: [], directShaderLoaders: [], dynamicShaderCalls: [], fileStringLiterals: [], definedShaders: [], metalKernelMacros: new Map(), stateRefs: [], externStates: new Set(), declaredSymbols: new Set(), definedSymbols: new Set(),
-    explicitModule: null, parseError: null,
+    fnQualNames: {}, explicitModule: null, parseError: null,
   };
 
   prescanConstantsAndExterns(lexed.tokens, acc);
@@ -613,13 +637,14 @@ export function parseCppFile(src: string, relPath: string, keepStripped = false)
 
   const mp = moduleAndPackageCpp(relPath);
   const info: FileInfo = {
-    ...emptyFileInfo(relPath, lexed.loc, stripped, dialect),
+    ...emptyFileInfo(relPath, lexed.loc, stripped ?? "", dialect),
     parseError: acc.parseError, capabilities: cmtFacts.capabilities, coupled: cmtFacts.coupled, imports: acc.imports,
     types: acc.types, typeStoredProps: acc.typeStoredProps, publicDecls: acc.publicDecls, functions: acc.functions,
     silentExcepts: acc.silentExcepts, inlineImports: acc.inlineImports, publicConstants: acc.publicConstants,
     highEntropyConstants: acc.highEntropyConstants, missingCtxManagers: acc.missingCtxManagers,
     unclosedResources: acc.unclosedResources, hardcodedUserPaths: acc.hardcodedUserPaths, doors: acc.doors, localStates: acc.localStates,
   };
+  if (stripped === undefined) delete (info as { stripped?: string }).stripped;
   info.module = acc.explicitModule ?? mp.module;
   info.packageName = mp.packageName;
 
@@ -629,5 +654,6 @@ export function parseCppFile(src: string, relPath: string, keepStripped = false)
     dynamicShaderCalls: acc.dynamicShaderCalls, fileStringLiterals: acc.fileStringLiterals,
     definedShaders: acc.definedShaders, stateRefs: acc.stateRefs,
     externStates: [...acc.externStates], declaredSymbols: [...acc.declaredSymbols], definedSymbols: [...acc.definedSymbols],
+    ...(Object.keys(acc.fnQualNames).length > 0 ? { fnQualNames: acc.fnQualNames } : {}),
   };
 }

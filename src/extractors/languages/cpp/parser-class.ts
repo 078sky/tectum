@@ -2,7 +2,6 @@
 
 import { formatSignatureCompact } from "../../../core/glob.ts";
 import { analyzeCppFunctionBody } from "./body-analysis.ts";
-import { findFunctionBodyOrSemi, findMatchingAngle, findMatchingBrace, findMatchingParen } from "./body-hygiene.ts";
 import { cleanCppReturnType, CPP_POST_TYPE_QUALIFIERS, CPP_STORAGE_AND_QUALIFIERS } from "./dialect.ts";
 import { type CppToken, findDoxygenBefore } from "./lexer.ts";
 import { collapseCppType, hasGpuStageOrAttr, parseCppParamList, skipCppAttributes } from "./parser-objc.ts";
@@ -15,6 +14,15 @@ import {
   skipCppOperatorName,
   skipTemplatePrefix,
 } from "./parser-types.ts";
+import {
+  findFunctionBodyOrSemi,
+  findMatchingAngle,
+  findMatchingBrace,
+  findMatchingParen,
+  parsePpCondDirective,
+  skipDeadIfZeroBranch,
+  skipToMatchingEndif,
+} from "./pp-balance.ts";
 
 const CLEANUP_METHOD_NAME_RE = /^(?:~|close|dispose|destroy|cleanup|shutdown|release|disconnect|stop|end|reset)$/i;
 
@@ -315,9 +323,25 @@ function parseClassBody(
   const counts = { propCount: 0, constPropCount: 0 };
 
   let i = openBrace + 1;
+  let ppDepth = 0;
   while (i < closeBrace) {
     const t = tokens[i]!;
-    if (t.kind === "pp") { handlePreprocessorToken(t, acc, false); i += 1; continue; }
+    if (t.kind === "pp") {
+      const ppKind = parsePpCondDirective(t.text);
+      if (ppKind === "if") ppDepth += 1;
+      else if (ppKind === "if0") {
+        const target = skipDeadIfZeroBranch(tokens, i, closeBrace - 1);
+        if (target.landedOn === "else" || target.landedOn === "elif") ppDepth += 1;
+        i = target.index + 1;
+        continue;
+      } else if ((ppKind === "else" || ppKind === "elif") && ppDepth === 0) {
+        i = skipToMatchingEndif(tokens, i, closeBrace - 1) + 1;
+        continue;
+      } else if (ppKind === "endif" && ppDepth > 0) ppDepth -= 1;
+      handlePreprocessorToken(t, acc, false);
+      i += 1;
+      continue;
+    }
     if (t.text === ";") { i += 1; continue; }
     if ((t.text === "public" || t.text === "protected" || t.text === "private") && i + 1 < closeBrace && tokens[i + 1]!.text === ":") {
       access = t.text === "public" ? "public" : "private";

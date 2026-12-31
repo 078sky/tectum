@@ -446,7 +446,7 @@ export function assembleCppBatch(
       (shaderIndex.get(sh.name) ?? shaderIndex.set(sh.name, []).get(sh.name)!).push({ file: rel, stage: sh.stage, line: sh.line });
     }
     const cleanInfo: FileInfo = { ...parsed.info, layer };
-    if (!keepStripped) delete (cleanInfo as { stripped?: string }).stripped;
+    if (!keepStripped || parsed.info.stripped === undefined) delete (cleanInfo as { stripped?: string }).stripped;
     files[rel] = cleanInfo;
     for (const d of parsed.info.doors) doors.push(d);
     if (!isTestFilePath(rel) && entryGlobs.some((g) => matchGlob(rel, g))) {

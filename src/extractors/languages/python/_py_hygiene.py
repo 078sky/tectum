@@ -92,6 +92,31 @@ def is_broad_handler(h: ast.ExceptHandler) -> str | None:
     return None
 
 
+def _open_mode_effects(call: ast.Call, is_method: bool) -> tuple[bool, bool]:
+    """Return `(is_read, is_write)` for `open(path, mode)` or `path.open(mode)` calls."""
+    mode_arg: ast.AST | None = None
+    pos_idx = 0 if is_method else 1
+    if len(call.args) > pos_idx:
+        mode_arg = call.args[pos_idx]
+    else:
+        mode_arg = next((kw.value for kw in call.keywords if kw.arg == "mode"), None)
+    if isinstance(mode_arg, ast.Constant) and isinstance(mode_arg.value, str):
+        mode = mode_arg.value
+        has_plus = "+" in mode
+        has_write = any(ch in mode for ch in ("w", "a", "x"))
+        return (not has_write or has_plus), (has_write or has_plus)
+    return True, False
+
+
+def _os_open_flag_effects(call: ast.Call) -> tuple[bool, bool]:
+    """Return `(is_read, is_write)` for `os.open(path, flags)` calls."""
+    flag_arg = call.args[1] if len(call.args) > 1 else next((kw.value for kw in call.keywords if kw.arg == "flags"), None)
+    txt = unparse_node(flag_arg) if flag_arg is not None else ""
+    is_write = any(tok in txt for tok in ("O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "O_APPEND"))
+    is_read = ("O_WRONLY" not in txt) or ("O_RDWR" in txt)
+    return is_read, is_write
+
+
 def detect_fn_effects(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[list[str], list[str]]:
     calls: list[str] = []
     seen_calls: set[str] = set()
@@ -110,9 +135,21 @@ def detect_fn_effects(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[list[
                 effects.add("db_write")
             if any(low.startswith(p) for p in ("requests.", "httpx.", "urllib.request.", "aiohttp.")):
                 effects.add("http")
-            if last in ("open", "read_text", "read_bytes", "listdir", "scandir", "glob", "rglob"):
+            if low == "os.open":
+                is_r, is_w = _os_open_flag_effects(n)
+                if is_r:
+                    effects.add("fs_read")
+                if is_w:
+                    effects.add("fs_write")
+            elif last == "open":
+                is_r, is_w = _open_mode_effects(n, isinstance(n.func, ast.Attribute))
+                if is_r:
+                    effects.add("fs_read")
+                if is_w:
+                    effects.add("fs_write")
+            elif last in ("read_text", "read_bytes", "listdir", "scandir", "glob", "rglob") or low in ("os.pread", "os.preadv", "os.read"):
                 effects.add("fs_read")
-            if last in ("write_text", "write_bytes", "mkdir", "unlink", "rmdir") or low.startswith((
+            if last in ("write_text", "write_bytes", "mkdir", "unlink", "rmdir") or low in ("os.pwrite", "os.pwritev", "os.write", "os.fsync", "os.fdatasync") or low.startswith((
                 "shutil.copy", "shutil.move", "shutil.rmtree", "shutil.make_archive",
                 "os.remove", "os.unlink", "os.makedirs", "os.mkdir", "os.rmdir", "os.rename", "os.replace",
             )):
