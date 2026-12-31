@@ -164,11 +164,13 @@ test("Wave 3.2: non-blocking yellow advisories (competing_entrypoints & scattere
       assert.ok(!advs.some((a) => a.kind === "scattered_external_import" && a.detail.includes(`'${stdMod}'`)), JSON.stringify(advs));
     }
 
-    // CLI exits 0 and prints advisories on text output + includes them in --json
+    // CLI exits 0 and prints advisories with concrete ACTION guidance on text output + includes them in --json
     const cliText = runTectumCli(["check", "--root", dir, "--no-cache"]);
     assert.equal(cliText.status, 0, cliText.stderr);
     assert.ok(cliText.stdout.includes("Advisory [competing_entrypoints]:"), cliText.stdout);
+    assert.ok(cliText.stdout.includes("| ACTION: Inspect both with 'tectum flow "), cliText.stdout);
     assert.ok(cliText.stdout.includes("Advisory [scattered_external_import]:"), cliText.stdout);
+    assert.ok(cliText.stdout.includes("| ACTION: Consolidate '"), cliText.stdout);
 
     const cliJson = runTectumCli(["check", "--root", dir, "--no-cache", "--json"]);
     assert.equal(cliJson.status, 0, cliJson.stderr);
@@ -628,6 +630,10 @@ test("Wave 3.5: tectum init --strict auto-discovers entrypoints from pyproject.t
     assert.ok(cliInit.stdout.includes("Detected entrypoint candidate(s): src/cli.py"), cliInit.stdout);
     assert.ok(cliInit.stdout.includes("Advisory [competing_entrypoints]:"), cliInit.stdout);
     assert.ok(cliInit.stdout.includes("Advisory [scattered_external_import]:"), cliInit.stdout);
+    const agentsMd = fs.readFileSync(path.join(pyDir, "AGENTS.md"), "utf-8");
+    assert.ok(agentsMd.includes("Act on Advisories"), agentsMd);
+    assert.ok(agentsMd.includes("competing_entrypoints") && agentsMd.includes("scattered_external_import"), agentsMd);
+    assert.ok(agentsMd.includes("contract.entry_doors") && agentsMd.includes("contract.gateways"), agentsMd);
     const pyContract = loadContract(pyDir);
     assert.deepEqual(pyContract.entry_doors, ["src/cli.py"]);
     // Evaluating the generated contract must NOT emit capability_missing on src/cli.py

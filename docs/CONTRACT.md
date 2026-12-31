@@ -226,7 +226,7 @@ Array of regex guardrails over arbitrary repo files:
 | `forbid_unused_exports_layers` | `string[]` | `[]` | `unused_export` | Layer IDs requiring every public top-level function (excluding tests, barrels, `entry_doors`, framework-decorated handlers, and dunders; plus auto-detected doors and `main` when `strict_entry_doors` is false) to be transitively reachable from live production roots via fixed-point call/reference analysis (catches dead chains, dead cycles, and dead-fn → dead-method → dead-helper in 1 pass). |
 | `forbid_unused_methods_layers` | `string[]` | `[]` | `unused_method` | Layer IDs conservatively flagging public class methods (excluding tests, barrels, `entry_doors`, `public_api_boundary` allowed files, dunders, `constructor`, lifecycle hooks, `visit_*`, decorated/`@property`/TS `get`/`set` accessors, and subclasses/protocols with non-trivial bases including `Protocol`) that are unreachable from live production scopes via fixed-point member/call reachability. |
 | `forbid_dead_default_flags_layers` | `string[]` | `[]` | `dead_default_flag` | Layer IDs flagging public top-level functions with boolean default-`False`/`false` parameters (including TS options-object defaults) that are called in production (`>= 1` call site) yet never enabled across any production call site (conservatively honors `**kwargs`, `*args`/`...spread`, dynamic expressions, and callback references; ignores non-entrypoint `main()` calls when `strict_entry_doors` is true). |
-| `strict_entry_doors` | `boolean` | `false` | `hygiene` (schema) | Requires non-empty `contract.entry_doors`; disables auto-detected door and local `main()` escape hatches inside checked library layers across `orphan_module`, `unused_export`, `unused_method`, and `dead_default_flag`. |
+| `strict_entry_doors` | `boolean` | `false` | `hygiene` (schema) | Requires non-empty `contract.entry_doors`; disables auto-detected door and local `main()` escape hatches inside checked library layers across `orphan_module`, `unused_export`, `unused_method`, `dead_default_flag`, and `write_only_field`. |
 | `forbid_unscanned_source_dirs` | `boolean` | `false` (`true` in `init --strict`) | `unscanned_source_dir` | Fails closed (non-baselinable) when top-level source directories exist outside `scan_roots` / `test_roots` (same detector as the non-blocking notice). |
 
 ---
@@ -356,6 +356,19 @@ Whenever `.tectum/contract.json` changes in a commit, merge, push, or CI diff (`
 - **Opting into `hooks.append_only_files`:** `tectum init` sets `"append_only_files": []` by default so it never scaffolds unwanted files. To enforce an append-only incident or miss ledger (e.g., `docs/audit-ledger.jsonl`), create the file, add its repo-relative path to `hooks.append_only_files`, and commit. From then on, `git-guard` blocks deleting the file or editing/reordering historical non-empty lines across both regular commits and merges.
 
 > **Tuning tip:** Customize starter rules in `.tectum/contract.json` to match your repository *before* activating `.githooks` or merging the initial contract into a protected branch.
+
+---
+
+## Non-Blocking Advisories (`res.advisories`)
+
+In addition to blocking violations, `tectum check` and `tectum init` emit non-blocking yellow advisories (exit code remains `0`) when structural drift requires human or agent intent judgment:
+
+| Kind | Trigger | Required Action |
+|---|---|---|
+| `competing_entrypoints` | Two unimported entrypoint candidates share `>= 2` downstream production modules and are not both explicitly declared in `contract.entry_doors`. | Inspect both with `tectum flow <a> <b>`. If **both** are active products/CLIs, register both in `contract.entry_doors` (and enable `hygiene.strict_entry_doors: true`). If one is superseded/legacy, merge any needed logic into the canonical entrypoint and delete or archive the duplicate. |
+| `scattered_external_import` | An external non-stdlib dependency is imported directly in `>= 4` production files across `>= 2` layers and is not yet governed by any `gateways` or `effects` rule. | Avoid adding new direct imports in additional layers. Route usage through a single adapter module and add a `contract.gateways` rule with `owners` pointing to that adapter. |
+
+`tectum init` embeds this protocol directly into `AGENTS.md` (Rule 4) so coding agents act on advisories rather than ignoring them.
 
 ---
 

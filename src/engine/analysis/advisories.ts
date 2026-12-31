@@ -117,7 +117,7 @@ function detectCompetingEntrypoints(
   pairs.sort((x, y) => y.shared - x.shared || cmpStr(x.a, y.a) || cmpStr(x.b, y.b));
   return pairs.slice(0, 5).map(({ a, b, shared }) => ({
     kind: "competing_entrypoints",
-    detail: `Competing entrypoints: '${a}' and '${b}' share ${shared} downstream module(s) — confirm intended entrypoints in contract.entry_doors or archive legacy scripts.`,
+    detail: `Competing entrypoints: '${a}' and '${b}' share ${shared} downstream module(s) | ACTION: Inspect both with 'tectum flow ${a} ${b}'; if both are intentional, list both in .tectum/contract.json 'entry_doors' (and enable 'hygiene.strict_entry_doors: true'); if one is superseded, merge needed logic and archive/delete the legacy script.`,
   }));
 }
 
@@ -181,7 +181,7 @@ function detectScatteredExternalImports(
 
   return hits.slice(0, 5).map(({ mod, fileCount, layers }) => ({
     kind: "scattered_external_import",
-    detail: `Scattered external import '${mod}' used directly in ${fileCount} files across ${layers.length} layers (${layers.join(", ")}) — consider consolidating behind a single gateway rule.`,
+    detail: `Scattered external import '${mod}' used directly in ${fileCount} files across ${layers.length} layers (${layers.join(", ")}) | ACTION: Consolidate '${mod}' behind one adapter module and add a '.tectum/contract.json' 'gateways' rule with 'owners' pointing to it.`,
   }));
 }
 
