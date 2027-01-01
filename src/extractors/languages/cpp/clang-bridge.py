@@ -58,7 +58,8 @@ def build_compile_args(
     if dialect == "metal":
         args = ["-x", "c++", "-std=c++20", "-ferror-limit=0", "-Wno-unknown-attributes"]
         if metal_inc_dir:
-            args.extend(["-include", os.path.join(metal_inc_dir, "metal_stdlib"), "-I", metal_inc_dir])
+            prelude = "metal_header_prelude" if rel_path.lower().endswith(".metalh") else "metal_stdlib"
+            args.extend(["-include", os.path.join(metal_inc_dir, prelude), "-I", metal_inc_dir])
         for d in repo_include_dirs:
             args.extend(["-I", d])
         return args
@@ -255,7 +256,10 @@ def main() -> None:
         sys.stdin.reconfigure(encoding="utf-8", errors="replace")
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
-    req = json.loads(sys.stdin.read())
+    if len(sys.argv) >= 3 and sys.argv[1] == "--req-file":
+        req = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8", errors="replace"))
+    else:
+        req = json.loads(sys.stdin.read())
     mode = req.get("mode", "batch")
     if mode == "batch":
         # Defer load_libclang() until after fork() inside workers for safe multi-core scaling.

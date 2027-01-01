@@ -4,6 +4,7 @@
 import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -41,6 +42,7 @@ const CPP_BATCH_CHUNK = 500;
 
 let cachedPyBin: string | null = null;
 let cachedClangVersion: string | null = null;
+let bridgeReqSeq = 0;
 
 function resolvePythonBin(): string {
   const explicit = process.env.TECTUM_PYTHON ?? "";
@@ -63,18 +65,29 @@ function runClangBridge(payload: unknown): unknown {
   if (!fs.existsSync(BRIDGE_SCRIPT)) throw new Error(`libclang AST bridge script missing at ${BRIDGE_SCRIPT}`);
   const env: NodeJS.ProcessEnv = { ...process.env, PYTHONUTF8: "1", PYTHONDONTWRITEBYTECODE: "1" };
   const pyBin = resolvePythonBin();
-  const cp = spawnSync(pyBin, ["-B", BRIDGE_SCRIPT], {
-    input: JSON.stringify(payload),
-    encoding: "utf-8",
-    maxBuffer: 256 * 1024 * 1024,
-    env,
-  });
-  if (cp.error) throw new Error(`libclang AST bridge spawn error (${pyBin}): ${cp.error.message}`);
-  if (cp.status !== 0) {
-    const detail = (cp.stderr || cp.stdout || "").trim();
-    throw new Error(`libclang AST bridge failed (rc=${cp.status}): ${detail}`);
+  const payloadJson = JSON.stringify(payload);
+  let reqFile: string | null = null;
+  try {
+    const args = ["-B", BRIDGE_SCRIPT];
+    let spawnOpts: Parameters<typeof spawnSync>[2];
+    if (payloadJson.length > 32_768) {
+      reqFile = path.join(os.tmpdir(), `tectum-clang-req-${process.pid}-${++bridgeReqSeq}.json`);
+      fs.writeFileSync(reqFile, payloadJson, "utf-8");
+      args.push("--req-file", reqFile);
+      spawnOpts = { stdio: ["ignore", "pipe", "pipe"], encoding: "utf-8", maxBuffer: 256 * 1024 * 1024, env };
+    } else {
+      spawnOpts = { input: payloadJson, encoding: "utf-8", maxBuffer: 256 * 1024 * 1024, env };
+    }
+    const cp = spawnSync(pyBin, args, spawnOpts);
+    if (cp.error) throw new Error(`libclang AST bridge spawn error (${pyBin}): ${cp.error.message}`);
+    if (cp.status !== 0) {
+      const detail = (String(cp.stderr ?? "") || String(cp.stdout ?? "")).trim();
+      throw new Error(`libclang AST bridge failed (rc=${cp.status}): ${detail}`);
+    }
+    return JSON.parse(String(cp.stdout ?? "")) as unknown;
+  } finally {
+    if (reqFile) fs.rmSync(reqFile, { force: true });
   }
-  return JSON.parse(cp.stdout) as unknown;
 }
 
 function getClangVersion(): string {

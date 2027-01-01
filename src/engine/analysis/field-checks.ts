@@ -1,7 +1,7 @@
 /** Write-only data model field detection (`data_boundaries.forbid_write_only_fields_layers`). */
 
 import { DEFAULT_SCAN_ROOTS, isPlainObject, knownLayerIds } from "../../core/contract.ts";
-import { isTestFilePath } from "../../core/glob.ts";
+import { isAbiPaddingFieldName, isTestFilePath } from "../../core/glob.ts";
 import { cmpStr } from "../../core/graph.ts";
 import { expectedImportModule, importBoundNames, lexicalScopeChain, rootScopeName, type FileInfo, type GraphIR, type JsonObject } from "../../core/ir.ts";
 import { matchImportTargetFiles, resolveFileCallSites, resolveNamespaceImportTargets } from "../broken-calls.ts";
@@ -328,7 +328,9 @@ export function checkWriteOnlyFields(
 
       for (const prop of info.typeStoredProps) {
         if (prop.ownerType !== t.name || prop.static || prop.name.startsWith("_") || prop.name === "model_config") continue;
-        if (prodFieldReads.has(prop.name)) continue;
+        const leafName = prop.name.includes(".") ? prop.name.slice(prop.name.lastIndexOf(".") + 1) : prop.name;
+        if (isAbiPaddingFieldName(leafName, info.language)) continue;
+        if (prodFieldReads.has(prop.name) || prodFieldReads.has(leafName)) continue;
         const sym = `${t.name}.${prop.name}`;
         const exIdx = exWof.get(`${rel}\0${sym}`);
         if (exIdx !== undefined) { exWofUsed.add(exIdx); continue; }

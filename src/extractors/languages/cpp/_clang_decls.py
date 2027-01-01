@@ -19,12 +19,14 @@ from _clang_ffi import (
     CK_CXX_CONVERSION,
     CK_CXX_DESTRUCTOR,
     CK_CXX_METHOD,
+    CK_DECL_REF_EXPR,
     CK_ENUM_DECL,
     CK_FUNCTION_DECL,
     CK_FUNCTION_TEMPLATE,
     CK_INCLUSION_DIRECTIVE,
     CK_LINKAGE_SPEC,
     CK_MACRO_DEFINITION,
+    CK_MEMBER_REF_EXPR,
     CK_MODULE_IMPORT,
     CK_NAMESPACE,
     CK_OBJC_CATEGORY_DECL,
@@ -34,6 +36,7 @@ from _clang_ffi import (
     CK_OBJC_INSTANCE_METHOD_DECL,
     CK_OBJC_INTERFACE_DECL,
     CK_OBJC_PROTOCOL_DECL,
+    CK_OVERLOADED_DECL_REF,
     CK_PARM_DECL,
     CK_STRUCT_DECL,
     CK_TYPE_ALIAS_DECL,
@@ -48,7 +51,7 @@ from _clang_ffi import (
     CXCursor,
     LibClangAPI,
 )
-from _clang_hygiene import qualified_parent_chain
+from _clang_hygiene import member_ref_name, qualified_parent_chain
 from _clang_strip import PERSONAL_PATH_RE, decode_c_string_literal, is_string_literal_token
 from _clang_types import (
     clean_doc,
@@ -359,6 +362,45 @@ class DeclCollector:
         elif k == CK_VAR_DECL:
             self.handle_var_decl(cur, in_anon_ns, owner_type=None)
 
+    def _merge_scope_refs(self, store: dict[str, list[str]], scope: str, items: list[str] | set[str]) -> None:
+        if not items:
+            return
+        prev = store.get(scope)
+        store[scope] = sorted(set(prev) | set(items)) if prev else sorted(set(items))
+
+    def _collect_var_init_refs(self, cur: CXCursor) -> None:
+        """Record function/method pointers and field reads inside namespace/file/static variable initializers."""
+        mrefs: set[str] = set()
+
+        def walk(node: CXCursor) -> None:
+            k = node.kind
+            if k in (CK_STRUCT_DECL, CK_CLASS_DECL, CK_UNION_DECL):
+                return
+            if k in (CK_DECL_REF_EXPR, CK_OVERLOADED_DECL_REF):
+                ref = self.api.lib.clang_getCursorReferenced(node)
+                if ref.kind in (CK_FUNCTION_DECL, CK_CXX_METHOD, CK_FUNCTION_TEMPLATE) and not self.api.is_in_system_header(ref):
+                    sl, _ = self.api.cursor_range_lines(node)
+                    t_owner, t_name = qualified_parent_chain(self.api, ref)
+                    leaf = self.api.cursor_spelling(ref)
+                    self.raw_calls.append({
+                        "fromFn": "<module>", "fromOwner": None, "callKind": "member" if t_owner else "free",
+                        "callee": t_name or leaf, "leaf": leaf, "receiver": "", "receiverType": "",
+                        "targetUsr": self.api.cursor_usr(ref), "targetFile": "", "targetOwner": t_owner, "targetName": t_name,
+                        "inSystemHeader": False, "argCount": 0, "line": sl, "inLoop": False, "isAsync": False, "effects": [], "isRef": True,
+                    })
+                    if t_owner and leaf:
+                        mrefs.add(leaf)
+            elif k == CK_MEMBER_REF_EXPR:
+                mn = member_ref_name(self.api, self.tu, node)
+                if mn:
+                    mrefs.add(mn)
+            for ch in self.api.children(node):
+                walk(ch)
+
+        for ch in self.api.children(cur):
+            walk(ch)
+        self._merge_scope_refs(self.fn_member_refs, "<module>", mrefs)
+
     def handle_var_decl(self, cur: CXCursor, in_anon_ns: bool, owner_type: str | None) -> None:
         name = self.api.cursor_spelling(cur)
         if not name:
@@ -374,6 +416,7 @@ class DeclCollector:
             if not is_const:
                 self.extern_states.add(name)
             return
+        self._collect_var_init_refs(cur)
         if is_const:
             if "=" in toks:
                 rhs_toks = toks[toks.index("=") + 1:]
@@ -484,10 +527,8 @@ class DeclCollector:
         self.inline_imports.extend(body["inlineImports"])
         self.hardcoded_paths.extend(body["hardcodedUserPaths"])
         self.unclosed_resources.extend(body["unclosedResources"])
-        if body["memberRefs"]:
-            self.fn_member_refs[fn_key_name] = body["memberRefs"]
-        if body["typeRefs"]:
-            self.fn_type_refs[fn_key_name] = body["typeRefs"]
+        self._merge_scope_refs(self.fn_member_refs, fn_key_name, body["memberRefs"])
+        self._merge_scope_refs(self.fn_type_refs, fn_key_name, body["typeRefs"])
         if body["isSerializer"]:
             self.serializer_scopes.append(fn_key_name)
 

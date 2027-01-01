@@ -257,6 +257,49 @@ def unary_op_is_mut(api: LibClangAPI, tu: ctypes.c_void_p, cur: CXCursor) -> boo
     return False
 
 
+def member_ref_name(api: LibClangAPI, tu: ctypes.c_void_p, node: CXCursor) -> str:
+    """Return member name for MemberRefExpr, recovering dependent-scope names from Clang tokens."""
+    sp = api.cursor_spelling(node)
+    if sp:
+        return sp
+    toks = [(k, tx) for k, tx, *_ in api.tokenize_range(tu, api.lib.clang_getCursorExtent(node)) if k != TOK_COMMENT]
+    depth = 0
+    last_sep = -1
+    for i, (_k, tx) in enumerate(toks):
+        if tx in ("(", "["):
+            depth += 1
+        elif tx in (")", "]"):
+            depth = max(0, depth - 1)
+        elif depth == 0 and tx in (".", "->"):
+            last_sep = i
+    if last_sep != -1:
+        nxt = last_sep + 1
+        if nxt < len(toks) and toks[nxt][1] == "template":
+            nxt += 1
+        if nxt < len(toks) and toks[nxt][0] == TOK_IDENT:
+            return toks[nxt][1]
+    return ""
+
+
+def strip_template_arg_tokens(toks: list[str]) -> list[str]:
+    """Drop balanced `<...>` template argument lists and `template` disambiguators from a callee prefix."""
+    out: list[str] = []
+    depth = 0
+    for tx in toks:
+        if tx == "<":
+            depth += 1
+            continue
+        if depth > 0:
+            if tx == ">":
+                depth -= 1
+            elif tx == ">>":
+                depth = max(0, depth - 2)
+            continue
+        if tx != "template":
+            out.append(tx)
+    return out
+
+
 def detect_silent_catch(
     api: LibClangAPI,
     tu: ctypes.c_void_p,

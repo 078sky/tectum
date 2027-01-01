@@ -36,7 +36,7 @@ const CPP_STDLIB_IGNORE = new Set([
   "unordered_set", "utility", "valarray", "variant", "vector", "version",
   // C / POSIX / Metal stdlib
   "assert.h", "ctype.h", "dirent.h", "dlfcn.h", "errno.h", "fcntl.h", "fenv.h", "float.h",
-  "inttypes.h", "limits.h", "locale.h", "math.h", "pthread.h", "sched.h", "semaphore.h", "setjmp.h",
+  "inttypes.h", "limits.h", "locale.h", "math.h", "pthread", "pthread.h", "sched.h", "semaphore.h", "setjmp.h",
   "signal.h", "stdarg.h", "stdbool.h", "stddef.h", "stdint.h", "stdio.h", "stdlib.h", "string.h",
   "strings.h", "sys", "time.h", "unistd.h", "wchar.h", "wctype.h",
   "arm_neon.h", "arm_sme.h", "immintrin.h", "x86intrin.h", "mach", "mach-o", "simd", "metal_stdlib",

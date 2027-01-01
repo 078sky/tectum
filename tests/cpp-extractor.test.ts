@@ -2265,3 +2265,180 @@ test("C++20/ObjC++/Metal supports all structural wiring gates: gateways, write_o
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("C++20/Metal AST precision: overloads, dispatch tables, dependent templates, anon unions, MSL §6, and <pthread/*>", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tectum-cpp-ast-prec-"));
+  try {
+    writeFiles(tmp, {
+      "src/models/types.hpp": [
+        "#pragma once",
+        "#include <pthread/qos.h>",
+        "struct ParseCfg {",
+        "  int first_opt;",
+        "  int second_opt;",
+        "  int dead_opt_field;",
+        "};",
+        "struct TileBuf {",
+        "  union {",
+        "    float q[4];",
+        "    float k[4];",
+        "    float dead_slot[4];",
+        "  } u;",
+        "};",
+        "struct DotView {",
+        "  float scale;",
+        "  uint32_t pad0;",
+        "  uint32_t reserved2;",
+        "  float dot_blk(int i) const { return scale * float(i); }",
+        "  static float static_dot(int i) { return float(i) * 2.0f; }",
+        "  float unused_dot(int i) const { return float(i); }",
+        "};",
+      ].join("\n"),
+      "src/core/dispatch.hpp": [
+        "#pragma once",
+        "#include <pthread/qos.h>",
+        '#include "models/types.hpp"',
+        "namespace ops {",
+        "int read_cfg(const ParseCfg& c, int tag);",
+        "int read_cfg(const ParseCfg& c);",
+        "int dispatch_free(int x, bool opt = false);",
+        "int unused_free(int x);",
+        "template <int N> inline int stage_tile(int x) { return x + N; }",
+        "template <int N> inline int scale_tile(int x) { return x * N; }",
+        "template <typename Buf, typename View>",
+        "inline float run_template_kernel(const Buf& sm, const View& view, int i) {",
+        "  int s = stage_tile<4>(i) + ops::scale_tile<2>(i);",
+        "  return sm.u.q[i] + sm.u.k[i] + view.dot_blk(s) + View::static_dot(s);",
+        "}",
+        "class Driver {",
+        "public:",
+        "  int dispatch_method(int x) const;",
+        "  int dead_driver_method(int x) const;",
+        "};",
+        "struct OpTable {",
+        "  int (*free_fn)(int, bool);",
+        "  int (Driver::*meth_fn)(int) const;",
+        "};",
+        "constexpr OpTable kOpsTable{ .free_fn = &dispatch_free, .meth_fn = &Driver::dispatch_method };",
+        "} // namespace ops",
+      ].join("\n"),
+      "src/core/dispatch.cpp": [
+        '#include "core/dispatch.hpp"',
+        "#include <pthread/qos.h>",
+        "namespace ops {",
+        "int read_cfg(const ParseCfg& c, int tag) { return c.first_opt + tag; }",
+        "int read_cfg(const ParseCfg& c) { return c.second_opt; }",
+        "int dispatch_free(int x, bool opt) { return opt ? x * 2 : x; }",
+        "int unused_free(int x) { return x - 1; }",
+        "int Driver::dispatch_method(int x) const { return x + 7; }",
+        "int Driver::dead_driver_method(int x) const { return x + 9; }",
+        "} // namespace ops",
+      ].join("\n"),
+      "src/shaders/gdn_ops.metalh": [
+        "#pragma once",
+        "struct MetalSmem {",
+        "  atomic_uint hist[8];",
+        "  float never_read_smem[4];",
+        "};",
+        "static inline float softplus_helper(float x) {",
+        "  return metal::precise::log(1.0f + precise::exp(x));",
+        "}",
+        "inline float dead_metal_helper(float x) { return x * 0.5f; }",
+        "inline float eval_gdn(threadgroup MetalSmem& sm, float x, uint idx) {",
+        "  uint h = atomic_load_explicit(&sm.hist[idx], memory_order_relaxed);",
+        "  float4 v = float4(x, float(h), 0.0f, 1.0f);",
+        "  float g = softplus_helper(v.x + v.y);",
+        "  return fma(g, 2.0f, 1.0f);",
+        "}",
+      ].join("\n"),
+      "src/shaders/kernel.metal": [
+        "#include <metal_stdlib>",
+        "using namespace metal;",
+        '#include "shaders/gdn_ops.metalh"',
+        "kernel void gdn_main(device float* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) {",
+        "  threadgroup MetalSmem sm;",
+        "  out[tid] = eval_gdn(sm, float(tid), tid & 7u);",
+        "}",
+      ].join("\n"),
+      "src/app/main.cpp": [
+        "#include <pthread/qos.h>",
+        '#include "core/dispatch.hpp"',
+        "int main() {",
+        "  ParseCfg cfg{1, 2, 3};",
+        "  TileBuf tb{};",
+        "  DotView dv{1.5f, 0u, 0u};",
+        "  ops::Driver drv;",
+        "  int a = ops::read_cfg(cfg, 1) + ops::read_cfg(cfg);",
+        "  float b = ops::run_template_kernel(tb, dv, a);",
+        "  int c = ops::kOpsTable.free_fn(a, true) + (drv.*ops::kOpsTable.meth_fn)(a);",
+        '  const char* kname = "gdn_main"; (void)kname;',
+        "  return int(b) + c;",
+        "}",
+      ].join("\n"),
+    });
+
+    const contract = {
+      schema_version: 2,
+      languages: ["cpp"],
+      scan_roots: ["src"],
+      entry_doors: ["src/app/main.cpp", "src/shaders/kernel.metal"],
+      layers: [
+        { id: "L0_Models", rank: 0, globs: ["src/models/**"], allow: [] },
+        { id: "L1_Core", rank: 1, globs: ["src/core/**"], allow: ["L0_Models"] },
+        { id: "L1_Shaders", rank: 1, globs: ["src/shaders/**"], allow: ["L0_Models"] },
+        { id: "L2_App", rank: 2, globs: ["src/app/**"], allow: ["L0_Models", "L1_Core", "L1_Shaders"] },
+      ],
+      data_boundaries: {
+        forbid_write_only_fields_layers: ["L0_Models", "L1_Shaders"],
+      },
+      hygiene: {
+        strict_entry_doors: true,
+        forbid_unused_exports_layers: ["L1_Core", "L1_Shaders"],
+        forbid_unused_methods_layers: ["L0_Models", "L1_Core"],
+        forbid_dead_default_flags_layers: ["L1_Core"],
+      },
+    };
+
+    const res = evaluateContract(tmp, contract, { useCache: false });
+    const byRule = (r: string) => res.violations.filter((v) => v.rule === r).map((v) => v.detail);
+
+    // 1. Overloaded functions preserve BOTH overloads' field reads; truly dead field still caught
+    assert.ok(!byRule("write_only_field").some((d) => d.includes("first_opt") || d.includes("second_opt")), JSON.stringify(byRule("write_only_field")));
+    assert.ok(byRule("write_only_field").some((d) => d.includes("dead_opt_field")), JSON.stringify(byRule("write_only_field")));
+
+    // 2. Dependent MemberRefExpr + flattened anonymous union leaf names match reads; ABI padding skipped; dead slot caught
+    assert.ok(!byRule("write_only_field").some((d) => d.includes("TileBuf.u.q") || d.includes("TileBuf.u.k") || d.includes("pad0") || d.includes("reserved2")), JSON.stringify(byRule("write_only_field")));
+    assert.ok(byRule("write_only_field").some((d) => d.includes("TileBuf.u.dead_slot")), JSON.stringify(byRule("write_only_field")));
+
+    // 3. Dependent template method call `view.dot_blk(...)` and static `View::static_dot(...)` mark methods live; dead method caught
+    assert.ok(!byRule("unused_method").some((d) => d.includes("DotView.dot_blk") || d.includes("DotView.static_dot")), JSON.stringify(byRule("unused_method")));
+    assert.ok(byRule("unused_method").some((d) => d.includes("DotView.unused_dot")), JSON.stringify(byRule("unused_method")));
+
+    // 4. Explicit template-argument calls `stage_tile<4>` & `ops::scale_tile<2>` resolve cleanly
+    assert.ok(!byRule("unused_export").some((d) => d.includes("stage_tile") || d.includes("scale_tile")), JSON.stringify(byRule("unused_export")));
+    assert.ok(byRule("unused_export").some((d) => d.includes("unused_free")), JSON.stringify(byRule("unused_export")));
+
+    // 5. constexpr dispatch table marks free & member function pointers live without fabricating dead_default_flag
+    assert.ok(!byRule("unused_export").some((d) => d.includes("dispatch_free")), JSON.stringify(byRule("unused_export")));
+    assert.ok(!byRule("unused_method").some((d) => d.includes("Driver.dispatch_method")), JSON.stringify(byRule("unused_method")));
+    assert.ok(byRule("unused_method").some((d) => d.includes("Driver.dead_driver_method")), JSON.stringify(byRule("unused_method")));
+    assert.ok(!byRule("dead_default_flag").some((d) => d.includes("dispatch_free")), JSON.stringify(byRule("dead_default_flag")));
+
+    // 6. Standalone .metalh parses MSL §6 `precise::exp`, `atomic_load_explicit`, `float4(...)` cleanly
+    assert.ok(!byRule("write_only_field").some((d) => d.includes("MetalSmem.hist")), JSON.stringify(byRule("write_only_field")));
+    assert.ok(byRule("write_only_field").some((d) => d.includes("MetalSmem.never_read_smem")), JSON.stringify(byRule("write_only_field")));
+    assert.ok(!byRule("unused_export").some((d) => d.includes("softplus_helper") || d.includes("eval_gdn")), JSON.stringify(byRule("unused_export")));
+    assert.ok(byRule("unused_export").some((d) => d.includes("dead_metal_helper")), JSON.stringify(byRule("unused_export")));
+
+    // 7. <pthread/qos.h> across 4 files / 2 layers emits zero scattered_external_import advisory
+    const advs = (res.advisories ?? []).filter((a) => a.kind === "scattered_external_import").map((a) => a.detail);
+    assert.ok(!advs.some((d) => d.includes("'pthread'")), JSON.stringify(advs));
+
+    // 8. Anonymous nested structs/unions do not leak `(unnamed ... at /abs/path)` pseudo-types into GraphIR
+    const g = buildRepoGraph(tmp, contract, { useCache: false });
+    const badAnonTypes = Object.values(g.files).flatMap((f) => f.types.map((t) => t.name)).filter((n) => n.includes("(unnamed ") || n.includes("(anonymous "));
+    assert.deepEqual(badAnonTypes, []);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

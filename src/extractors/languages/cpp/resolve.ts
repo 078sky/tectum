@@ -188,6 +188,14 @@ function resolveAllCalls(
     }
     if (rc.callKind === "free" || rc.callKind === "scoped") {
       if (rc.fromOwner) { const sib = pickReach(methodsByOwner.get(rc.fromOwner)?.get(rc.leaf), reach); if (sib) return sib; }
+      if (rc.callKind === "scoped" && rc.callee.includes("::")) {
+        const ownerPart = rc.callee.slice(0, rc.callee.lastIndexOf("::"));
+        const ownerHit = pickReach(
+          methodsByOwner.get(ownerPart)?.get(rc.leaf) ?? methodsByOwner.get(ownerPart.split("::").pop()!)?.get(rc.leaf),
+          reach,
+        );
+        if (ownerHit) return ownerHit;
+      }
       return pickReach(freeByQual.get(rc.callee) ?? freeBySimple.get(rc.leaf), reach);
     }
     return null;
@@ -221,7 +229,7 @@ function resolveAllCalls(
         line: rc.line, inLoop: rc.inLoop, isAsync: rc.isAsync, argTypes,
         returnType: target.returnType, effects: [...new Set([...rc.effects, ...target.effects])].sort(),
       });
-      if (target.owner === null) {
+      if (target.owner === null && !rc.isRef) {
         const targetSigs = files[target.file]?.fnSigs;
         const sigKey = targetSigs && Object.hasOwn(targetSigs, target.simpleName) ? target.simpleName : target.name;
         if (targetSigs && Object.hasOwn(targetSigs, sigKey) && targetSigs[sigKey]?.boolDefaultFalseParams?.length) {

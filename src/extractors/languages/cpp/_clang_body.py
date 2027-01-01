@@ -38,6 +38,7 @@ from _clang_ffi import (
     CK_OBJC_MESSAGE_EXPR,
     CK_OBJC_SELF_EXPR,
     CK_OBJC_STRING_LITERAL,
+    CK_OVERLOADED_DECL_REF,
     CK_PAREN_EXPR,
     CK_RETURN_STMT,
     CK_STRING_LITERAL,
@@ -70,9 +71,11 @@ from _clang_hygiene import (
     find_first_kind,
     find_forwarded_param,
     is_lhs_member_assign,
+    member_ref_name,
     objc_selector_from_tokens,
     prescan_body_flows,
     qualified_parent_chain,
+    strip_template_arg_tokens,
     unary_op_is_mut,
 )
 from _clang_strip import (
@@ -155,7 +158,7 @@ def _extract_call_details(
             mref = find_first_kind(api, fn_expr, CK_MEMBER_REF_EXPR)
             if mref is not None:
                 call_kind = "member"
-                leaf = leaf or api.cursor_spelling(mref)
+                leaf = leaf or member_ref_name(api, tu, mref)
                 mkids = api.children(mref)
                 if mkids:
                     receiver = api.cursor_spelling(mkids[0])
@@ -163,7 +166,7 @@ def _extract_call_details(
                 if not callee:
                     callee = f"{receiver}.{leaf}" if receiver else leaf
             else:
-                dref = find_first_kind(api, fn_expr, CK_DECL_REF_EXPR)
+                dref = find_first_kind(api, fn_expr, CK_DECL_REF_EXPR) or find_first_kind(api, fn_expr, CK_OVERLOADED_DECL_REF)
                 if dref is not None:
                     dleaf = api.cursor_spelling(dref)
                     if not leaf:
@@ -180,7 +183,7 @@ def _extract_call_details(
         if is_global and leaf:
             callee = f"::{leaf}"
         if not leaf and "(" in toks:
-            head = [t for t in toks[:toks.index("(")] if t not in ("(", ")", "void")]
+            head = strip_template_arg_tokens([t for t in toks[:toks.index("(")] if t not in ("(", ")", "void")])
             if head:
                 joined = "".join(head)
                 callee = callee or joined
@@ -294,7 +297,7 @@ class _BodyWalker:
                 s_args = [self.api.lib.clang_Cursor_getArgument(node, i) for i in range(nargs)] if nargs > 0 else self.api.children(node)[1:]
                 for acur in s_args:
                     self._record_serialized_arg_types(acur)
-            if rc["callKind"] in ("member", "objc"):
+            if rc["callKind"] in ("member", "objc") or (rc["callKind"] == "scoped" and not rc["targetUsr"] and not rc["targetName"]):
                 self.member_refs.add(leaf)
                 if is_objc and "." in rc["callee"]:
                     self.member_refs.add(rc["callee"].split(".", 1)[1])
@@ -395,7 +398,7 @@ class _BodyWalker:
                 "fromFn": self.fn_name, "fromOwner": self.owner_type, "callKind": "member" if t_owner else "free",
                 "callee": t_name or leaf, "leaf": leaf, "receiver": "", "receiverType": "",
                 "targetUsr": self.api.cursor_usr(ref), "targetFile": "", "targetOwner": t_owner, "targetName": t_name,
-                "inSystemHeader": False, "argCount": 0, "line": sl, "inLoop": next_loop > 0, "isAsync": False, "effects": [],
+                "inSystemHeader": False, "argCount": 0, "line": sl, "inLoop": next_loop > 0, "isAsync": False, "effects": [], "isRef": True,
             })
             if t_owner and leaf:
                 self.member_refs.add(leaf)
@@ -503,12 +506,12 @@ class _BodyWalker:
         elif k == CK_DECL_REF_EXPR:
             self._handle_decl_ref(node, next_loop, write_ctx, in_callee)
         elif k == CK_MEMBER_REF_EXPR:
-            mname = self.api.cursor_spelling(node)
+            mname = member_ref_name(self.api, self.tu, node)
             if mname and write_ctx != "assign":
                 self.member_refs.add(mname)
             for ch in self.api.children(node):
                 if ch.kind == CK_MEMBER_REF_EXPR:
-                    sub_nm = self.api.cursor_spelling(ch)
+                    sub_nm = member_ref_name(self.api, self.tu, ch)
                     if sub_nm:
                         self.member_refs.add(sub_nm)
                 if ch.kind not in (CK_CXX_THIS_EXPR, CK_OBJC_SELF_EXPR):

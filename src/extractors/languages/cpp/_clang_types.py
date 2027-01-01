@@ -92,6 +92,10 @@ def _is_method_deleted(api: LibClangAPI, tu: ctypes.c_void_p, cur: CXCursor) -> 
     return len(toks) >= 2 and toks[-2] == "=" and toks[-1] == "delete"
 
 
+def _is_anon_spelling(sp: str) -> bool:
+    return not sp or sp.startswith(("(unnamed ", "(anonymous "))
+
+
 def _flatten_anon_fields(
     api: LibClangAPI,
     tu: ctypes.c_void_p,
@@ -106,7 +110,7 @@ def _flatten_anon_fields(
     added = 0
     anon_map: dict[int, CXCursor] = {}
     for ch in api.children(rec):
-        if ch.kind in (CK_STRUCT_DECL, CK_UNION_DECL) and not api.cursor_spelling(ch):
+        if ch.kind in (CK_STRUCT_DECL, CK_UNION_DECL) and _is_anon_spelling(api.cursor_spelling(ch)):
             anon_map[ch.data[0]] = ch
         elif ch.kind == CK_FIELD_DECL:
             fname = api.cursor_spelling(ch)
@@ -137,7 +141,7 @@ def extract_record(collector: Any, cur: CXCursor, in_anon_ns: bool, in_record: b
     if not api.lib.clang_isCursorDefinition(cur):
         return
     simple = api.cursor_spelling(cur)
-    if not simple:
+    if _is_anon_spelling(simple):
         return
     owner_q, qname_dot = qualified_parent_chain(api, cur)
     full_name = f"{owner_q}::{simple}" if owner_q else qname_dot
@@ -166,7 +170,7 @@ def extract_record(collector: Any, cur: CXCursor, in_anon_ns: bool, in_record: b
             bclean = re.sub(r"^(?:class|struct|union|public|private|protected|virtual)\s+", "", api.cursor_spelling(ch)).strip()
             if bclean:
                 bases.append(bclean)
-        elif ck in (CK_STRUCT_DECL, CK_UNION_DECL) and not api.cursor_spelling(ch):
+        elif ck in (CK_STRUCT_DECL, CK_UNION_DECL) and _is_anon_spelling(api.cursor_spelling(ch)):
             anon_records[ch.data[0]] = ch
         elif ck in (CK_STRUCT_DECL, CK_CLASS_DECL, CK_UNION_DECL, CK_CLASS_TEMPLATE, CK_ENUM_DECL, CK_TYPE_ALIAS_DECL, CK_TYPEDEF_DECL):
             collector.visit_decl(ch, in_anon_ns, False, True)
@@ -234,7 +238,7 @@ def extract_enum_or_concept(collector: Any, cur: CXCursor, kind_label: str, in_a
     if kind_label == "enum" and not api.lib.clang_isCursorDefinition(cur):
         return
     simple = api.cursor_spelling(cur)
-    if not simple:
+    if _is_anon_spelling(simple):
         return
     owner_q, qname_dot = qualified_parent_chain(api, cur)
     full_name = f"{owner_q}::{simple}" if owner_q else qname_dot

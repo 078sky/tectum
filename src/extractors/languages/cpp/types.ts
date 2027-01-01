@@ -39,6 +39,7 @@ export interface ClangRawCall {
   readonly stringArgs?: readonly string[];
   readonly argParamMap?: readonly [number, number][];
   readonly falsePosIndices?: readonly number[];
+  readonly isRef?: boolean;
 }
 
 interface ClangRawShaderRef {
