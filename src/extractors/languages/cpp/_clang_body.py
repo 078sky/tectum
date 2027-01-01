@@ -50,6 +50,7 @@ from _clang_ffi import (
     CK_UNION_DECL,
     CK_VAR_DECL,
     CK_WHILE_STMT,
+    CXTYPE_POINTER,
     TOK_COMMENT,
     TOK_KEYWORD,
     TOK_LITERAL,
@@ -91,6 +92,7 @@ RMW_ATOMIC_METHODS = frozenset({
     "fetch_add", "fetch_sub", "fetch_or", "fetch_and", "fetch_xor",
     "exchange", "compare_exchange_weak", "compare_exchange_strong",
 })
+ELEMENT_ACCESS_OPERATORS = frozenset({"operator[]", "operator*", "operator->"})
 SERIALIZER_CALLS = frozenset({
     "memcpy", "memmove", "memcmp", "setBytes", "write", "pwrite", "fwrite",
     "send", "sendto", "to_json", "serialize", "bit_cast",
@@ -276,7 +278,7 @@ class _BodyWalker:
             self.seen_state.add(k)
             self.state_refs.append({"fn": self.fn_name, "name": name, "usr": usr, "line": line, "mode": mode})
 
-    def _handle_call(self, node: CXCursor, nest: int, loop: int, in_ret: bool, lhs_mem: bool, assign_var: str | None) -> None:
+    def _handle_call(self, node: CXCursor, nest: int, loop: int, in_ret: bool, lhs_mem: bool, assign_var: str | None, write_ctx: str = "read") -> None:
         is_objc = node.kind == CK_OBJC_MESSAGE_EXPR
         in_loop = loop > 0
         rc, leaf, eff, sargs, apmap = _extract_call_details(
@@ -329,13 +331,21 @@ class _BodyWalker:
         ref_m = self.api.lib.clang_getCursorReferenced(node)
         is_mut_op = leaf in MUT_OPERATORS
         is_rmw = leaf in RMW_ATOMIC_METHODS or is_mut_op
-        if ref_m.kind == CK_CXX_METHOD:
+        is_elem_access = leaf in ELEMENT_ACCESS_OPERATORS
+        if is_elem_access:
+            method_mutates = False
+        elif ref_m.kind == CK_CXX_METHOD:
             method_mutates = not bool(self.api.lib.clang_CXXMethod_isConst(ref_m))
         else:
             method_mutates = leaf in MUT_METHODS_FALLBACK
         kids = self.api.children(node)
         for idx_k, ch in enumerate(kids):
-            ctx = ("rmw" if is_rmw else "assign") if ((is_rmw or method_mutates) and idx_k == 0) else "read"
+            if idx_k == 0 and is_elem_access:
+                ctx = write_ctx
+            elif idx_k == 0 and (is_rmw or method_mutates):
+                ctx = "rmw" if is_rmw else "assign"
+            else:
+                ctx = "read"
             self.walk(ch, node, nest, loop, False, False, None, ctx, in_callee=(idx_k == 0 and not is_objc))
 
     def _record_serialized_arg_types(self, node: CXCursor) -> None:
@@ -477,12 +487,20 @@ class _BodyWalker:
         elif k == CK_ARRAY_SUBSCRIPT_EXPR:
             kids = self.api.children(node)
             if kids:
-                self.walk(kids[0], node, next_nest, next_loop, False, False, None, write_ctx)
+                base_inner = kids[0]
+                while base_inner.kind in (CK_UNEXPOSED_EXPR, CK_PAREN_EXPR):
+                    bkids = self.api.children(base_inner)
+                    if not bkids:
+                        break
+                    base_inner = bkids[0]
+                base_ty = self.api.lib.clang_getCanonicalType(self.api.lib.clang_getCursorType(base_inner))
+                base_ctx = "read" if base_ty.kind == CXTYPE_POINTER else write_ctx
+                self.walk(kids[0], node, next_nest, next_loop, False, False, None, base_ctx)
                 for ch in kids[1:]:
                     self.walk(ch, node, next_nest, next_loop, False, False, None, "read")
                 return
         elif k in (CK_CALL_EXPR, CK_OBJC_MESSAGE_EXPR):
-            self._handle_call(node, next_nest, next_loop, in_ret, lhs_mem, assign_var)
+            self._handle_call(node, next_nest, next_loop, in_ret, lhs_mem, assign_var, write_ctx)
             return
         elif k in (CK_UNEXPOSED_EXPR, CK_PAREN_EXPR):
             ukids = self.api.children(node)
@@ -510,12 +528,20 @@ class _BodyWalker:
             if mname and write_ctx != "assign":
                 self.member_refs.add(mname)
             for ch in self.api.children(node):
-                if ch.kind == CK_MEMBER_REF_EXPR:
-                    sub_nm = member_ref_name(self.api, self.tu, ch)
+                inner = ch
+                while inner.kind in (CK_UNEXPOSED_EXPR, CK_PAREN_EXPR):
+                    ikids = self.api.children(inner)
+                    if not ikids:
+                        break
+                    inner = ikids[0]
+                if inner.kind == CK_MEMBER_REF_EXPR:
+                    sub_nm = member_ref_name(self.api, self.tu, inner)
                     if sub_nm:
                         self.member_refs.add(sub_nm)
                 if ch.kind not in (CK_CXX_THIS_EXPR, CK_OBJC_SELF_EXPR):
-                    self.walk(ch, node, next_nest, next_loop, False, False, None, write_ctx, in_callee=in_callee)
+                    ch_ty = self.api.lib.clang_getCanonicalType(self.api.lib.clang_getCursorType(ch))
+                    ch_ctx = "read" if (ch_ty.kind == CXTYPE_POINTER or inner.kind == CK_MEMBER_REF_EXPR) else write_ctx
+                    self.walk(ch, node, next_nest, next_loop, False, False, None, ch_ctx, in_callee=in_callee)
             return
 
         for ch in self.api.children(node):

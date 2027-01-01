@@ -105,6 +105,9 @@ CK_TYPE_ALIAS_TEMPLATE = 601
 CK_CONCEPT_DECL = 604
 CK_TRANSLATION_UNIT = 350
 
+# Official LLVM CXTypeKind values needed for pointer/array access semantics.
+CXTYPE_POINTER = 101
+
 # CXTokenKind
 TOK_PUNCT = 0
 TOK_KEYWORD = 1

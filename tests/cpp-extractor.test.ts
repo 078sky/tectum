@@ -2617,3 +2617,74 @@ test("C++ out-of-line private/protected methods and private PIMPL Impl methods r
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("C++ write_only_field treats pointer subscript/arrow deref and RHS operator[] as reads while catching truly write-only fields", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tectum-cpp-ptr-op-read-"));
+  try {
+    writeFiles(tmp, {
+      "src/core/buf.hpp": [
+        "#pragma once",
+        "struct RingArr {",
+        "  int data[8];",
+        "  int& operator[](int i) { return data[i]; }",
+        "};",
+        "struct Rec { int status; int dead_status; };",
+        "struct BufferSink {",
+        "  int* out_ptr;",
+        "  Rec* target_rec;",
+        "  RingArr ring_read;",
+        "  RingArr ring_write_only;",
+        "  int arr_write_only[8];",
+        "  int dead_scalar;",
+        "  void run(int i) {",
+        "    int v = ring_read[i];",
+        "    ring_write_only[i] = v;",
+        "    arr_write_only[i] = v;",
+        "    out_ptr[i] = v;",
+        "    target_rec->status = v;",
+        "    dead_scalar = v;",
+        "  }",
+        "};",
+      ].join("\n"),
+      "src/app/main.cpp": [
+        '#include "core/buf.hpp"',
+        "int main() {",
+        "  int buf[8] = {};",
+        "  Rec r{0, 0};",
+        "  BufferSink s{buf, &r, {}, {}, {}, 0};",
+        "  s.run(0);",
+        "  return r.status;",
+        "}",
+      ].join("\n"),
+    });
+
+    const contract = {
+      schema_version: 2,
+      languages: ["cpp"],
+      scan_roots: ["src"],
+      entry_doors: ["src/app/main.cpp"],
+      layers: [
+        { id: "L0_Core", rank: 0, globs: ["src/core/**"], allow: [] },
+        { id: "L1_App", rank: 1, globs: ["src/app/**"], allow: ["L0_Core"] },
+      ],
+      data_boundaries: {
+        forbid_write_only_fields_layers: ["L0_Core"],
+      },
+      hygiene: { strict_entry_doors: true },
+    };
+
+    const res = evaluateContract(tmp, contract, { useCache: false });
+    const wof = res.violations.filter((v) => v.rule === "write_only_field").map((v) => v.detail);
+    // Pointer subscript (out_ptr[i]=v), arrow deref (target_rec->status=v), and RHS operator[] (ring_read[i]) ARE reads!
+    assert.ok(!wof.some((d) => d.includes("BufferSink.out_ptr")), JSON.stringify(wof));
+    assert.ok(!wof.some((d) => d.includes("BufferSink.target_rec")), JSON.stringify(wof));
+    assert.ok(!wof.some((d) => d.includes("BufferSink.ring_read")), JSON.stringify(wof));
+    // Truly write-only fields (LHS-only operator[], value-array subscript, scalar) MUST STILL be caught!
+    assert.ok(wof.some((d) => d.includes("BufferSink.ring_write_only")), JSON.stringify(wof));
+    assert.ok(wof.some((d) => d.includes("BufferSink.arr_write_only")), JSON.stringify(wof));
+    assert.ok(wof.some((d) => d.includes("BufferSink.dead_scalar")), JSON.stringify(wof));
+    assert.ok(wof.some((d) => d.includes("Rec.dead_status")), JSON.stringify(wof));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
