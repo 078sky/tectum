@@ -54,12 +54,14 @@ from _clang_ffi import (
 from _clang_hygiene import member_ref_name, qualified_parent_chain
 from _clang_strip import PERSONAL_PATH_RE, decode_c_string_literal, is_string_literal_token
 from _clang_types import (
+    access_from_cx,
     clean_doc,
     extract_enum_or_concept,
     extract_objc_impl,
     extract_objc_interface,
     extract_record,
     format_clang_type,
+    record_is_non_public,
 )
 
 CONST_NAME_RE = re.compile(r"^(?:[A-Z][A-Z0-9_]{2,}|k[A-Z][A-Za-z0-9_]{3,})$")
@@ -489,11 +491,24 @@ class DeclCollector:
         sig = f"({sig_params}) -> {ret_ty}" if ret_ty else f"({sig_params})"
 
         sc = int(self.api.lib.clang_Cursor_getStorageClass(cur))
-        acc = explicit_acc or ("private" if (in_anon_ns or (not is_method and sc == SC_STATIC)) else "public")
+        if explicit_acc is not None:
+            acc = explicit_acc
+        elif is_method and cur.kind in (CK_CXX_METHOD, CK_CXX_CONSTRUCTOR, CK_CXX_DESTRUCTOR, CK_CXX_CONVERSION, CK_FUNCTION_TEMPLATE):
+            acc = access_from_cx(
+                int(self.api.lib.clang_getCXXAccessSpecifier(cur)),
+                "private" if in_anon_ns else "public",
+            )
+        else:
+            acc = "private" if (in_anon_ns or (not is_method and sc == SC_STATIC)) else "public"
+        owner_public = not in_anon_ns
+        if is_method and owner_public:
+            sem_parent = self.api.lib.clang_getCursorSemanticParent(cur)
+            if record_is_non_public(self.api, sem_parent, False):
+                owner_public = False
         stage = _metal_stage_from_cursor(self.api, cur) if self.is_metal else None
         if stage:
             self._register_shader(name, stage, sl)
-        if acc == "public":
+        if acc == "public" and owner_public:
             self.public_decls.append({"kind": "method" if is_method else "function", "name": fn_key_name, "sig": sig, "access": "public", "enclosingNonPublic": False, "line": sl})
         if not is_method and acc == "public" and bool_false_params and fn_key_name not in self.fn_sigs:
             self.fn_sigs[fn_key_name] = {"line": sl, "kwNames": [], "hasVarKw": False, "fixedReturnTupleLen": None, "boolDefaultFalseParams": bool_false_params}
@@ -541,7 +556,7 @@ class DeclCollector:
         fn_kind = "constructor" if cur.kind == CK_CXX_CONSTRUCTOR else ("destructor" if cur.kind == CK_CXX_DESTRUCTOR else ("method" if is_method else "function"))
         is_virtual = cur.kind == CK_CXX_METHOD and bool(self.api.lib.clang_CXXMethod_isVirtual(cur))
         fn_rec: dict[str, Any] = {
-            "name": name, "owner": owner, "ownerPublic": True, "topLevel": not is_method, "access": acc, "kind": fn_kind,
+            "name": name, "owner": owner, "ownerPublic": owner_public, "topLevel": not is_method, "access": acc, "kind": fn_kind,
             "sig": sig, "paramTypes": [pt for _, pt in params], "returnType": ret_ty,
             "doc": clean_doc(self.api.cx_str(self.api.lib.clang_Cursor_getRawCommentText(cur))),
             "line": sl, "endLine": el, "loc": max(1, el - sl + 1), "effectiveLoc": body["bodyLoc"],

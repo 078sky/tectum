@@ -92,6 +92,20 @@ def _is_method_deleted(api: LibClangAPI, tu: ctypes.c_void_p, cur: CXCursor) -> 
     return len(toks) >= 2 and toks[-2] == "=" and toks[-1] == "delete"
 
 
+def record_is_non_public(api: LibClangAPI, cur: CXCursor, in_anon_ns: bool) -> bool:
+    """Return True if a C++ record cursor (or any enclosing semantic parent record) is non-public."""
+    if in_anon_ns:
+        return True
+    node = cur
+    for _ in range(16):
+        if node.kind not in (CK_STRUCT_DECL, CK_CLASS_DECL, CK_UNION_DECL, CK_CLASS_TEMPLATE, CK_CLASS_TEMPLATE_PARTIAL):
+            break
+        if int(api.lib.clang_getCXXAccessSpecifier(node)) in (ACCESS_PRIVATE, ACCESS_PROTECTED):
+            return True
+        node = api.lib.clang_getCursorSemanticParent(node)
+    return False
+
+
 def _is_anon_spelling(sp: str) -> bool:
     return not sp or sp.startswith(("(unnamed ", "(anonymous "))
 
@@ -219,14 +233,24 @@ def extract_record(collector: Any, cur: CXCursor, in_anon_ns: bool, in_record: b
         collector.missing_ctx.append({"line": sl, "className": full_name, "resources": unmanaged})
 
     is_data = non_static_fields > 0 and (rec_kind == "struct" or not method_names)
-    acc = "private" if in_anon_ns else "public"
-    collector.types.append({
+    acc = "private" if record_is_non_public(api, cur, in_anon_ns) else "public"
+    template_usr = ""
+    if cur.kind == CK_CLASS_TEMPLATE:
+        template_usr = api.cursor_usr(cur)
+    elif hasattr(api.lib, "clang_getSpecializedCursorTemplate") and hasattr(api.lib, "clang_Cursor_isNull"):
+        spec_tmpl = api.lib.clang_getSpecializedCursorTemplate(cur)
+        if not api.lib.clang_Cursor_isNull(spec_tmpl):
+            template_usr = api.cursor_usr(spec_tmpl)
+    type_fact: dict[str, Any] = {
         "name": full_name, "simpleName": simple, "kind": rec_kind, "access": acc,
         "bases": bases, "isDataModel": is_data, "isFrozenModel": is_data and all_const_fields,
         "local": False, "topLevel": not in_record and owner_q is None,
         "doc": clean_doc(api.cx_str(api.lib.clang_Cursor_getRawCommentText(cur))),
         "line": sl, "endLine": el, "methodNames": method_names,
-    })
+    }
+    if template_usr:
+        type_fact["templateUsr"] = template_usr
+    collector.types.append(type_fact)
     if acc == "public":
         collector.public_decls.append({"kind": rec_kind, "name": full_name, "sig": f"{rec_kind} {full_name}", "access": "public", "enclosingNonPublic": False, "line": sl})
     collector.declared_symbols.add(full_name)

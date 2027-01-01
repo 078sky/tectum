@@ -241,6 +241,8 @@ def _bind_symbols(lib: ctypes.CDLL) -> None:
         ("clang_getCursorResultType", [CXCursor], CXType),
         ("clang_getCursorReferenced", [CXCursor], CXCursor),
         ("clang_getCanonicalCursor", [CXCursor], CXCursor),
+        ("clang_getSpecializedCursorTemplate", [CXCursor], CXCursor),
+        ("clang_Cursor_isNull", [CXCursor], c_i),
         ("clang_isCursorDefinition", [CXCursor], c_u),
         ("clang_getCursorSemanticParent", [CXCursor], CXCursor),
         ("clang_getCursorLexicalParent", [CXCursor], CXCursor),

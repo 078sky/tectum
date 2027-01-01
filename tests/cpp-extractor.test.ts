@@ -2442,3 +2442,178 @@ test("C++20/Metal AST precision: overloads, dispatch tables, dependent templates
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("C++ class template explicit and partial specializations of the same template are not type_duplicate", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tectum-cpp-tmpl-spec-"));
+  try {
+    writeFiles(tmp, {
+      "src/core/accum.hpp": [
+        "#pragma once",
+        "template <unsigned M> struct TileAccum;",
+        "template <> struct TileAccum<8u> {",
+        "  float sums[8];",
+        "  unsigned rows;",
+        "  unsigned cols;",
+        "  void zero() {}",
+        "  void init() {}",
+        "  void load() {}",
+        "  void accum() {}",
+        "  void store() {}",
+        "};",
+        "template <> struct TileAccum<16u> {",
+        "  float sums[16];",
+        "  unsigned rows;",
+        "  unsigned cols;",
+        "  void zero() {}",
+        "  void init() {}",
+        "  void load() {}",
+        "  void accum() {}",
+        "  void store() {}",
+        "};",
+        "template <typename T> struct CodecTraits {",
+        "  T value;",
+        "  int bits;",
+        "  int scale;",
+        "  void encode() {}",
+        "  void decode() {}",
+        "  void reset() {}",
+        "  void flush() {}",
+        "  void validate() {}",
+        "};",
+        "template <typename T> struct CodecTraits<T*> {",
+        "  T* value;",
+        "  int bits;",
+        "  int scale;",
+        "  void encode() {}",
+        "  void decode() {}",
+        "  void reset() {}",
+        "  void flush() {}",
+        "  void validate() {}",
+        "};",
+        "template <> struct CodecTraits<int> {",
+        "  int value;",
+        "  int bits;",
+        "  int scale;",
+        "  void encode() {}",
+        "  void decode() {}",
+        "  void reset() {}",
+        "  void flush() {}",
+        "  void validate() {}",
+        "};",
+        "// Distinct templates with identical structure MUST still be flagged as type_duplicate",
+        "template <typename T> struct DupTemplateA {",
+        "  T payload;",
+        "  int stride;",
+        "  int capacity;",
+        "  int offset;",
+        "};",
+        "template <typename T> struct DupTemplateB {",
+        "  T payload;",
+        "  int stride;",
+        "  int capacity;",
+        "  int offset;",
+        "};",
+      ].join("\n"),
+      // Cross-file explicit specialization of the same primary template MUST NOT flag type_duplicate
+      "src/core/accum_extra.hpp": [
+        "#pragma once",
+        '#include "accum.hpp"',
+        "template <> struct CodecTraits<float> {",
+        "  float value;",
+        "  int bits;",
+        "  int scale;",
+        "  void encode() {}",
+        "  void decode() {}",
+        "  void reset() {}",
+        "  void flush() {}",
+        "  void validate() {}",
+        "};",
+      ].join("\n"),
+    });
+
+    const contract = {
+      schema_version: 2,
+      languages: ["cpp"],
+      scan_roots: ["src"],
+      layers: [{ id: "L0_Core", rank: 0, globs: ["src/core/**"], allow: [] }],
+      dedup: { forbid_type_duplicates: true },
+    };
+
+    const res = evaluateContract(tmp, contract, { useCache: false });
+    const dups = res.violations.filter((v) => v.rule === "type_duplicate").map((v) => v.detail);
+    assert.ok(!dups.some((d) => d.includes("TileAccum")), JSON.stringify(dups));
+    assert.ok(!dups.some((d) => d.includes("CodecTraits")), JSON.stringify(dups));
+    assert.ok(dups.some((d) => d.includes("DupTemplateB") && d.includes("DupTemplateA")), JSON.stringify(dups));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("C++ out-of-line private/protected methods and private PIMPL Impl methods respect libclang access specifiers", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tectum-cpp-ool-access-"));
+  try {
+    writeFiles(tmp, {
+      "src/core/engine.hpp": [
+        "#pragma once",
+        "namespace core {",
+        "class Engine {",
+        "public:",
+        "  int run();",
+        "  int dead_public_method();",
+        "protected:",
+        "  int protected_hook();",
+        "private:",
+        "  int private_helper();",
+        "  struct Impl;",
+        "};",
+        "} // namespace core",
+      ].join("\n"),
+      "src/core/engine.cpp": [
+        '#include "engine.hpp"',
+        "namespace core {",
+        "struct Engine::Impl {",
+        "  int inline_pimpl_helper() { return 1; }",
+        "  int ool_pimpl_helper();",
+        "};",
+        "int Engine::Impl::ool_pimpl_helper() { return 2; }",
+        "int Engine::private_helper() { return 3; }",
+        "int Engine::protected_hook() { return 4; }",
+        "int Engine::run() { return 0; }",
+        "int Engine::dead_public_method() { return 99; }",
+        "} // namespace core",
+      ].join("\n"),
+      "src/app/main.cpp": [
+        '#include "core/engine.hpp"',
+        "int main() {",
+        "  core::Engine e;",
+        "  return e.run();",
+        "}",
+      ].join("\n"),
+    });
+
+    const contract = {
+      schema_version: 2,
+      languages: ["cpp"],
+      scan_roots: ["src"],
+      entry_doors: ["src/app/main.cpp"],
+      layers: [
+        { id: "L0_Core", rank: 0, globs: ["src/core/**"], allow: [] },
+        { id: "L1_App", rank: 1, globs: ["src/app/**"], allow: ["L0_Core"] },
+      ],
+      hygiene: {
+        strict_entry_doors: true,
+        forbid_unused_methods_layers: ["L0_Core"],
+      },
+    };
+
+    const res = evaluateContract(tmp, contract, { useCache: false });
+    const um = res.violations.filter((v) => v.rule === "unused_method").map((v) => v.detail);
+    assert.ok(!um.some((d) => d.includes("private_helper")), JSON.stringify(um));
+    assert.ok(!um.some((d) => d.includes("protected_hook")), JSON.stringify(um));
+    assert.ok(!um.some((d) => d.includes("inline_pimpl_helper")), JSON.stringify(um));
+    assert.ok(!um.some((d) => d.includes("ool_pimpl_helper")), JSON.stringify(um));
+    assert.ok(um.some((d) => d.includes("dead_public_method")), JSON.stringify(um));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -287,6 +287,7 @@ interface TypeEntry {
   readonly ownFields: Set<string>;
   readonly methods: Set<string>;
   readonly capabilities: readonly string[];
+  readonly templateUsr: string;
 }
 
 interface ProtoEntry {
@@ -432,7 +433,7 @@ function extractTypeEntries(files: Readonly<Record<string, FileInfo>>): {
         file: rel, layer: info.layer ?? "UNASSIGNED", access: t.access || "public", kind: t.kind, type: t.name,
         simpleName: simpleNm, line: t.line,
         bases: tbases, fields: fmap, literalTags: tmap, optFields: omap, ownFields: new Set(ownFmap.keys()),
-        methods, capabilities: caps,
+        methods, capabilities: caps, templateUsr: t.templateUsr ?? "",
       });
     }
   }
@@ -633,6 +634,7 @@ export function detectStructuralTypeDuplicates(
     const ea = entries[i]!;
     const eb = entries[j]!;
     if (ea.file === eb.file && ea.line === eb.line) continue;
+    if (ea.templateUsr && ea.templateUsr === eb.templateUsr) continue;
     if (setsIntersect(protoSets[i]!, protoSets[j]!) || eb.bases.has(ea.simpleName) || ea.bases.has(eb.simpleName)) continue;
     const hit = compareTypePair(ea, eb, ancSets[i]!, ancSets[j]!, pubMethodSets[i]!, pubMethodSets[j]!, dataCounts[i]!, dataCounts[j]!, minFields, minSimilarity, minTypeCompat, setsIntersect(methodProtoSets[i]!, methodProtoSets[j]!), membersBySimpleName);
     if (!hit) continue;

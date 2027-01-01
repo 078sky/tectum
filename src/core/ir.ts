@@ -53,6 +53,7 @@ export interface TypeFact {
   readonly line: number;
   readonly endLine: number;
   readonly methodNames: readonly string[];
+  readonly templateUsr?: string;
 }
 
 export interface StoredPropFact {
