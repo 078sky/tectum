@@ -426,3 +426,42 @@ def extract_dynamic_imports(
         if cur_fn is not None and not type_only:
             inline_imps.append({"line": n.lineno, "function": cur_fn, "module": spec})
     return imps, inline_imps
+
+
+_HTTP_DECS = frozenset({"get", "post", "put", "patch", "delete", "route", "api_route", "websocket"})
+_RPC_DECS = frozenset({"tool", "resource", "prompt"})
+_CLI_DECS = frozenset({"command", "group"})
+
+
+def collect_fn_doors(fn: ast.FunctionDef | ast.AsyncFunctionDef, rel_path: str, doors: list[dict[str, Any]]) -> None:
+    """Append API/RPC/CLI decorator entry doors from a Python function definition."""
+    el = getattr(fn, "end_lineno", fn.lineno) or fn.lineno
+    by_id: dict[str, dict[str, Any]] = {d["id"]: d for d in doors}
+    for d in fn.decorator_list:
+        dc = d.func if isinstance(d, ast.Call) else d
+        dname = dotted_name(dc).split(".")[-1]
+        route = d.args[0].value if isinstance(d, ast.Call) and d.args and isinstance(d.args[0], ast.Constant) and isinstance(d.args[0].value, str) else None
+        kind: str | None = None
+        rc: str | None = None
+        if dname in _HTTP_DECS:
+            kind = "api"
+            rc = f"{dname.upper()} {route}" if route else None
+        elif dname in _RPC_DECS:
+            kind = "rpc"
+            rc = route or f"{dname}:{fn.name}"
+        elif dname in _CLI_DECS:
+            kind = "cli"
+            rc = route
+        if kind is None:
+            continue
+        did = f"{kind}:{rel_path}:{fn.name}:{fn.lineno}"
+        prev = by_id.get(did)
+        if prev is not None:
+            if rc and rc not in str(prev.get("routeOrCommand") or ""):
+                prev["routeOrCommand"] = f"{prev['routeOrCommand']}, {rc}" if prev.get("routeOrCommand") else rc
+            continue
+        door: dict[str, Any] = {"id": did, "kind": kind, "file": rel_path, "symbol": fn.name, "line": fn.lineno, "endLine": el}
+        if rc:
+            door["routeOrCommand"] = rc
+        doors.append(door)
+        by_id[did] = door

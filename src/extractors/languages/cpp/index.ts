@@ -36,7 +36,7 @@ const BRIDGE_SCRIPT =
   BRIDGE_CANDIDATES[0]!;
 
 const BRIDGE_HASH = computeBridgeDirHash(BRIDGE_SCRIPT);
-const CPP_CACHE_DIR = ".tectum/.cache/cpp_ast_v2";
+const CPP_CACHE_DIR = ".tectum/.cache/cpp_ast_v3";
 const CPP_BATCH_CHUNK = 500;
 
 let cachedPyBin: string | null = null;
@@ -120,6 +120,10 @@ function toParsedFile(relPath: string, raw: Record<string, unknown>): ClangParse
     missingCtxManagers: (raw.missingCtxManagers as FileInfo["missingCtxManagers"]) ?? [],
     doors: (raw.doors as FileInfo["doors"]) ?? [],
     localStates: cleanStates,
+    fnSigs: (raw.fnSigs as FileInfo["fnSigs"]) ?? {},
+    ...(isPlainObject(raw.fnMemberRefs) && Object.keys(raw.fnMemberRefs).length > 0 ? { fnMemberRefs: raw.fnMemberRefs as FileInfo["fnMemberRefs"] } : {}),
+    ...(isPlainObject(raw.fnTypeRefs) && Object.keys(raw.fnTypeRefs).length > 0 ? { fnTypeRefs: raw.fnTypeRefs as FileInfo["fnTypeRefs"] } : {}),
+    ...(Array.isArray(raw.serializerScopes) && raw.serializerScopes.length > 0 ? { serializerScopes: raw.serializerScopes as FileInfo["serializerScopes"] } : {}),
   };
   if (typeof raw.stripped !== "string") delete (info as { stripped?: string }).stripped;
 

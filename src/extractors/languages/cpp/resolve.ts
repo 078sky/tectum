@@ -8,10 +8,12 @@ import { isTestFilePath, matchGlob } from "../../../core/glob.ts";
 import { cmpStr } from "../../../core/graph.ts";
 import type {
   CallEdge,
+  CallSiteFact,
   DependencyEdge,
   DoorNode,
   EffectTag,
   FileInfo,
+  FnSigFact,
   JsonObject,
   PrivateImportFact,
   StateAccess,
@@ -94,9 +96,33 @@ function propagateTransitiveEffects(
   }
 }
 
+function propagateHeaderFnSigs(
+  files: Record<string, FileInfo>,
+  headerToImpls: ReadonlyMap<string, ReadonlySet<string>>,
+): void {
+  for (const [hdrRel, impls] of headerToImpls) {
+    const hdrSigs = files[hdrRel]?.fnSigs;
+    if (!hdrSigs || Object.keys(hdrSigs).length === 0) continue;
+    for (const implRel of impls) {
+      const implInfo = files[implRel];
+      if (!implInfo) continue;
+      let merged: Record<string, FnSigFact> | null = null;
+      for (const fn of implInfo.functions) {
+        if (!fn.topLevel || fn.owner !== null || fn.access !== "public") continue;
+        if (Object.hasOwn(implInfo.fnSigs, fn.name)) continue;
+        const hSig = Object.hasOwn(hdrSigs, fn.name) ? hdrSigs[fn.name] : undefined;
+        if (!hSig?.boolDefaultFalseParams?.length) continue;
+        if (!merged) merged = { ...implInfo.fnSigs };
+        merged[fn.name] = { ...hSig, line: fn.line };
+      }
+      if (merged) files[implRel] = { ...implInfo, fnSigs: merged };
+    }
+  }
+}
+
 function resolveAllCalls(
   relList: readonly string[],
-  files: Readonly<Record<string, FileInfo>>,
+  files: Record<string, FileInfo>,
   parsedByRel: ReadonlyMap<string, ClangParsedFile>,
   directDeps: ReadonlyMap<string, ReadonlySet<string>>,
   addSymUse: (targetFile: string, sym: string, callerFile: string) => void,
@@ -139,6 +165,7 @@ function resolveAllCalls(
   }
 
   const headerToImpls = buildHeaderToImpls(parsedByRel, directDeps);
+  propagateHeaderFnSigs(files, headerToImpls);
   const reachableByFile = new Map<string, Set<string>>();
   const pickReach = (cands: readonly FnDef[] | undefined, reach: ReadonlySet<string>): FnDef | null =>
     cands?.find((c) => reach.has(c.file)) ?? null;
@@ -180,6 +207,7 @@ function resolveAllCalls(
     reachableByFile.set(rel, reach);
 
     const seenCall = new Set<string>();
+    const resolvedCallSites: CallSiteFact[] = [];
     for (const rc of parsedByRel.get(rel)!.rawCalls) {
       const target = resolveCall(rc, reach);
       if (!target || (target.file === rel && target.name === rc.fromFn)) continue;
@@ -193,6 +221,26 @@ function resolveAllCalls(
         line: rc.line, inLoop: rc.inLoop, isAsync: rc.isAsync, argTypes,
         returnType: target.returnType, effects: [...new Set([...rc.effects, ...target.effects])].sort(),
       });
+      if (target.owner === null) {
+        const targetSigs = files[target.file]?.fnSigs;
+        const sigKey = targetSigs && Object.hasOwn(targetSigs, target.simpleName) ? target.simpleName : target.name;
+        if (targetSigs && Object.hasOwn(targetSigs, sigKey) && targetSigs[sigKey]?.boolDefaultFalseParams?.length) {
+          resolvedCallSites.push({
+            line: rc.line,
+            module: target.file,
+            name: sigKey,
+            kwArgs: [],
+            unpackLen: null,
+            inFn: true,
+            scope: rc.fromFn,
+            posArgCount: rc.argCount,
+            ...(rc.falsePosIndices && rc.falsePosIndices.length > 0 ? { falsePosIndices: rc.falsePosIndices } : {}),
+          });
+        }
+      }
+    }
+    if (resolvedCallSites.length > 0) {
+      files[rel] = { ...files[rel]!, callSites: [...files[rel]!.callSites, ...resolvedCallSites] };
     }
   }
 
@@ -434,18 +482,29 @@ export function assembleCppBatch(
   for (const rel of relList) {
     const parsed = parsedByRel.get(rel)!;
     const privs: PrivateImportFact[] = [...parsed.info.privateImports];
+    const internalSpecs = new Set<string>(parsed.info.internalImportSpecs ?? []);
     for (const inc of parsed.includes) {
       const dst = resolveIncludeTarget(repoReal, rel, inc.raw, inc.angled, inc.resolvedAbs, relSet, compileCtx.includeDirsRel, byBasename);
       if (!dst) continue;
+      internalSpecs.add(inc.raw);
       addEdge(rel, dst, path.posix.basename(dst), true);
       const priv = detectPrivateHeaderImport(rel, dst, inc.line);
       if (priv) privs.push(priv);
     }
-    if (privs.length > parsed.info.privateImports.length) files[rel] = { ...files[rel]!, privateImports: privs };
     const primaryMod = (parsed.info.module ?? "").split(":")[0] ?? "";
     for (const mi of parsed.moduleImports) {
       const dst = modExportToFile.get(mi.isPartition && primaryMod ? `${primaryMod}${mi.name}` : mi.name) ?? modExportToFile.get(mi.name);
-      if (dst) addEdge(rel, dst, mi.name, true);
+      if (dst) {
+        internalSpecs.add(mi.name);
+        addEdge(rel, dst, mi.name, true);
+      }
+    }
+    if (privs.length > parsed.info.privateImports.length || internalSpecs.size > 0) {
+      files[rel] = {
+        ...files[rel]!,
+        ...(privs.length > parsed.info.privateImports.length ? { privateImports: privs } : {}),
+        ...(internalSpecs.size > 0 ? { internalImportSpecs: [...internalSpecs].sort(cmpStr) } : {}),
+      };
     }
     for (const shRef of parsed.shaderRefs) emitShaderLink(rel, shRef.fromFn, shRef.shaderFn, shRef.line, shRef.inLoop);
   }

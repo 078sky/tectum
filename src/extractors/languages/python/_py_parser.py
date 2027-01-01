@@ -9,7 +9,7 @@ from typing import Any
 
 from _py_calls import SAFE_SIG_DECS, collect_fn_sigs_and_calls
 from _py_dataflow import collect_py_dataflow
-from _py_hygiene import body_stmts, collect_hygiene, detect_fn_effects, extract_dynamic_imports, fn_body_span, is_broad_handler, max_nesting, silent_body_label
+from _py_hygiene import body_stmts, collect_fn_doors, collect_hygiene, detect_fn_effects, extract_dynamic_imports, fn_body_span, is_broad_handler, max_nesting, silent_body_label
 from _py_local_state import collect_local_states
 from _py_scopes import collect_module_defined_names, collect_undefined_names, compute_exact_body_hash
 from _py_strip import compute_shingles, count_loc, strip_bom, strip_py
@@ -23,9 +23,6 @@ from _py_types import (
 
 CAP_RE = re.compile(r"@capability:\s*([A-Za-z0-9._-]+)")
 COUPLED_RE = re.compile(r"COUPLED:\s*(\S[^\n]*)")
-HTTP_DECS = frozenset({"get", "post", "put", "patch", "delete", "route", "api_route", "websocket"})
-RPC_DECS = frozenset({"tool", "resource", "prompt"})
-CLI_DECS = frozenset({"command", "group"})
 GPU_JIT_DECS = frozenset({"jit", "njit", "autotune", "heuristics", "kernel"})
 
 
@@ -197,38 +194,6 @@ class _FileParser:
             else:
                 self._scan_dynamic_imports(st, cur_fn, type_only, top_scope)
 
-    def _collect_fn_doors(self, fn: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-        el = getattr(fn, "end_lineno", fn.lineno) or fn.lineno
-        by_id: dict[str, dict[str, Any]] = {d["id"]: d for d in self.doors}
-        for d in fn.decorator_list:
-            dc = d.func if isinstance(d, ast.Call) else d
-            dname = dotted_name(dc).split(".")[-1]
-            route = d.args[0].value if isinstance(d, ast.Call) and d.args and isinstance(d.args[0], ast.Constant) and isinstance(d.args[0].value, str) else None
-            kind: str | None = None
-            rc: str | None = None
-            if dname in HTTP_DECS:
-                kind = "api"
-                rc = f"{dname.upper()} {route}" if route else None
-            elif dname in RPC_DECS:
-                kind = "rpc"
-                rc = route or f"{dname}:{fn.name}"
-            elif dname in CLI_DECS:
-                kind = "cli"
-                rc = route
-            if kind is None:
-                continue
-            did = f"{kind}:{self.rel_path}:{fn.name}:{fn.lineno}"
-            prev = by_id.get(did)
-            if prev is not None:
-                if rc and rc not in str(prev.get("routeOrCommand") or ""):
-                    prev["routeOrCommand"] = f"{prev['routeOrCommand']}, {rc}" if prev.get("routeOrCommand") else rc
-                continue
-            door: dict[str, Any] = {"id": did, "kind": kind, "file": self.rel_path, "symbol": fn.name, "line": fn.lineno, "endLine": el}
-            if rc:
-                door["routeOrCommand"] = rc
-            self.doors.append(door)
-            by_id[did] = door
-
     def _record_fn(self, fn: ast.FunctionDef | ast.AsyncFunctionDef, owner: str | None, owner_pub: bool, top_level: bool) -> None:
         self._scan_fn_header_imports(fn, None, False)
         fn_scope = f"{owner}.{fn.name}" if owner else fn.name
@@ -271,10 +236,10 @@ class _FileParser:
         full_sig = f"{tp}({', '.join(pstrs)}) -> {ret}"
         short_sig = full_sig[:257] + "..." if len(full_sig) > 260 else full_sig
         dec_names = {dotted_name(d.func if isinstance(d, ast.Call) else d).split(".")[-1] for d in fn.decorator_list}
-        self._collect_fn_doors(fn)
+        collect_fn_doors(fn, self.rel_path, self.doors)
         for sub in ast.walk(fn):
             if sub is not fn and isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)) and sub.decorator_list:
-                self._collect_fn_doors(sub)
+                collect_fn_doors(sub, self.rel_path, self.doors)
         calls, effects = detect_fn_effects(fn)
         mnest = max_nesting(fn)
         bstmts = body_stmts(fn.body)

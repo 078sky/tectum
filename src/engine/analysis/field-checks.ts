@@ -89,6 +89,17 @@ function resolveModelInFile(
       }
     }
     if (publicModelsByFile.get(srcFile)?.has(ident)) return [`${srcFile}\0${ident}`];
+    if (info.language === "cpp" || info.language === "objcpp" || info.language === "metal") {
+      const hits: string[] = [];
+      for (const m of publicModelsByFile.get(srcFile) ?? []) {
+        if (m === ident || (m.includes("::") && m.slice(m.lastIndexOf("::") + 2) === ident)) hits.push(`${srcFile}\0${m}`);
+      }
+      if (hits.length > 0) return hits;
+      for (const tdf of depFiles) {
+        hits.push(...resolveModelInFile(graph, tdf, ident, scanRoots, publicModelsByFile, undefined, depth + 1, seen));
+      }
+      return hits;
+    }
     const topOut: string[] = [];
     for (const imp of info.imports) {
       if (imp.local || imp.names.length === 0) continue;
@@ -140,6 +151,10 @@ function collectScopeDirectModels(
   const addRef = (ref: string, useScope: boolean): void => {
     for (const mk of resolveTypeRefInFile(graph, srcFile, ref, scanRoots, publicModelsByFile, useScope ? scope : undefined)) out.add(mk);
   };
+  if (info.language === "cpp" || info.language === "objcpp" || info.language === "metal") {
+    for (const t of info.fnTypeRefs?.[scope] ?? []) addRef(t, false);
+    return;
+  }
   const rootSc = rootScopeName(scope);
   const dot = rootSc.indexOf(".");
   if (dot > 0) addRef(rootSc.slice(0, dot), false);

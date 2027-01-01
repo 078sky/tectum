@@ -23,6 +23,7 @@ import type { DependencyEdge, GateResult, GraphIR, JsonObject, TruncatedScc, Vio
 import type { LanguageExtractor } from "../extractors/protocol.ts";
 import { builtinExtractors, extractorByExtension, extractorsForContract } from "../extractors/registry.ts";
 import { computeAdvisories } from "./analysis/advisories.ts";
+import { checkDedupRules } from "./analysis/dedup-checks.ts";
 import { finalizeExceptionsAndDebt, indexExceptions } from "./analysis/exception-index.ts";
 import { checkWriteOnlyFields } from "./analysis/field-checks.ts";
 import { checkBrokenImports, checkUndefinedNames } from "./analysis/symbol-checks.ts";
@@ -32,7 +33,7 @@ import { checkEffectRules, checkLayerCycles, checkLayerEdges, reconcileTruncated
 import { checkGatewayRules, checkOrphanModules, checkWriteOnlyState } from "./gateway-checks.ts";
 import { checkNamingAndCapabilities } from "./naming-checks.ts";
 import { collectPythonStarReexportedDecls, isPythonNonTypeConstAlias } from "./py-reexports.ts";
-import { checkDataBoundaries, checkDedupRules, checkHygieneAndFunctionCaps, checkStructuralHygiene } from "./quality-checks.ts";
+import { checkDataBoundaries, checkHygieneAndFunctionCaps, checkStructuralHygiene } from "./quality-checks.ts";
 import { checkDeadDefaultFlags, checkUnusedExports, checkUnusedMethods, computeLiveMainFiles } from "./wiring-checks.ts";
 
 function ownGet<T>(rec: Readonly<Record<string, T>>, key: string): T | undefined {

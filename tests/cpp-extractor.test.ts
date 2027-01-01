@@ -2055,3 +2055,213 @@ test("CppExtractor fails closed with actionable error when libclang is unavailab
     else process.env.TECTUM_LIBCLANG = prev;
   }
 });
+
+test("C++20/ObjC++/Metal supports all structural wiring gates: gateways, write_only_state/field, unused_export/method, dead_default_flag, duplicate_function_name, short exact clones, CMake entry_doors, and clean stdlib advisories", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tectum-cpp-wiring-"));
+  try {
+    writeFiles(tmp, {
+      "CMakeLists.txt": [
+        "cmake_minimum_required(VERSION 3.24)",
+        "project(demo)",
+        "add_executable(demo_cli src/app/entry.cpp src/core/engine.cpp)",
+      ].join("\n"),
+      "src/models/metrics.hpp": [
+        "#pragma once",
+        "#include <cstdint>",
+        "#include <vector>",
+        "#include <thirdparty/sdk.h>",
+        "namespace demo {",
+        "struct Metrics {",
+        "  int active_hits;",
+        "  int dead_write_only;",
+        "};",
+        "struct WireHeader {",
+        "  uint32_t magic;",
+        "  uint32_t length;",
+        "};",
+        "} // namespace demo",
+      ].join("\n"),
+      "src/core/engine.hpp": [
+        "#pragma once",
+        "#include <atomic>",
+        "#include <string>",
+        "#include <vector>",
+        "#include <thirdparty/sdk.h>",
+        '#include "models/metrics.hpp"',
+        "namespace demo {",
+        "int compute_flag(int x, bool dead_opt = false);",
+        "int compute_live_flag(int x, bool live_opt = false);",
+        "int unused_public_fn(int x);",
+        "int callback_fn(int x);",
+        "int dup_shared(int x);",
+        "struct Worker {",
+        "  Worker() = default;",
+        "  ~Worker() = default;",
+        "  bool operator==(const Worker&) const { return true; }",
+        "  virtual void hook() {}",
+        "  int run(int x);",
+        "  int dead_method(int x);",
+        "};",
+        "} // namespace demo",
+        "namespace other_ns {",
+        "int compute_flag(int x);",
+        "} // namespace other_ns",
+      ].join("\n"),
+      "src/core/engine.cpp": [
+        '#include "core/engine.hpp"',
+        "#include <cstring>",
+        "#include <vector>",
+        "#include <thirdparty/sdk.h>",
+        "namespace demo {",
+        "static int g_write_only_counter = 0;",
+        "static std::atomic<int> g_atomic_rmw{0};",
+        "int compute_flag(int x, bool dead_opt) {",
+        "  g_write_only_counter = x;",
+        "  int id = g_atomic_rmw.fetch_add(1);",
+        "  return dead_opt ? (x + id) : (x - id);",
+        "}",
+        "int compute_live_flag(int x, bool live_opt) {",
+        "  return live_opt ? (x * 2) : x;",
+        "}",
+        "int unused_public_fn(int x) {",
+        "  int a = x + 1;",
+        "  int b = a * 2;",
+        "  int c = b - 3;",
+        "  if (c > 10) return c + 4;",
+        "  return c - 1;",
+        "}",
+        "int callback_fn(int x) { return x + 7; }",
+        "int dup_shared(int x) { return x + 1; }",
+        "int Worker::run(int x) {",
+        "  Metrics m{};",
+        "  m.active_hits = x;",
+        "  m.dead_write_only = x * 2;",
+        "  WireHeader hdr{1u, 2u};",
+        "  char buf[16];",
+        "  std::memcpy(buf, &hdr, sizeof(hdr));",
+        "  int (*cb)(int) = &callback_fn;",
+        "  return m.active_hits + cb(x);",
+        "}",
+        "int Worker::dead_method(int x) {",
+        "  int a = x + 1;",
+        "  int b = a * 2;",
+        "  int c = b - 3;",
+        "  if (c > 10) return c + 4;",
+        "  return c - 1;",
+        "}",
+        "} // namespace demo",
+        "namespace other_ns {",
+        "int compute_flag(int x) { return x; }",
+        "} // namespace other_ns",
+      ].join("\n"),
+      "src/core/dup_fn.cpp": [
+        "#include <vector>",
+        "#include <thirdparty/sdk.h>",
+        "namespace demo {",
+        "int dup_shared(int x) { return x + 2; }",
+        "} // namespace demo",
+      ].join("\n"),
+      "src/drivers/metal_gw.mm": [
+        "#import <Metal/Metal.h>",
+        "void metal_gw_ping() {}",
+      ].join("\n"),
+      "src/services/bad_metal.mm": [
+        "#import <Metal/Metal.h>",
+        "void bad_metal_call() {}",
+      ].join("\n"),
+      "src/app/entry.cpp": [
+        '#include "core/engine.hpp"',
+        "extern void metal_gw_ping();",
+        "extern void bad_metal_call();",
+        "int main() {",
+        "  demo::Worker w;",
+        "  int r = w.run(1);",
+        "  r += demo::compute_flag(10);",
+        "  r += demo::compute_flag(20, false);",
+        "  r += demo::compute_live_flag(30, true);",
+        "  r += other_ns::compute_flag(1);",
+        "  metal_gw_ping();",
+        "  bad_metal_call();",
+        "  return r;",
+        "}",
+      ].join("\n"),
+    });
+
+    // 1. CMake add_executable auto-discovery in initProject({ strict: true })
+    const init = initProject(tmp, { lang: "cpp", srcRoot: "src", strict: true });
+    assert.ok(init.entryDoors.includes("src/app/entry.cpp"), `expected CMake entry door: ${JSON.stringify(init.entryDoors)}`);
+
+    const contract = {
+      schema_version: 2,
+      languages: ["cpp"],
+      scan_roots: ["src"],
+      entry_doors: ["src/app/entry.cpp"],
+      layers: [
+        { id: "L0_Models", rank: 0, globs: ["src/models/**"], allow: [] },
+        { id: "L1_Core", rank: 1, globs: ["src/core/**"], allow: ["L0_Models"] },
+        { id: "L1_Drivers", rank: 1, globs: ["src/drivers/**"], allow: ["L0_Models"] },
+        { id: "L2_Services", rank: 2, globs: ["src/services/**"], allow: ["L0_Models", "L1_Core", "L1_Drivers"] },
+        { id: "L3_App", rank: 3, globs: ["src/app/**"], allow: ["L0_Models", "L1_Core", "L1_Drivers", "L2_Services"] },
+      ],
+      gateways: [
+        { name: "metal-only-in-driver", forbidden_imports: "^Metal/", owners: ["src/drivers/metal_gw.mm"], scopes: ["L1_Core", "L1_Drivers", "L2_Services", "L3_App"] },
+      ],
+      data_boundaries: {
+        forbid_multi_writer_state: true,
+        forbid_write_only_state: true,
+        forbid_write_only_fields_layers: ["L0_Models"],
+      },
+      dedup: {
+        forbid_function_clones: true,
+        forbid_duplicate_function_names: true,
+      },
+      hygiene: {
+        strict_entry_doors: true,
+        forbid_unused_exports_layers: ["L1_Core"],
+        forbid_unused_methods_layers: ["L1_Core"],
+        forbid_dead_default_flags_layers: ["L1_Core"],
+      },
+    };
+
+    const res = evaluateContract(tmp, contract, { useCache: false });
+    const byRule = (r: string) => res.violations.filter((v) => v.rule === r).map((v) => v.detail);
+
+    // Gateways: catches bad_metal.mm, allows metal_gw.mm
+    assert.ok(byRule("gateway_bypass").some((d) => d.startsWith("src/services/bad_metal.mm")), JSON.stringify(res.violations));
+    assert.ok(!byRule("gateway_bypass").some((d) => d.startsWith("src/drivers/metal_gw.mm")), JSON.stringify(byRule("gateway_bypass")));
+
+    // Write-only state: catches g_write_only_counter, does NOT false-positive on RMW atomic fetch_add
+    assert.ok(byRule("write_only_state").some((d) => d.includes("g_write_only_counter")), JSON.stringify(byRule("write_only_state")));
+    assert.ok(!byRule("write_only_state").some((d) => d.includes("g_atomic_rmw")), JSON.stringify(byRule("write_only_state")));
+
+    // Write-only fields: catches Metrics.dead_write_only, allows Metrics.active_hits and memcpy-serialized WireHeader
+    assert.ok(byRule("write_only_field").some((d) => d.includes("Metrics.dead_write_only")), JSON.stringify(byRule("write_only_field")));
+    assert.ok(!byRule("write_only_field").some((d) => d.includes("active_hits") || d.includes("WireHeader")), JSON.stringify(byRule("write_only_field")));
+
+    // Unused exports: catches unused_public_fn, keeps live compute_flag + callback_fn
+    assert.ok(byRule("unused_export").some((d) => d.includes("unused_public_fn")), JSON.stringify(byRule("unused_export")));
+    assert.ok(!byRule("unused_export").some((d) => d.includes("compute_flag") || d.includes("callback_fn")), JSON.stringify(byRule("unused_export")));
+
+    // Unused methods: catches Worker.dead_method, keeps Worker.run, virtual hook, operator==, ctor/dtor
+    assert.ok(byRule("unused_method").some((d) => d.includes("Worker.dead_method")), JSON.stringify(byRule("unused_method")));
+    assert.ok(!byRule("unused_method").some((d) => d.includes("Worker.run") || d.includes("hook") || d.includes("operator") || d.includes("~Worker")), JSON.stringify(byRule("unused_method")));
+
+    // Dead default flags: catches compute_flag(dead_opt=false) inherited from .hpp -> .cpp, allows compute_live_flag
+    assert.ok(byRule("dead_default_flag").some((d) => d.includes("compute_flag") && d.includes("dead_opt")), JSON.stringify(byRule("dead_default_flag")));
+    assert.ok(!byRule("dead_default_flag").some((d) => d.includes("compute_live_flag")), JSON.stringify(byRule("dead_default_flag")));
+
+    // Duplicate function names: catches demo::dup_shared across 2 files, does NOT collide demo::compute_flag vs other_ns::compute_flag
+    assert.ok(byRule("duplicate_function_name").some((d) => d.includes("dup_shared")), JSON.stringify(byRule("duplicate_function_name")));
+    assert.ok(!byRule("duplicate_function_name").some((d) => d.includes("compute_flag")), JSON.stringify(byRule("duplicate_function_name")));
+
+    // Short exact clone (6-14 LOC via exactBodyHash): catches identical 7L unused_public_fn & dead_method
+    assert.ok(byRule("function_clone").some((d) => d.includes("dead_method") && d.includes("unused_public_fn")), JSON.stringify(byRule("function_clone")));
+
+    // Advisories: zero stdlib noise (<vector>/<cstdint>), catches scattered <thirdparty/sdk.h> across 4 files / 2 layers
+    const advs = (res.advisories ?? []).filter((a) => a.kind === "scattered_external_import").map((a) => a.detail);
+    assert.ok(advs.some((d) => d.includes("thirdparty")), JSON.stringify(advs));
+    assert.ok(!advs.some((d) => d.includes("'vector'") || d.includes("'cstdint'")), JSON.stringify(advs));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

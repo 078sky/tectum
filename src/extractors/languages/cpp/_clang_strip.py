@@ -9,9 +9,9 @@ from typing import Any
 
 from _clang_ffi import TOK_COMMENT, TOK_IDENT, TOK_KEYWORD, TOK_LITERAL, TOK_PUNCT, TU_LEX_ONLY, LibClangAPI
 
-CAP_RE = re.compile(r"@capability:\s*([a-z0-9_.-]+)")
-COUPLED_RE = re.compile(r"\bCOUPLED:\s*([a-z0-9_.-]+)(?:\s+(.+))?")
-SWALLOW_RE = re.compile(r"\ballow-swallow\b", re.IGNORECASE)
+_CAP_RE = re.compile(r"@capability:\s*([A-Za-z0-9._-]+)")
+_COUPLED_RE = re.compile(r"COUPLED:\s*(\S[^\n]*)")
+_SWALLOW_RE = re.compile(r"\ballow-swallow\b", re.IGNORECASE)
 PERSONAL_PATH_RE = re.compile(
     r"(?:/Users/(?!(?:foo|bar|user|test|example|demo)/)[A-Za-z0-9._-]+/"
     r"|/home/(?!(?:project|node|app|user|foo|bar|test|example|demo|agent|op|runner|ubuntu)/)[A-Za-z0-9._-]+/"
@@ -121,13 +121,16 @@ def extract_comment_metadata(
     for kind, text, sl, el, _so, _eo in tokens:
         if kind != TOK_COMMENT:
             continue
-        cm = CAP_RE.search(text)
+        cm = _CAP_RE.search(text)
         if cm:
             caps.append({"id": cm.group(1), "line": sl})
-        km = COUPLED_RE.search(text)
+        km = _COUPLED_RE.search(text)
         if km:
-            coupled.append({"id": km.group(1), "line": sl, "note": (km.group(2) or "").strip()})
-        if SWALLOW_RE.search(text):
+            raw_note = km.group(1).split("*/", 1)[0].strip()
+            parts = raw_note.split(None, 1)
+            if parts:
+                coupled.append({"id": parts[0], "line": sl, "note": parts[1].strip() if len(parts) > 1 else ""})
+        if _SWALLOW_RE.search(text):
             swallow_spans.append((sl, el))
     return caps, coupled, swallow_spans
 
@@ -445,3 +448,27 @@ def compute_clang_shingles(
     for idx in range(len(norm) - k + 1):
         out.append(hashlib.sha1("|".join(norm[idx:idx + k]).encode("utf-8")).hexdigest()[:12])  # noqa: S324
     return out
+
+
+def compute_exact_body_hash(
+    tokens: list[tuple[int, str, int, int, int, int]],
+    dead_lines: set[int],
+) -> str | None:
+    """Compute a whitespace/comment-invariant SHA-1 hash of a function body for short exact-clone detection."""
+    pp_lines: set[int] = set()
+    first_on_line: dict[int, str] = {}
+    for kind, text, sl, _el, _so, _eo in tokens:
+        if kind != TOK_COMMENT and sl not in first_on_line:
+            first_on_line[sl] = text
+            if text == "#":
+                pp_lines.add(sl)
+    kept = [
+        text
+        for kind, text, sl, _el, _so, _eo in tokens
+        if kind != TOK_COMMENT and sl not in pp_lines and sl not in dead_lines
+    ]
+    if len(kept) >= 2 and kept[0] == "{" and kept[-1] == "}":
+        kept = kept[1:-1]
+    if len(kept) < 12:
+        return None
+    return hashlib.sha1("\x1f".join(kept).encode("utf-8")).hexdigest()[:16]  # noqa: S324

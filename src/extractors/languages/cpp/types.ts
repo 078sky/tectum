@@ -38,6 +38,7 @@ export interface ClangRawCall {
   readonly effects: readonly EffectTag[];
   readonly stringArgs?: readonly string[];
   readonly argParamMap?: readonly [number, number][];
+  readonly falsePosIndices?: readonly number[];
 }
 
 interface ClangRawShaderRef {

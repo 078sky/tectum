@@ -19,6 +19,29 @@ const STDLIB_IGNORE = new Set([
   "path", "fs", "os", "crypto", "url", "util", "events", "stream", "buffer", "react", "zod",
 ]);
 
+const CPP_STDLIB_IGNORE = new Set([
+  // ISO C / C++20 Standard Library
+  "algorithm", "any", "array", "atomic", "barrier", "bit", "bitset", "cassert", "cctype", "cerrno",
+  "cfenv", "cfloat", "charconv", "chrono", "cinttypes", "climits", "clocale", "cmath", "codecvt",
+  "compare", "complex", "concepts", "condition_variable", "coroutine", "csetjmp", "csignal",
+  "cstdarg", "cstddef", "cstdint", "cstdio", "cstdlib", "cstring", "ctime", "cuchar", "cwchar",
+  "cwctype", "deque", "exception", "execution", "expected", "filesystem", "format", "forward_list",
+  "fstream", "functional", "future", "initializer_list", "iomanip", "ios", "iosfwd", "iostream",
+  "istream", "iterator", "latch", "limits", "list", "locale", "map", "mdspan", "memory",
+  "memory_resource", "mutex", "new", "numbers", "numeric", "optional", "ostream", "print", "queue",
+  "random", "ranges", "ratio", "regex", "scoped_allocator", "semaphore", "set", "shared_mutex",
+  "source_location", "span", "spanstream", "sstream", "stack", "stacktrace", "stdexcept",
+  "stdfloat", "stop_token", "streambuf", "string", "string_view", "strstream", "syncstream",
+  "system_error", "thread", "tuple", "type_traits", "typeindex", "typeinfo", "unordered_map",
+  "unordered_set", "utility", "valarray", "variant", "vector", "version",
+  // C / POSIX / Metal stdlib
+  "assert.h", "ctype.h", "dirent.h", "dlfcn.h", "errno.h", "fcntl.h", "fenv.h", "float.h",
+  "inttypes.h", "limits.h", "locale.h", "math.h", "pthread.h", "sched.h", "semaphore.h", "setjmp.h",
+  "signal.h", "stdarg.h", "stdbool.h", "stddef.h", "stdint.h", "stdio.h", "stdlib.h", "string.h",
+  "strings.h", "sys", "time.h", "unistd.h", "wchar.h", "wctype.h",
+  "arm_neon.h", "arm_sme.h", "immintrin.h", "x86intrin.h", "mach", "mach-o", "simd", "metal_stdlib",
+]);
+
 function ownGet<T>(rec: Readonly<Record<string, T>>, key: string): T | undefined {
   return Object.hasOwn(rec, key) ? rec[key] : undefined;
 }
@@ -162,6 +185,7 @@ function detectScatteredExternalImports(
         ? (imp.topModule || spec.split(".")[0] || "")
         : (spec.startsWith("@") ? spec.split("/").slice(0, 2).join("/") : (imp.topModule || spec.split("/")[0] || ""));
       if (!modKey || STDLIB_IGNORE.has(modKey) || STDLIB_IGNORE.has(spec)) continue;
+      if ((info.language === "cpp" || info.language === "objcpp" || info.language === "metal") && (CPP_STDLIB_IGNORE.has(modKey) || CPP_STDLIB_IGNORE.has(spec))) continue;
       if (info.language === "python" && repoPyTops.has(modKey)) continue;
       if (repoPkgNames.has(modKey)) continue;
       if (matchImportTargetFiles(rel, spec, depFiles, graph.files, scanRoots).length > 0) continue;

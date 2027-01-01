@@ -71,6 +71,7 @@ CK_INIT_LIST_EXPR = 119
 CK_CXX_BOOL_LITERAL = 130
 CK_CXX_THIS_EXPR = 132
 CK_CXX_NEW_EXPR = 134
+CK_CXX_DEFAULT_ARG_EXPR = 136
 CK_OBJC_STRING_LITERAL = 137
 CK_LAMBDA_EXPR = 144
 CK_OBJC_SELF_EXPR = 146
@@ -273,6 +274,7 @@ def _bind_symbols(lib: ctypes.CDLL) -> None:
         ("clang_CXXMethod_isConst", [CXCursor], c_u),
         ("clang_CXXMethod_isDefaulted", [CXCursor], c_u),
         ("clang_CXXMethod_isPureVirtual", [CXCursor], c_u),
+        ("clang_CXXMethod_isVirtual", [CXCursor], c_u),
         ("clang_Cursor_isAnonymous", [CXCursor], c_u),
         ("clang_Cursor_getNumArguments", [CXCursor], c_i),
         ("clang_Cursor_getArgument", [CXCursor, c_u], CXCursor),

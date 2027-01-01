@@ -136,21 +136,28 @@ export function detectDuplicateFunctionNames(
     const info = files[rel]!;
     const layer = info.layer ?? "UNASSIGNED";
     const seenInFile = new Set<string>();
+    const isCppLang = info.language === "cpp" || info.language === "objcpp";
+    const qualByLine = isCppLang
+      ? new Map(info.publicDecls.filter((d) => d.kind === "function").map((d) => [d.line, d.name]))
+      : null;
     for (const fn of info.functions) {
       if (!fn.topLevel || fn.access !== "public" || fn.owner !== null) continue;
       if (!fn.name || fn.name === "main" || fn.name === "default" || (fn.name.startsWith("__") && fn.name.endsWith("__"))) continue;
-      if (allowed.has(fn.name) || seenInFile.has(fn.name)) continue;
-      seenInFile.add(fn.name);
-      const gk = `${info.language}\0${fn.name}`;
+      const effName = qualByLine?.get(fn.line) ?? fn.name;
+      if (allowed.has(fn.name) || allowed.has(effName) || seenInFile.has(effName)) continue;
+      seenInFile.add(effName);
+      const gk = `${info.language}\0${effName}`;
       const arr = byKey.get(gk) ?? [];
-      arr.push({ name: fn.name, language: info.language, file: rel, line: fn.line, layer });
+      arr.push({ name: effName, language: info.language, file: rel, line: fn.line, layer });
       byKey.set(gk, arr);
     }
   }
 
   const rankOf = (layer: string): number => (Object.hasOwn(layerRank, layer) ? (layerRank[layer] ?? 999) : 999);
   const cmpOcc = (a: FnOcc, b: FnOcc): number =>
-    rankOf(a.layer) - rankOf(b.layer) || cmpStr(a.file, b.file) || a.line - b.line;
+    rankOf(a.layer) - rankOf(b.layer) ||
+    (isNonIncludableCppSource(a.file) ? 1 : 0) - (isNonIncludableCppSource(b.file) ? 1 : 0) ||
+    cmpStr(a.file, b.file) || a.line - b.line;
 
   const out: DuplicateFunctionNameMatch[] = [];
   for (const gk of [...byKey.keys()].sort(cmpStr)) {

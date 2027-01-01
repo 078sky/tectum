@@ -184,6 +184,10 @@ class DeclCollector:
         self.defined_symbols: set[str] = set()
         self.fn_qual_names: dict[str, str] = {}
         self.fn_usrs: dict[str, str] = {}
+        self.fn_sigs: dict[str, dict[str, Any]] = {}
+        self.fn_member_refs: dict[str, list[str]] = {}
+        self.fn_type_refs: dict[str, list[str]] = {}
+        self.serializer_scopes: list[str] = []
         self.const_strings: dict[str, str] = {}
         self.seen_shader_names: set[str] = set()
 
@@ -271,6 +275,8 @@ class DeclCollector:
             "definedShaders": self.defined_shaders, "stateRefs": self.state_refs,
             "externStates": sorted(self.extern_states), "declaredSymbols": sorted(self.declared_symbols),
             "definedSymbols": sorted(self.defined_symbols), "fnQualNames": self.fn_qual_names, "fnUsrs": self.fn_usrs,
+            "fnSigs": self.fn_sigs, "fnMemberRefs": self.fn_member_refs, "fnTypeRefs": self.fn_type_refs,
+            "serializerScopes": sorted(set(self.serializer_scopes)),
         }
 
     def _handle_inclusion(self, cur: CXCursor) -> None:
@@ -418,10 +424,18 @@ class DeclCollector:
         usr = self.api.cursor_usr(cur)
 
         params: list[tuple[str, str]] = []
+        bool_false_params: list[dict[str, Any]] = []
         body_cur: CXCursor | None = None
         for ch in self.api.children(cur):
             if ch.kind == CK_PARM_DECL:
-                params.append((self.api.cursor_spelling(ch), format_clang_type(self.api, self.tu, ch)))
+                pname = self.api.cursor_spelling(ch)
+                ptype = format_clang_type(self.api, self.tu, ch)
+                pidx = len(params)
+                params.append((pname, ptype))
+                if pname and ptype == "bool":
+                    ptoks = [tx for tk, tx, *_ in self.api.tokenize_range(self.tu, self.api.lib.clang_getCursorExtent(ch)) if tk != TOK_COMMENT]
+                    if "=" in ptoks and ptoks[ptoks.index("=") + 1:] == ["false"]:
+                        bool_false_params.append({"name": pname, "posIndex": pidx})
             elif ch.kind == CK_COMPOUND_STMT:
                 body_cur = ch
 
@@ -438,6 +452,10 @@ class DeclCollector:
             self._register_shader(name, stage, sl)
         if acc == "public":
             self.public_decls.append({"kind": "method" if is_method else "function", "name": fn_key_name, "sig": sig, "access": "public", "enclosingNonPublic": False, "line": sl})
+        if not is_method and acc == "public" and bool_false_params and fn_key_name not in self.fn_sigs:
+            self.fn_sigs[fn_key_name] = {"line": sl, "kwNames": [], "hasVarKw": False, "fixedReturnTupleLen": None, "boolDefaultFalseParams": bool_false_params}
+            if fn_key_name != name and name not in self.fn_sigs:
+                self.fn_sigs[name] = self.fn_sigs[fn_key_name]
         if body_cur is None:
             self.declared_symbols.add(fn_key_name)
             self.declared_symbols.add(name)
@@ -466,6 +484,12 @@ class DeclCollector:
         self.inline_imports.extend(body["inlineImports"])
         self.hardcoded_paths.extend(body["hardcodedUserPaths"])
         self.unclosed_resources.extend(body["unclosedResources"])
+        if body["memberRefs"]:
+            self.fn_member_refs[fn_key_name] = body["memberRefs"]
+        if body["typeRefs"]:
+            self.fn_type_refs[fn_key_name] = body["typeRefs"]
+        if body["isSerializer"]:
+            self.serializer_scopes.append(fn_key_name)
 
         for ls in body["localStatics"]:
             scoped = f"{fn_key_name}::{ls['name']}"
@@ -474,7 +498,8 @@ class DeclCollector:
             self.state_refs.append({"fn": fn_key_name, "name": scoped, "usr": ls["usr"], "line": ls["line"], "mode": "write"})
 
         fn_kind = "constructor" if cur.kind == CK_CXX_CONSTRUCTOR else ("destructor" if cur.kind == CK_CXX_DESTRUCTOR else ("method" if is_method else "function"))
-        self.functions.append({
+        is_virtual = cur.kind == CK_CXX_METHOD and bool(self.api.lib.clang_CXXMethod_isVirtual(cur))
+        fn_rec: dict[str, Any] = {
             "name": name, "owner": owner, "ownerPublic": True, "topLevel": not is_method, "access": acc, "kind": fn_kind,
             "sig": sig, "paramTypes": [pt for _, pt in params], "returnType": ret_ty,
             "doc": clean_doc(self.api.cx_str(self.api.lib.clang_Cursor_getRawCommentText(cur))),
@@ -482,5 +507,10 @@ class DeclCollector:
             "bodyLoc": body["bodyLoc"], "bodyStmts": body["bodyStmts"], "paramCount": len(params),
             "maxNesting": body["maxNesting"], "gpuJit": bool(stage) or self.is_metal, "untypedDictSlots": [],
             "tokenShingles": body["tokenShingles"], "calls": body["calls"], "effects": body["effects"],
-        })
+        }
+        if body["exactBodyHash"]:
+            fn_rec["exactBodyHash"] = body["exactBodyHash"]
+        if in_extern_c or is_virtual:
+            fn_rec["hasCustomDecorator"] = True
+        self.functions.append(fn_rec)
         return body["acquiredResources"], body["closerNames"]

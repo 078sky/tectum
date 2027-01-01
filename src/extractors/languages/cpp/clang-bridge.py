@@ -164,14 +164,6 @@ def parse_single_cpp(
         api.dispose_tu(tu)
 
 
-def _is_within(p: Path, root: Path) -> bool:
-    try:
-        p.relative_to(root)
-        return True
-    except ValueError:
-        return False
-
-
 def _run_batch_chunk(job: tuple[str, list[str], list[str], bool, list[str], list[str], dict[str, list[str]], str | None, str | None]) -> dict[str, Any]:
     root_str, chunk, strip_list, keep_all, repo_inc_dirs, common_defines, cc_args, sdk_path, metal_inc = job
     root_real = Path(root_str)
@@ -182,7 +174,7 @@ def _run_batch_chunk(job: tuple[str, list[str], list[str], bool, list[str], list
     try:
         for rel in chunk:
             abs_p = (root_real / rel).resolve()
-            if not (_is_within(abs_p, root_real) and abs_p.is_file()):
+            if not ((abs_p == root_real or root_real in abs_p.parents) and abs_p.is_file()):
                 continue
             try:
                 src = abs_p.read_text(encoding="utf-8-sig", errors="replace")
@@ -232,7 +224,7 @@ def _run_strip_chunk(job: tuple[str, list[str]]) -> dict[str, str]:
     try:
         for rel in chunk:
             abs_p = (root_real / rel).resolve()
-            if not (_is_within(abs_p, root_real) and abs_p.is_file()):
+            if not ((abs_p == root_real or root_real in abs_p.parents) and abs_p.is_file()):
                 continue
             try:
                 src = abs_p.read_text(encoding="utf-8-sig", errors="replace")

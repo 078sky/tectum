@@ -12,25 +12,9 @@ export const CPP_DEFAULT_SCAN_EXTENSIONS: readonly string[] = [
   ".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx", ".h", ".inl", ".ipp", ".ixx", ".cppm", ".ccm", ".mm", ".m", ".metal", ".metalh",
 ];
 export const CANON_LANG_ALIASES: Readonly<Record<string, string>> = {
-  ts: "typescript",
-  tsx: "typescript",
-  js: "typescript",
-  jsx: "typescript",
-  javascript: "typescript",
-  typescript: "typescript",
-  py: "python",
-  python: "python",
-  cpp: "cpp",
-  "c++": "cpp",
-  cxx: "cpp",
-  cc: "cpp",
-  c: "cpp",
-  objcpp: "cpp",
-  "objc++": "cpp",
-  "objective-c++": "cpp",
-  mm: "cpp",
-  metal: "cpp",
-  msl: "cpp",
+  ts: "typescript", tsx: "typescript", js: "typescript", jsx: "typescript", javascript: "typescript", typescript: "typescript",
+  py: "python", python: "python",
+  cpp: "cpp", "c++": "cpp", cxx: "cpp", cc: "cpp", c: "cpp", objcpp: "cpp", "objc++": "cpp", "objective-c++": "cpp", mm: "cpp", metal: "cpp", msl: "cpp",
 };
 export const DEFAULT_SCAN_EXCLUDES: readonly string[] = [
   "**/.build/**", "**/DerivedData/**", "**/.venv/**", "**/__pycache__/**", "**/node_modules/**", "**/dist/**", "**/.claude/**",
@@ -659,13 +643,8 @@ export function findUnscannedSourceDirs(repoRoot: string, contract: JsonObject):
       // allow-swallow nonexistent root grants zero coverage
     }
   }
-  const isCoveredByRoot = (relDir: string): boolean => {
-    if (coveredDirs.has(relDir)) return true;
-    for (const cd of coveredDirs) {
-      if (relDir.startsWith(`${cd}/`)) return true;
-    }
-    return false;
-  };
+  const isCoveredByRoot = (relDir: string): boolean =>
+    coveredDirs.has(relDir) || [...coveredDirs].some((cd) => relDir.startsWith(`${cd}/`));
   const ancestorPrefixes = new Set<string>([""]);
   for (const r of existingRoots) {
     const parts = r.split("/");
@@ -682,24 +661,12 @@ export function findUnscannedSourceDirs(repoRoot: string, contract: JsonObject):
     if (prefix && (excludes.some((ex) => isRecursiveDirExclude(ex, prefix)) || isGitIgnored(prefix, true))) continue;
     const absDir = prefix ? path.join(rootAbs, prefix) : rootAbs;
     let ents: fs.Dirent[];
-    try {
-      ents = fs.readdirSync(absDir, { withFileTypes: true });
-    } catch {
-      // allow-swallow unreadable directory skipped
-      continue;
-    }
+    try { ents = fs.readdirSync(absDir, { withFileTypes: true }); } catch { /* allow-swallow unreadable directory skipped */ continue; }
     for (const ent of ents) {
       if (ent.isSymbolicLink() || ent.name.startsWith(".")) continue;
       const childRel = prefix ? `${prefix}/${ent.name}` : ent.name;
       if (ent.isFile()) {
-        if (
-          prefix &&
-          !found.has(prefix) &&
-          exts.has(path.extname(ent.name)) &&
-          !coveredFiles.has(childRel) &&
-          !excludes.some((ex) => matchGlob(childRel, ex)) &&
-          !isGitIgnored(childRel, false)
-        ) {
+        if (prefix && !found.has(prefix) && exts.has(path.extname(ent.name)) && !coveredFiles.has(childRel) && !excludes.some((ex) => matchGlob(childRel, ex)) && !isGitIgnored(childRel, false)) {
           found.add(prefix);
         }
         continue;

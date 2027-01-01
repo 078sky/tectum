@@ -11,9 +11,11 @@ from _clang_ffi import (
     CK_CLASS_DECL,
     CK_COMPOUND_STMT,
     CK_CONDITIONAL_OPERATOR,
+    CK_CXX_FOR_RANGE_STMT,
     CK_CXX_THIS_EXPR,
     CK_DECL_REF_EXPR,
     CK_FIELD_DECL,
+    CK_LAMBDA_EXPR,
     CK_MEMBER_REF_EXPR,
     CK_NAMESPACE,
     CK_OBJC_AT_CATCH_STMT,
@@ -24,9 +26,12 @@ from _clang_ffi import (
     CK_OBJC_SELF_EXPR,
     CK_OBJC_STRING_LITERAL,
     CK_PARM_DECL,
+    CK_RETURN_STMT,
     CK_STRING_LITERAL,
     CK_STRUCT_DECL,
     CK_UNION_DECL,
+    CK_VAR_DECL,
+    SC_STATIC,
     TOK_COMMENT,
     TOK_IDENT,
     TOK_KEYWORD,
@@ -411,3 +416,84 @@ def is_lhs_member_assign(api: LibClangAPI, cur: CXCursor) -> bool:
         if api.lib.clang_getCursorReferenced(cur).kind in (CK_FIELD_DECL, CK_OBJC_IVAR_DECL):
             return True
     return any(is_lhs_member_assign(api, ch) for ch in api.children(cur))
+
+
+def prescan_body_flows(
+    api: LibClangAPI,
+    tu: ctypes.c_void_p,
+    body_cur: CXCursor,
+    param_idx_by_name: dict[str, int],
+    const_strings: dict[str, str],
+    is_metal: bool,
+) -> dict[str, Any]:
+    local_statics: list[dict[str, Any]] = []
+    local_static_usrs: set[str] = set()
+    local_var_strings: dict[str, list[str]] = {}
+    local_lambda_loaders: dict[str, int] = {}
+    returned_vars: set[str] = set()
+    passed_out_vars: set[str] = set()
+    smart_wrapped_lines: set[int] = set()
+
+    def walk(node: CXCursor) -> None:
+        k = node.kind
+        if k == CK_CXX_FOR_RANGE_STMT:
+            kids = api.children(node)
+            if len(kids) >= 2:
+                loop_var = next((c for c in kids if c.kind == CK_VAR_DECL), None)
+                rng_expr = kids[1] if kids[0].kind == CK_VAR_DECL else kids[0]
+                if loop_var is not None:
+                    lv_name = api.cursor_spelling(loop_var)
+                    pidx = find_forwarded_param(api, rng_expr, param_idx_by_name)
+                    if lv_name and pidx != -1 and lv_name not in param_idx_by_name:
+                        param_idx_by_name[lv_name] = pidx
+        elif k == CK_VAR_DECL:
+            vname = api.cursor_spelling(node)
+            vtype = api.cursor_type_str(node)
+            vsl, _ = api.cursor_range_lines(node)
+            if any(sp in vtype for sp in SMART_PTR_TYPES):
+                smart_wrapped_lines.add(vsl)
+            toks = [tx for tk, tx, *_ in api.tokenize_range(tu, api.lib.clang_getCursorExtent(node)) if tk != TOK_COMMENT]
+            prefix = toks[:toks.index(vname)] if vname in toks else toks[:6]
+            is_static = api.lib.clang_Cursor_getStorageClass(node) == SC_STATIC or "static" in prefix or "thread_local" in prefix
+            is_const = bool(api.lib.clang_isConstQualifiedType(api.lib.clang_getCursorType(node))) or "constexpr" in prefix or "consteval" in prefix
+            if is_static and not is_const and not is_metal and vname and not vname.startswith("__"):
+                usr = api.cursor_usr(node)
+                if usr:
+                    local_static_usrs.add(usr)
+                local_statics.append({"name": vname, "type": vtype, "line": vsl, "usr": usr})
+            kids = api.children(node)
+            if kids and vname:
+                init_cur = kids[-1]
+                lmb = find_first_kind(api, init_cur, CK_LAMBDA_EXPR)
+                if lmb is not None:
+                    lp = detect_lambda_loader_param(api, lmb)
+                    if lp != -1:
+                        local_lambda_loaders[vname] = lp
+                else:
+                    strs = extract_strings_ast(api, tu, init_cur, const_strings, local_var_strings)
+                    if strs:
+                        local_var_strings[vname] = strs
+                    if vname not in param_idx_by_name:
+                        pidx = find_forwarded_param(api, init_cur, param_idx_by_name)
+                        if pidx != -1:
+                            param_idx_by_name[vname] = pidx
+        elif k == CK_RETURN_STMT:
+            collect_var_refs(api, node, returned_vars)
+        elif k == CK_CALL_EXPR and api.cursor_spelling(node) not in RESOURCE_SPECS:
+            nargs = api.lib.clang_Cursor_getNumArguments(node)
+            for ai in range(max(0, nargs)):
+                collect_var_refs(api, api.lib.clang_Cursor_getArgument(node, ai), passed_out_vars)
+        for ch in api.children(node):
+            if ch.kind not in (CK_STRUCT_DECL, CK_CLASS_DECL, CK_UNION_DECL):
+                walk(ch)
+
+    walk(body_cur)
+    return {
+        "local_statics": local_statics,
+        "local_static_usrs": local_static_usrs,
+        "local_var_strings": local_var_strings,
+        "local_lambda_loaders": local_lambda_loaders,
+        "returned_vars": returned_vars,
+        "passed_out_vars": passed_out_vars,
+        "smart_wrapped_lines": smart_wrapped_lines,
+    }

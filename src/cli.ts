@@ -530,12 +530,7 @@ function isInvokedAsMain(): boolean {
   const entry = process.argv[1];
   if (!entry) return false;
   const realOrAbs = (p: string): string => {
-    try {
-      return fs.realpathSync(p);
-    } catch {
-      // allow-swallow nonexistent path falls back to lexical path.resolve
-      return path.resolve(p);
-    }
+    try { return fs.realpathSync(p); } catch { /* allow-swallow nonexistent path falls back to lexical path.resolve */ return path.resolve(p); }
   };
   return realOrAbs(fileURLToPath(import.meta.url)) === realOrAbs(entry);
 }

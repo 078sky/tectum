@@ -9,11 +9,11 @@ import { fileURLToPath } from "node:url";
 import { getHooksConfig, loadContract } from "../src/core/contract.ts";
 import type { GraphIR, JsonObject, Violation } from "../src/core/ir.ts";
 import { violationFingerprint } from "../src/core/ratchet.ts";
+import { checkDedupRules } from "../src/engine/analysis/dedup-checks.ts";
 import { buildRepoGraph } from "../src/engine/build-map.ts";
 import { evaluateContract } from "../src/engine/gate.ts";
 import {
   checkDataBoundaries,
-  checkDedupRules,
   checkHygieneAndFunctionCaps,
   checkStructuralHygiene,
 } from "../src/engine/quality-checks.ts";

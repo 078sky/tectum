@@ -15,6 +15,7 @@ from _clang_ffi import (
     CK_COMPOUND_STMT,
     CK_CONTINUE_STMT,
     CK_CXX_CATCH_STMT,
+    CK_CXX_DEFAULT_ARG_EXPR,
     CK_CXX_FOR_RANGE_STMT,
     CK_CXX_METHOD,
     CK_CXX_THIS_EXPR,
@@ -23,8 +24,9 @@ from _clang_ffi import (
     CK_DECL_STMT,
     CK_DO_STMT,
     CK_FOR_STMT,
+    CK_FUNCTION_DECL,
+    CK_FUNCTION_TEMPLATE,
     CK_IF_STMT,
-    CK_LAMBDA_EXPR,
     CK_MEMBER_REF_EXPR,
     CK_NAMESPACE,
     CK_NAMESPACE_REF,
@@ -47,7 +49,6 @@ from _clang_ffi import (
     CK_UNION_DECL,
     CK_VAR_DECL,
     CK_WHILE_STMT,
-    SC_STATIC,
     TOK_COMMENT,
     TOK_KEYWORD,
     TOK_LITERAL,
@@ -62,17 +63,15 @@ from _clang_hygiene import (
     MUT_OPERATORS,
     OFSTREAM_RE,
     RESOURCE_SPECS,
-    SMART_PTR_TYPES,
     binary_op_token,
-    collect_var_refs,
     detect_call_effect,
-    detect_lambda_loader_param,
     detect_silent_catch,
     extract_strings_ast,
     find_first_kind,
     find_forwarded_param,
     is_lhs_member_assign,
     objc_selector_from_tokens,
+    prescan_body_flows,
     qualified_parent_chain,
     unary_op_is_mut,
 )
@@ -80,9 +79,19 @@ from _clang_strip import (
     PERSONAL_PATH_RE,
     SHADER_IDENT_RE,
     compute_clang_shingles,
+    compute_exact_body_hash,
     decode_c_string_literal,
     is_string_literal_token,
 )
+
+RMW_ATOMIC_METHODS = frozenset({
+    "fetch_add", "fetch_sub", "fetch_or", "fetch_and", "fetch_xor",
+    "exchange", "compare_exchange_weak", "compare_exchange_strong",
+})
+SERIALIZER_CALLS = frozenset({
+    "memcpy", "memmove", "memcmp", "setBytes", "write", "pwrite", "fwrite",
+    "send", "sendto", "to_json", "serialize", "bit_cast",
+})
 
 NESTING_KINDS = frozenset({
     CK_IF_STMT, CK_FOR_STMT, CK_CXX_FOR_RANGE_STMT, CK_WHILE_STMT, CK_DO_STMT,
@@ -97,87 +106,6 @@ STMT_COUNT_KINDS = frozenset({
     CK_SWITCH_STMT, CK_CXX_TRY_STMT, CK_OBJC_AT_TRY_STMT, CK_OBJC_AT_SYNCHRONIZED,
     CK_OBJC_AUTORELEASEPOOL, CK_OBJC_FOR_COLLECTION,
 })
-
-
-def _prescan_body_flows(
-    api: LibClangAPI,
-    tu: ctypes.c_void_p,
-    body_cur: CXCursor,
-    param_idx_by_name: dict[str, int],
-    const_strings: dict[str, str],
-    is_metal: bool,
-) -> dict[str, Any]:
-    local_statics: list[dict[str, Any]] = []
-    local_static_usrs: set[str] = set()
-    local_var_strings: dict[str, list[str]] = {}
-    local_lambda_loaders: dict[str, int] = {}
-    returned_vars: set[str] = set()
-    passed_out_vars: set[str] = set()
-    smart_wrapped_lines: set[int] = set()
-
-    def walk(node: CXCursor) -> None:
-        k = node.kind
-        if k == CK_CXX_FOR_RANGE_STMT:
-            kids = api.children(node)
-            if len(kids) >= 2:
-                loop_var = next((c for c in kids if c.kind == CK_VAR_DECL), None)
-                rng_expr = kids[1] if kids[0].kind == CK_VAR_DECL else kids[0]
-                if loop_var is not None:
-                    lv_name = api.cursor_spelling(loop_var)
-                    pidx = find_forwarded_param(api, rng_expr, param_idx_by_name)
-                    if lv_name and pidx != -1 and lv_name not in param_idx_by_name:
-                        param_idx_by_name[lv_name] = pidx
-        elif k == CK_VAR_DECL:
-            vname = api.cursor_spelling(node)
-            vtype = api.cursor_type_str(node)
-            vsl, _ = api.cursor_range_lines(node)
-            if any(sp in vtype for sp in SMART_PTR_TYPES):
-                smart_wrapped_lines.add(vsl)
-            toks = [tx for tk, tx, *_ in api.tokenize_range(tu, api.lib.clang_getCursorExtent(node)) if tk != TOK_COMMENT]
-            prefix = toks[:toks.index(vname)] if vname in toks else toks[:6]
-            is_static = api.lib.clang_Cursor_getStorageClass(node) == SC_STATIC or "static" in prefix or "thread_local" in prefix
-            is_const = bool(api.lib.clang_isConstQualifiedType(api.lib.clang_getCursorType(node))) or "constexpr" in prefix or "consteval" in prefix
-            if is_static and not is_const and not is_metal and vname and not vname.startswith("__"):
-                usr = api.cursor_usr(node)
-                if usr:
-                    local_static_usrs.add(usr)
-                local_statics.append({"name": vname, "type": vtype, "line": vsl, "usr": usr})
-            kids = api.children(node)
-            if kids and vname:
-                init_cur = kids[-1]
-                lmb = find_first_kind(api, init_cur, CK_LAMBDA_EXPR)
-                if lmb is not None:
-                    lp = detect_lambda_loader_param(api, lmb)
-                    if lp != -1:
-                        local_lambda_loaders[vname] = lp
-                else:
-                    strs = extract_strings_ast(api, tu, init_cur, const_strings, local_var_strings)
-                    if strs:
-                        local_var_strings[vname] = strs
-                    if vname not in param_idx_by_name:
-                        pidx = find_forwarded_param(api, init_cur, param_idx_by_name)
-                        if pidx != -1:
-                            param_idx_by_name[vname] = pidx
-        elif k == CK_RETURN_STMT:
-            collect_var_refs(api, node, returned_vars)
-        elif k == CK_CALL_EXPR and api.cursor_spelling(node) not in RESOURCE_SPECS:
-            nargs = api.lib.clang_Cursor_getNumArguments(node)
-            for ai in range(max(0, nargs)):
-                collect_var_refs(api, api.lib.clang_Cursor_getArgument(node, ai), passed_out_vars)
-        for ch in api.children(node):
-            if ch.kind not in (CK_STRUCT_DECL, CK_CLASS_DECL, CK_UNION_DECL):
-                walk(ch)
-
-    walk(body_cur)
-    return {
-        "local_statics": local_statics,
-        "local_static_usrs": local_static_usrs,
-        "local_var_strings": local_var_strings,
-        "local_lambda_loaders": local_lambda_loaders,
-        "returned_vars": returned_vars,
-        "passed_out_vars": passed_out_vars,
-        "smart_wrapped_lines": smart_wrapped_lines,
-    }
 
 
 def _extract_call_details(
@@ -265,6 +193,7 @@ def _extract_call_details(
     string_args: list[str] = []
     seen_sa: set[str] = set()
     arg_param_map: list[list[int]] = []
+    false_pos: list[int] = []
     for ai, acur in enumerate(args):
         for sv in extract_strings_ast(api, tu, acur, const_strings, local_var_strings):
             if sv not in seen_sa:
@@ -273,6 +202,9 @@ def _extract_call_details(
         pidx = find_forwarded_param(api, acur, param_idx_by_name)
         if pidx != -1:
             arg_param_map.append([ai, pidx])
+        atoks = [tx for tk, tx, *_ in api.tokenize_range(tu, api.lib.clang_getCursorExtent(acur)) if tk != TOK_COMMENT]
+        if acur.kind == CK_CXX_DEFAULT_ARG_EXPR or find_first_kind(api, acur, CK_CXX_DEFAULT_ARG_EXPR) is not None or atoks == ["false"] or not atoks:
+            false_pos.append(ai)
 
     eff = detect_call_effect(api, tu, leaf, callee, args, is_global)
     raw_call: dict[str, Any] = {
@@ -286,6 +218,8 @@ def _extract_call_details(
         raw_call["stringArgs"] = string_args
     if arg_param_map:
         raw_call["argParamMap"] = arg_param_map
+    if false_pos:
+        raw_call["falsePosIndices"] = false_pos
     return raw_call, leaf, eff, string_args, arg_param_map
 
 
@@ -326,6 +260,9 @@ class _BodyWalker:
         self.seen_paths: set[str] = set()
         self.closer_names: set[str] = set()
         self.resource_opens: list[tuple[str, int, str | None, bool, bool]] = []
+        self.member_refs: set[str] = set()
+        self.type_refs: set[str] = set()
+        self.is_serializer = False
         self.max_nesting = 0
         self.body_stmts = 0
         self.is_async = False
@@ -351,6 +288,16 @@ class _BodyWalker:
             self.calls_set.add(leaf)
         if leaf:
             self.closer_names.add(leaf)
+            if leaf in SERIALIZER_CALLS:
+                self.is_serializer = True
+                nargs = self.api.lib.clang_Cursor_getNumArguments(node)
+                s_args = [self.api.lib.clang_Cursor_getArgument(node, i) for i in range(nargs)] if nargs > 0 else self.api.children(node)[1:]
+                for acur in s_args:
+                    self._record_serialized_arg_types(acur)
+            if rc["callKind"] in ("member", "objc"):
+                self.member_refs.add(leaf)
+                if is_objc and "." in rc["callee"]:
+                    self.member_refs.add(rc["callee"].split(".", 1)[1])
         if eff:
             self.effects_set.add(eff)
         self.raw_calls.append(rc)
@@ -378,13 +325,80 @@ class _BodyWalker:
 
         ref_m = self.api.lib.clang_getCursorReferenced(node)
         is_mut_op = leaf in MUT_OPERATORS
+        is_rmw = leaf in RMW_ATOMIC_METHODS or is_mut_op
         if ref_m.kind == CK_CXX_METHOD:
             method_mutates = not bool(self.api.lib.clang_CXXMethod_isConst(ref_m))
         else:
             method_mutates = leaf in MUT_METHODS_FALLBACK
         kids = self.api.children(node)
         for idx_k, ch in enumerate(kids):
-            self.walk(ch, node, nest, loop, False, False, None, (is_mut_op or method_mutates) and idx_k == 0)
+            ctx = ("rmw" if is_rmw else "assign") if ((is_rmw or method_mutates) and idx_k == 0) else "read"
+            self.walk(ch, node, nest, loop, False, False, None, ctx, in_callee=(idx_k == 0 and not is_objc))
+
+    def _record_serialized_arg_types(self, node: CXCursor) -> None:
+        raw_t = self.api.cursor_type_str(node).strip()
+        if raw_t:
+            clean = raw_t.replace("const ", "").replace("volatile ", "").replace("struct ", "").replace("class ", "").rstrip("*& ").split("[")[0].strip()
+            if clean and clean not in ("void", "char", "unsigned char", "int", "unsigned int", "size_t", "uint8_t", "int8_t"):
+                self.type_refs.add(clean)
+                if "::" in clean:
+                    self.type_refs.add(clean.split("::")[-1])
+        for ch in self.api.children(node):
+            self._record_serialized_arg_types(ch)
+
+    def _handle_decl_stmt(self, node: CXCursor, next_nest: int, next_loop: int) -> None:
+        dkids = self.api.children(node)
+        vdecl = next((c for c in dkids if c.kind == CK_VAR_DECL), None)
+        if vdecl is not None:
+            has_call = any(
+                find_first_kind(self.api, c, CK_CALL_EXPR) is not None or find_first_kind(self.api, c, CK_OBJC_MESSAGE_EXPR) is not None
+                for c in self.api.children(vdecl)
+            )
+            if not has_call:
+                vname = self.api.cursor_spelling(vdecl)
+                dtoks = [t for t in self.api.tokenize_range(self.tu, self.api.lib.clang_getCursorExtent(node)) if t[0] != TOK_COMMENT]
+                dtexts = [t[1] for t in dtoks]
+                dsl, _ = self.api.cursor_range_lines(node)
+                if "newFunction" in dtexts or "newFunctionWithName" in dtexts:
+                    for tk, tx, *_ in dtoks:
+                        if tk == TOK_LITERAL and is_string_literal_token(tx):
+                            sv = decode_c_string_literal(tx).strip()
+                            if SHADER_IDENT_RE.match(sv):
+                                self.shader_refs.append({"fromFn": self.fn_name, "shaderFn": sv, "line": dsl, "inLoop": next_loop > 0})
+                for tx in dtexts:
+                    if tx in RESOURCE_SPECS and dsl not in self.flows["smart_wrapped_lines"]:
+                        self.resource_opens.append((tx, dsl, vname, False, False))
+        for ch in dkids:
+            self.walk(ch, node, next_nest, next_loop, False, False, None, "read")
+
+    def _handle_decl_ref(self, node: CXCursor, next_loop: int, write_ctx: str, in_callee: bool) -> None:
+        ref = self.api.lib.clang_getCursorReferenced(node)
+        if ref.kind == CK_VAR_DECL:
+            r_usr = self.api.cursor_usr(ref)
+            sl, _ = self.api.cursor_range_lines(node)
+            modes = ("read", "write") if write_ctx == "rmw" else (("write",) if write_ctx == "assign" else ("read",))
+            if r_usr and r_usr in self.flows["local_static_usrs"]:
+                for md in modes:
+                    self.push_state(f"{self.fn_name}::{self.api.cursor_spelling(ref)}", r_usr, sl, md)
+            else:
+                sem_p = self.api.lib.clang_getCursorSemanticParent(ref)
+                if sem_p.kind in (CK_TRANSLATION_UNIT, CK_NAMESPACE, CK_STRUCT_DECL, CK_CLASS_DECL, CK_UNION_DECL) and not self.api.is_in_system_header(ref):
+                    owner_q, _ = qualified_parent_chain(self.api, ref)
+                    st_name = f"{owner_q}::{self.api.cursor_spelling(ref)}" if owner_q else self.api.cursor_spelling(ref)
+                    for md in modes:
+                        self.push_state(st_name, r_usr, sl, md)
+        elif not in_callee and ref.kind in (CK_FUNCTION_DECL, CK_CXX_METHOD, CK_FUNCTION_TEMPLATE) and not self.api.is_in_system_header(ref):
+            sl, _ = self.api.cursor_range_lines(node)
+            t_owner, t_name = qualified_parent_chain(self.api, ref)
+            leaf = self.api.cursor_spelling(ref)
+            self.raw_calls.append({
+                "fromFn": self.fn_name, "fromOwner": self.owner_type, "callKind": "member" if t_owner else "free",
+                "callee": t_name or leaf, "leaf": leaf, "receiver": "", "receiverType": "",
+                "targetUsr": self.api.cursor_usr(ref), "targetFile": "", "targetOwner": t_owner, "targetName": t_name,
+                "inSystemHeader": False, "argCount": 0, "line": sl, "inLoop": next_loop > 0, "isAsync": False, "effects": [],
+            })
+            if t_owner and leaf:
+                self.member_refs.add(leaf)
 
     def walk(
         self,
@@ -395,7 +409,8 @@ class _BodyWalker:
         in_ret: bool,
         lhs_mem: bool,
         assign_var: str | None,
-        write_ctx: bool,
+        write_ctx: str,
+        in_callee: bool = False,
     ) -> None:
         k = node.kind
         if k in (CK_STRUCT_DECL, CK_CLASS_DECL, CK_UNION_DECL):
@@ -424,26 +439,7 @@ class _BodyWalker:
                         self.seen_paths.add(f"{sl}:{m.group(0)}")
                         self.hardcoded_paths.append({"line": sl, "sample": m.group(0)[:80]})
         elif k == CK_DECL_STMT:
-            dkids = self.api.children(node)
-            vdecl = next((c for c in dkids if c.kind == CK_VAR_DECL), None)
-            if vdecl is not None:
-                has_call = any(find_first_kind(self.api, c, CK_CALL_EXPR) is not None or find_first_kind(self.api, c, CK_OBJC_MESSAGE_EXPR) is not None for c in self.api.children(vdecl))
-                if not has_call:
-                    vname = self.api.cursor_spelling(vdecl)
-                    dtoks = [t for t in self.api.tokenize_range(self.tu, self.api.lib.clang_getCursorExtent(node)) if t[0] != TOK_COMMENT]
-                    dtexts = [t[1] for t in dtoks]
-                    dsl, _ = self.api.cursor_range_lines(node)
-                    if "newFunction" in dtexts or "newFunctionWithName" in dtexts:
-                        for tk, tx, *_ in dtoks:
-                            if tk == TOK_LITERAL and is_string_literal_token(tx):
-                                sv = decode_c_string_literal(tx).strip()
-                                if SHADER_IDENT_RE.match(sv):
-                                    self.shader_refs.append({"fromFn": self.fn_name, "shaderFn": sv, "line": dsl, "inLoop": next_loop > 0})
-                    for tx in dtexts:
-                        if tx in RESOURCE_SPECS and dsl not in self.flows["smart_wrapped_lines"]:
-                            self.resource_opens.append((tx, dsl, vname, False, False))
-            for ch in dkids:
-                self.walk(ch, node, next_nest, next_loop, False, False, None, False)
+            self._handle_decl_stmt(node, next_nest, next_loop)
             return
         elif k == CK_VAR_DECL:
             vtype = self.api.cursor_type_str(node)
@@ -453,32 +449,34 @@ class _BodyWalker:
                 self.effects_set.add("fs_write")
             vname = self.api.cursor_spelling(node)
             for ch in self.api.children(node):
-                self.walk(ch, node, next_nest, next_loop, False, False, vname, False)
+                self.walk(ch, node, next_nest, next_loop, False, False, vname, "read")
             return
         elif k == CK_RETURN_STMT:
             for ch in self.api.children(node):
-                self.walk(ch, node, next_nest, next_loop, True, False, None, False)
+                self.walk(ch, node, next_nest, next_loop, True, False, None, "read")
             return
         elif k in (CK_BINARY_OPERATOR, CK_COMPOUND_ASSIGN_OP):
             kids = self.api.children(node)
             if len(kids) >= 2:
-                is_assign = k == CK_COMPOUND_ASSIGN_OP or bool(binary_op_token(self.api, self.tu, node))
+                is_comp = k == CK_COMPOUND_ASSIGN_OP
+                is_assign = is_comp or bool(binary_op_token(self.api, self.tu, node))
                 is_mem = is_assign and is_lhs_member_assign(self.api, kids[0])
                 lvar = self.api.cursor_spelling(kids[0]) if (is_assign and kids[0].kind == CK_DECL_REF_EXPR) else None
-                self.walk(kids[0], node, next_nest, next_loop, False, False, None, is_assign)
-                self.walk(kids[1], node, next_nest, next_loop, False, is_mem, lvar, False)
+                lhs_ctx = "rmw" if is_comp else ("assign" if is_assign else "read")
+                self.walk(kids[0], node, next_nest, next_loop, False, False, None, lhs_ctx)
+                self.walk(kids[1], node, next_nest, next_loop, False, is_mem, lvar, "read")
                 return
         elif k == CK_UNARY_OPERATOR:
             mut = unary_op_is_mut(self.api, self.tu, node)
             for ch in self.api.children(node):
-                self.walk(ch, node, next_nest, next_loop, False, False, None, mut)
+                self.walk(ch, node, next_nest, next_loop, False, False, None, "rmw" if mut else "read")
             return
         elif k == CK_ARRAY_SUBSCRIPT_EXPR:
             kids = self.api.children(node)
             if kids:
                 self.walk(kids[0], node, next_nest, next_loop, False, False, None, write_ctx)
                 for ch in kids[1:]:
-                    self.walk(ch, node, next_nest, next_loop, False, False, None, False)
+                    self.walk(ch, node, next_nest, next_loop, False, False, None, "read")
                 return
         elif k in (CK_CALL_EXPR, CK_OBJC_MESSAGE_EXPR):
             self._handle_call(node, next_nest, next_loop, in_ret, lhs_mem, assign_var)
@@ -500,29 +498,25 @@ class _BodyWalker:
                     if eff:
                         self.effects_set.add(eff)
             for ch in ukids:
-                self.walk(ch, node, next_nest, next_loop, in_ret, lhs_mem, assign_var, write_ctx)
+                self.walk(ch, node, next_nest, next_loop, in_ret, lhs_mem, assign_var, write_ctx, in_callee=in_callee)
             return
         elif k == CK_DECL_REF_EXPR:
-            ref = self.api.lib.clang_getCursorReferenced(node)
-            if ref.kind == CK_VAR_DECL:
-                r_usr = self.api.cursor_usr(ref)
-                sl, _ = self.api.cursor_range_lines(node)
-                if r_usr and r_usr in self.flows["local_static_usrs"]:
-                    self.push_state(f"{self.fn_name}::{self.api.cursor_spelling(ref)}", r_usr, sl, "write" if write_ctx else "read")
-                else:
-                    sem_p = self.api.lib.clang_getCursorSemanticParent(ref)
-                    if sem_p.kind in (CK_TRANSLATION_UNIT, CK_NAMESPACE, CK_STRUCT_DECL, CK_CLASS_DECL, CK_UNION_DECL) and not self.api.is_in_system_header(ref):
-                        owner_q, _ = qualified_parent_chain(self.api, ref)
-                        st_name = f"{owner_q}::{self.api.cursor_spelling(ref)}" if owner_q else self.api.cursor_spelling(ref)
-                        self.push_state(st_name, r_usr, sl, "write" if write_ctx else "read")
+            self._handle_decl_ref(node, next_loop, write_ctx, in_callee)
         elif k == CK_MEMBER_REF_EXPR:
+            mname = self.api.cursor_spelling(node)
+            if mname and write_ctx != "assign":
+                self.member_refs.add(mname)
             for ch in self.api.children(node):
+                if ch.kind == CK_MEMBER_REF_EXPR:
+                    sub_nm = self.api.cursor_spelling(ch)
+                    if sub_nm:
+                        self.member_refs.add(sub_nm)
                 if ch.kind not in (CK_CXX_THIS_EXPR, CK_OBJC_SELF_EXPR):
-                    self.walk(ch, node, next_nest, next_loop, False, False, None, write_ctx)
+                    self.walk(ch, node, next_nest, next_loop, False, False, None, write_ctx, in_callee=in_callee)
             return
 
         for ch in self.api.children(node):
-            self.walk(ch, node, next_nest, next_loop, in_ret, lhs_mem, assign_var, False)
+            self.walk(ch, node, next_nest, next_loop, in_ret, lhs_mem, assign_var, "read")
 
 
 def analyze_function_body(
@@ -558,9 +552,9 @@ def analyze_function_body(
         if pn and pn not in param_idx:
             param_idx[pn] = i
 
-    flows = _prescan_body_flows(api, tu, body_cur, param_idx, const_strings, is_metal)
+    flows = prescan_body_flows(api, tu, body_cur, param_idx, const_strings, is_metal)
     walker = _BodyWalker(api, tu, fn_name, owner_type, is_test_file, swallow_spans, const_strings, param_idx, flows)
-    walker.walk(body_cur, None, 0, 0, False, False, None, False)
+    walker.walk(body_cur, None, 0, 0, False, False, None, "read")
 
     unclosed: list[dict[str, Any]] = []
     acquired: list[str] = []
@@ -581,16 +575,19 @@ def analyze_function_body(
 
     inline_imports = [{"line": inc["line"], "function": fn_name, "module": inc["raw"]} for inc in raw_includes if bsl < inc["line"] < bel]
     is_async = walker.is_async or any(k == TOK_KEYWORD and tx in ("co_await", "co_yield", "co_return") for k, tx, *_ in body_toks)
+    is_ser = walker.is_serializer or any(k == TOK_KEYWORD and tx == "reinterpret_cast" for k, tx, *_ in body_toks)
     shingles = compute_clang_shingles(body_toks, dead_lines, k=8) if (not is_test_file and walker.body_stmts >= 3) else []
+    exact_hash = compute_exact_body_hash(body_toks, dead_lines) if (not is_test_file and body_loc >= 6 and walker.body_stmts >= 3) else None
 
     return {
         "bodyLoc": body_loc, "bodyStmts": walker.body_stmts, "maxNesting": walker.max_nesting,
-        "isAsync": is_async, "tokenShingles": shingles, "calls": sorted(walker.calls_set)[:40],
-        "rawCalls": walker.raw_calls, "effects": sorted(walker.effects_set),
+        "isAsync": is_async, "tokenShingles": shingles, "exactBodyHash": exact_hash,
+        "calls": sorted(walker.calls_set)[:40], "rawCalls": walker.raw_calls, "effects": sorted(walker.effects_set),
         "shaderRefs": walker.shader_refs, "directShaderLoaders": walker.direct_loaders,
         "dynamicShaderCalls": walker.dynamic_shaders, "stateRefs": walker.state_refs,
         "silentExcepts": walker.silent_excepts, "inlineImports": inline_imports,
         "hardcodedUserPaths": walker.hardcoded_paths, "unclosedResources": unclosed,
         "closerNames": sorted(walker.closer_names), "acquiredResources": acquired,
-        "localStatics": flows["local_statics"],
+        "localStatics": flows["local_statics"], "memberRefs": sorted(walker.member_refs),
+        "typeRefs": sorted(walker.type_refs), "isSerializer": is_ser,
     }
