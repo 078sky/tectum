@@ -3,7 +3,7 @@
 import { DEFAULT_SCAN_ROOTS, isPlainObject, knownLayerIds } from "../../core/contract.ts";
 import { isTestFilePath } from "../../core/glob.ts";
 import { cmpStr } from "../../core/graph.ts";
-import { expectedImportModule, type FileInfo, type GraphIR, type JsonObject } from "../../core/ir.ts";
+import { expectedImportModule, importBoundNames, lexicalScopeChain, rootScopeName, type FileInfo, type GraphIR, type JsonObject } from "../../core/ir.ts";
 import { matchImportTargetFiles, resolveFileCallSites, resolveNamespaceImportTargets } from "../broken-calls.ts";
 import {
   buildPublicApiAllowedPredicate,
@@ -42,8 +42,9 @@ function isScopeAllowed(
   liveMainFiles?: ReadonlySet<string>,
 ): boolean {
   const isNonEntryLib = isNonEntryLibraryFile(rel, graph, entryDoors, strictLibLayers);
-  if (scope === "__main__" && isNonEntryLib) return false;
-  if (scope === "main" && strictEntryDoors && isNonEntryLib && !liveMainFiles?.has(rel)) return false;
+  const rootSc = rootScopeName(scope);
+  if (rootSc === "__main__" && isNonEntryLib) return false;
+  if (rootSc === "main" && strictEntryDoors && isNonEntryLib && !liveMainFiles?.has(rel)) return false;
   return true;
 }
 
@@ -53,24 +54,44 @@ function resolveModelInFile(
   ident: string,
   scanRoots: readonly string[],
   publicModelsByFile: ReadonlyMap<string, ReadonlySet<string>>,
+  activeScope?: string,
   depth = 0,
   seen = new Set<string>(),
 ): string[] {
   if (!ident || depth > 3) return [];
-  const visitKey = `${srcFile}\0${ident}`;
+  const visitKey = `${srcFile}\0${ident}\0${depth === 0 ? (activeScope ?? "") : ""}`;
   if (seen.has(visitKey)) return [];
   seen.add(visitKey);
   try {
     const info = ownGet(graph.files, srcFile);
     if (!info) return [];
-    const out: string[] = [];
-    if (publicModelsByFile.get(srcFile)?.has(ident)) {
-      out.push(`${srcFile}\0${ident}`);
-      return out;
-    }
     const depFiles = ownGet(graph.uses, srcFile) ?? [];
+    if (depth === 0 && activeScope) {
+      for (const sc of lexicalScopeChain(activeScope)) {
+        const scopedOut: string[] = [];
+        let boundInScope = false;
+        for (const imp of info.imports) {
+          if (!imp.local || imp.scope !== sc) continue;
+          const bns = importBoundNames(srcFile, info.module, imp);
+          if (bns.includes(ident)) boundInScope = true;
+          if (imp.names.length === 0) continue;
+          const isStar = imp.names.includes("*") && !imp.asname;
+          const idx = isStar ? -1 : imp.names.findIndex((orig, i) => (imp.aliases[i] ?? orig) === ident);
+          if (!isStar && idx === -1) continue;
+          const origNm = isStar ? ident : imp.names[idx]!;
+          const expMod = expectedImportModule(srcFile, info.module, imp);
+          const targets = expMod ? matchImportTargetFiles(srcFile, expMod, depFiles, graph.files, scanRoots) : depFiles;
+          for (const tdf of targets) {
+            scopedOut.push(...resolveModelInFile(graph, tdf, origNm, scanRoots, publicModelsByFile, undefined, depth + 1, seen));
+          }
+        }
+        if (boundInScope || scopedOut.length > 0) return scopedOut;
+      }
+    }
+    if (publicModelsByFile.get(srcFile)?.has(ident)) return [`${srcFile}\0${ident}`];
+    const topOut: string[] = [];
     for (const imp of info.imports) {
-      if (imp.names.length === 0) continue;
+      if (imp.local || imp.names.length === 0) continue;
       const isStar = imp.names.includes("*") && !imp.asname;
       const idx = isStar ? -1 : imp.names.findIndex((orig, i) => (imp.aliases[i] ?? orig) === ident);
       if (!isStar && idx === -1) continue;
@@ -78,10 +99,10 @@ function resolveModelInFile(
       const expMod = expectedImportModule(srcFile, info.module, imp);
       const targets = expMod ? matchImportTargetFiles(srcFile, expMod, depFiles, graph.files, scanRoots) : depFiles;
       for (const tdf of targets) {
-        out.push(...resolveModelInFile(graph, tdf, origNm, scanRoots, publicModelsByFile, depth + 1, seen));
+        topOut.push(...resolveModelInFile(graph, tdf, origNm, scanRoots, publicModelsByFile, undefined, depth + 1, seen));
       }
     }
-    return out;
+    return topOut;
   } finally {
     seen.delete(visitKey);
   }
@@ -93,17 +114,18 @@ function resolveTypeRefInFile(
   ref: string,
   scanRoots: readonly string[],
   publicModelsByFile: ReadonlyMap<string, ReadonlySet<string>>,
+  activeScope?: string,
 ): string[] {
   const dot = ref.lastIndexOf(".");
   if (dot > 0) {
     const modAlias = ref.slice(0, dot), symName = ref.slice(dot + 1);
     const out: string[] = [];
-    for (const tdf of resolveNamespaceImportTargets(graph, srcFile, modAlias, scanRoots, true)) {
+    for (const tdf of resolveNamespaceImportTargets(graph, srcFile, modAlias, scanRoots, true, activeScope)) {
       out.push(...resolveModelInFile(graph, tdf, symName, scanRoots, publicModelsByFile));
     }
     return out;
   }
-  return resolveModelInFile(graph, srcFile, ref, scanRoots, publicModelsByFile);
+  return resolveModelInFile(graph, srcFile, ref, scanRoots, publicModelsByFile, activeScope);
 }
 
 function collectScopeDirectModels(
@@ -115,22 +137,23 @@ function collectScopeDirectModels(
   publicModelsByFile: ReadonlyMap<string, ReadonlySet<string>>,
   out: Set<string>,
 ): void {
-  const addRef = (ref: string): void => {
-    for (const mk of resolveTypeRefInFile(graph, srcFile, ref, scanRoots, publicModelsByFile)) out.add(mk);
+  const addRef = (ref: string, useScope: boolean): void => {
+    for (const mk of resolveTypeRefInFile(graph, srcFile, ref, scanRoots, publicModelsByFile, useScope ? scope : undefined)) out.add(mk);
   };
-  const dot = scope.indexOf(".");
-  if (dot > 0) addRef(scope.slice(0, dot));
-  for (const t of info.fnTypeRefs?.[scope] ?? []) addRef(t);
-  for (const l of info.fnLocalRefs?.[scope] ?? []) addRef(l);
-  for (const ref of info.fnNonCallRefs?.[scope] ?? []) addRef(ref);
+  const rootSc = rootScopeName(scope);
+  const dot = rootSc.indexOf(".");
+  if (dot > 0) addRef(rootSc.slice(0, dot), false);
+  for (const t of info.fnTypeRefs?.[scope] ?? []) addRef(t, true);
+  for (const l of info.fnLocalRefs?.[scope] ?? []) addRef(l, false);
+  for (const ref of info.fnNonCallRefs?.[scope] ?? []) addRef(ref, true);
   for (const cs of info.callSites) {
     if (cs.scope !== scope) continue;
-    addRef(cs.module ? `${cs.module}.${cs.name}` : cs.name);
+    addRef(cs.module ? `${cs.module}.${cs.name}` : cs.name, true);
   }
-  const fn = info.functions.find((f) => (f.topLevel && f.owner === null ? f.name === scope : `${f.owner}.${f.name}` === scope));
+  const fn = scope.includes(".<locals>.") ? undefined : info.functions.find((f) => (f.topLevel && f.owner === null ? f.name === scope : `${f.owner}.${f.name}` === scope));
   if (fn) {
-    for (const tok of extractTypeTokens(fn.returnType)) addRef(tok);
-    for (const pt of fn.paramTypes) for (const tok of extractTypeTokens(pt)) addRef(tok);
+    for (const tok of extractTypeTokens(fn.returnType)) addRef(tok, false);
+    for (const pt of fn.paramTypes) for (const tok of extractTypeTokens(pt)) addRef(tok, false);
   }
 }
 
@@ -158,7 +181,7 @@ function collectSerializedModels(
   const callEdgesByScope = new Map<string, { readonly toFile: string; readonly toFn: string }[]>();
   for (const ce of graph.callEdges) {
     if (isTestOnly(ce.fromFile) || isTestOnly(ce.toFile)) continue;
-    const key = `${ce.fromFile}\0${ce.fromFn || "<module>"}`;
+    const key = `${ce.fromFile}\0${ce.fromScope ?? (ce.fromFn || "<module>")}`;
     let list = callEdgesByScope.get(key);
     if (!list) { list = []; callEdgesByScope.set(key, list); }
     list.push({ toFile: ce.toFile, toFn: ce.toFn });

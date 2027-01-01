@@ -3,7 +3,7 @@
 import path from "node:path";
 
 import { cmpStr } from "../core/graph.ts";
-import { expectedImportModule, type FnSigFact, type GraphIR } from "../core/ir.ts";
+import { expectedImportModule, importBoundNames, lexicalScopeChain, type FnSigFact, type GraphIR } from "../core/ir.ts";
 
 type BindEvent =
   | { readonly kind: "imp"; readonly line: number; readonly imp: GraphIR["files"][string]["imports"][number] }
@@ -63,38 +63,65 @@ export function matchImportTargetFiles(
   return cands.filter((df) => fileMatchesModuleKey(df, rel, modKey, scanRoots));
 }
 
+function matchNamespaceImpTargets(
+  graph: GraphIR,
+  srcFile: string,
+  info: GraphIR["files"][string],
+  depFiles: readonly string[],
+  imp: GraphIR["files"][string]["imports"][number],
+  modAlias: string,
+  scanRoots: readonly string[],
+  includeTypeOnly: boolean,
+  out: Set<string>,
+): void {
+  const defIdx = imp.names.indexOf("default");
+  const bindsMod =
+    (imp.names.includes("*") && imp.asname === modAlias) ||
+    (defIdx >= 0 && (imp.asname === modAlias || imp.aliases[defIdx] === modAlias)) ||
+    (imp.names.length === 0 && (imp.asname || imp.module) === modAlias);
+  if (bindsMod) {
+    const expMod = expectedImportModule(srcFile, info.module, imp);
+    const targets = expMod ? matchImportTargetFiles(srcFile, expMod, depFiles, graph.files, scanRoots) : (includeTypeOnly ? depFiles : []);
+    for (const tdf of targets) out.add(tdf);
+    return;
+  }
+  const subIdx = imp.names.findIndex((orig, i) => orig !== "*" && orig !== "default" && (imp.aliases[i] ?? orig) === modAlias);
+  if (subIdx >= 0) {
+    const expMod = expectedImportModule(srcFile, info.module, imp);
+    const subMod = expMod ? `${expMod}.${imp.names[subIdx]!}` : imp.names[subIdx]!;
+    for (const tdf of matchImportTargetFiles(srcFile, subMod, depFiles, graph.files, scanRoots)) out.add(tdf);
+  }
+}
+
 export function resolveNamespaceImportTargets(
   graph: GraphIR,
   srcFile: string,
   modAlias: string,
   scanRoots: readonly string[],
   includeTypeOnly: boolean,
+  activeScope?: string,
 ): string[] {
   const info = ownGet(graph.files, srcFile);
   if (!info || !modAlias) return [];
   const depFiles = ownGet(graph.uses, srcFile) ?? [];
-  const out = new Set<string>();
-  for (const imp of info.imports) {
-    if (!includeTypeOnly && imp.typeOnly) continue;
-    const defIdx = imp.names.indexOf("default");
-    const bindsMod =
-      (imp.names.includes("*") && imp.asname === modAlias) ||
-      (defIdx >= 0 && (imp.asname === modAlias || imp.aliases[defIdx] === modAlias)) ||
-      (imp.names.length === 0 && (imp.asname || imp.module) === modAlias);
-    if (bindsMod) {
-      const expMod = expectedImportModule(srcFile, info.module, imp);
-      const targets = expMod ? matchImportTargetFiles(srcFile, expMod, depFiles, graph.files, scanRoots) : (includeTypeOnly ? depFiles : []);
-      for (const tdf of targets) out.add(tdf);
-      continue;
+  const aliasRoot = modAlias.split(".")[0]!;
+  for (const sc of lexicalScopeChain(activeScope)) {
+    const scopedOut = new Set<string>();
+    let bound = false;
+    for (const imp of info.imports) {
+      if (!imp.local || imp.scope !== sc || (!includeTypeOnly && imp.typeOnly)) continue;
+      const bns = importBoundNames(srcFile, info.module, imp);
+      if (bns.includes(modAlias) || bns.includes(aliasRoot)) bound = true;
+      matchNamespaceImpTargets(graph, srcFile, info, depFiles, imp, modAlias, scanRoots, includeTypeOnly, scopedOut);
     }
-    const subIdx = imp.names.findIndex((orig, i) => orig !== "*" && orig !== "default" && (imp.aliases[i] ?? orig) === modAlias);
-    if (subIdx >= 0) {
-      const expMod = expectedImportModule(srcFile, info.module, imp);
-      const subMod = expMod ? `${expMod}.${imp.names[subIdx]!}` : imp.names[subIdx]!;
-      for (const tdf of matchImportTargetFiles(srcFile, subMod, depFiles, graph.files, scanRoots)) out.add(tdf);
-    }
+    if (scopedOut.size > 0 || bound) return [...scopedOut];
   }
-  return [...out];
+  const topOut = new Set<string>();
+  for (const imp of info.imports) {
+    if (imp.local || (!includeTypeOnly && imp.typeOnly)) continue;
+    matchNamespaceImpTargets(graph, srcFile, info, depFiles, imp, modAlias, scanRoots, includeTypeOnly, topOut);
+  }
+  return [...topOut];
 }
 
 function mergeConditionalSig(prev: ResolvedFnSig, next: ResolvedFnSig): ResolvedFnSig {
@@ -298,11 +325,7 @@ function collectStarExportedFns(
 function sameDirModuleFiles(rel: string, nm: string, depFiles: readonly string[]): string[] {
   const relDir = path.posix.dirname(rel);
   const pkgInit = relDir === "." ? `${nm}/__init__.py` : `${relDir}/${nm}/__init__.py`;
-  return depFiles.filter(
-    (df) =>
-      df === pkgInit ||
-      (path.posix.dirname(df) === relDir && path.posix.basename(df, path.posix.extname(df)) === nm),
-  );
+  return depFiles.filter((df) => df === pkgInit || (path.posix.dirname(df) === relDir && path.posix.basename(df, path.posix.extname(df)) === nm));
 }
 
 function applyBrokenCallBindEvent(
@@ -323,6 +346,7 @@ function applyBrokenCallBindEvent(
   const expMod = expectedImportModule(rel, info.module, imp);
   if (imp.names.length === 0) {
     const asname = imp.asname || (expMod.includes(".") ? expMod.split(".")[0]! : expMod);
+    if (asname && !isCond) sigs.delete(asname);
     if (asname && expMod) {
       const cands = matchImportTargetFiles(rel, expMod, depFiles, files, scanRoots);
       if (cands.length === 1) {
@@ -384,96 +408,117 @@ export interface FileCallResolution {
   readonly resolvedCalls: readonly ResolvedCallBinding[];
 }
 
-export function resolveFileCallSites(
+function resolveWithScopedInlineImports(
   graph: GraphIR,
   rel: string,
-  scanRoots: readonly string[] = [],
-): FileCallResolution {
-  const files = graph.files;
-  const uses = graph.uses;
-  const info = ownGet(files, rel);
-  if (!info) return { fullSigs: new Map(), fullModFiles: new Map(), resolvedCalls: [] };
-  const depFiles = ownGet(uses, rel) ?? [];
-  const localTypeLine = new Map<string, number>();
-  for (const t of info.types) {
-    if (t.topLevel) localTypeLine.set(t.simpleName, Math.max(localTypeLine.get(t.simpleName) ?? 0, t.line));
+  info: GraphIR["files"][string],
+  depFiles: readonly string[],
+  scanRoots: readonly string[],
+  fullSigs: ReadonlyMap<string, ResolvedFnSig>,
+  fullModFiles: ReadonlyMap<string, string>,
+  localImpsByScope: ReadonlyMap<string, readonly GraphIR["files"][string]["imports"][number][]>,
+  scopeChain: readonly string[],
+  cs: GraphIR["files"][string]["callSites"][number],
+): { readonly sigs: ReadonlyMap<string, ResolvedFnSig>; readonly modFiles: ReadonlyMap<string, string> } {
+  const scopedSigs = new Map(fullSigs);
+  const scopedModFiles = new Map(fullModFiles);
+  for (let idx = scopeChain.length - 1; idx >= 0; idx -= 1) {
+    const localImps = localImpsByScope.get(scopeChain[idx]!);
+    if (!localImps || localImps.length === 0) continue;
+    if (idx > 0) {
+      for (const imp of localImps) applyBrokenCallBindEvent(graph, rel, info, depFiles, scanRoots, { kind: "imp", line: imp.line, imp }, scopedSigs, scopedModFiles);
+      continue;
+    }
+    const preBound = new Set<string>();
+    const postImps: GraphIR["files"][string]["imports"][number][] = [];
+    for (const imp of localImps) {
+      if (imp.line > cs.line) { postImps.push(imp); continue; }
+      applyBrokenCallBindEvent(graph, rel, info, depFiles, scanRoots, { kind: "imp", line: imp.line, imp }, scopedSigs, scopedModFiles);
+      for (const bn of importBoundNames(rel, info.module, imp)) preBound.add(bn);
+    }
+    const key = cs.module || cs.name;
+    if (!preBound.has(key) && !(cs.module && preBound.has(cs.module.split(".")[0]!))) {
+      for (const imp of postImps) applyBrokenCallBindEvent(graph, rel, info, depFiles, scanRoots, { kind: "imp", line: imp.line, imp }, scopedSigs, scopedModFiles);
+    }
   }
-  const inlineImpKeys = new Set(info.inlineImports.map((ii) => `${ii.line}:${ii.module}`));
+  return { sigs: scopedSigs, modFiles: scopedModFiles };
+}
+
+export function resolveFileCallSites(graph: GraphIR, rel: string, scanRoots: readonly string[] = []): FileCallResolution {
+  const info = ownGet(graph.files, rel);
+  if (!info) return { fullSigs: new Map(), fullModFiles: new Map(), resolvedCalls: [] };
+  const depFiles = ownGet(graph.uses, rel) ?? [];
+  const localTypeLine = new Map<string, number>();
+  for (const t of info.types) if (t.topLevel) localTypeLine.set(t.simpleName, Math.max(localTypeLine.get(t.simpleName) ?? 0, t.line));
+  const inlineScopeByKey = new Map<string, string>();
+  for (const ii of info.inlineImports) inlineScopeByKey.set(`${ii.line}:${ii.module}`, ii.function);
   const events: BindEvent[] = [];
+  const localImpsByScope = new Map<string, GraphIR["files"][string]["imports"][number][]>();
   for (const imp of info.imports) {
-    if (imp.typeOnly || imp.local || inlineImpKeys.has(`${imp.line}:${imp.module}`)) continue;
+    if (imp.typeOnly) continue;
+    const inlineKey = `${imp.line}:${imp.module}`;
+    if (imp.local || inlineScopeByKey.has(inlineKey)) {
+      const sc = imp.scope ?? inlineScopeByKey.get(inlineKey);
+      if (sc) {
+        const list = localImpsByScope.get(sc);
+        if (list) list.push(imp);
+        else localImpsByScope.set(sc, [imp]);
+      }
+      continue;
+    }
     events.push({ kind: "imp", line: imp.line, imp });
   }
+  for (const list of localImpsByScope.values()) list.sort((a, b) => a.line - b.line);
   for (const [nm, s] of Object.entries(info.fnSigs)) {
     if (s.reboundLine === undefined || s.reboundLine > s.line) events.push({ kind: "fn", line: s.line, name: nm, sig: s });
     if (s.reboundLine !== undefined) events.push({ kind: "unbind", line: s.reboundLine, name: nm });
   }
-  for (const fn of info.functions) {
-    if (fn.topLevel && !Object.hasOwn(info.fnSigs, fn.name)) {
-      events.push({ kind: "unbind", line: fn.line, name: fn.name });
-    }
-  }
+  for (const fn of info.functions) if (fn.topLevel && !Object.hasOwn(info.fnSigs, fn.name)) events.push({ kind: "unbind", line: fn.line, name: fn.name });
   for (const [tnm, tln] of localTypeLine) events.push({ kind: "type", line: tln, name: tnm });
   events.sort((a, b) => a.line - b.line || (a.kind === "unbind" ? 1 : 0) - (b.kind === "unbind" ? 1 : 0));
 
   const fullSigs = new Map<string, ResolvedFnSig>();
   const fullModFiles = new Map<string, string>();
   for (const ev of events) applyBrokenCallBindEvent(graph, rel, info, depFiles, scanRoots, ev, fullSigs, fullModFiles);
-
   if (info.callSites.length === 0) return { fullSigs, fullModFiles, resolvedCalls: [] };
 
   const topSigs = new Map<string, ResolvedFnSig>();
   const topModFiles = new Map<string, string>();
   let evIdx = 0;
-  const sortedCalls = [...info.callSites].sort((a, b) => a.line - b.line);
   const resolvedCalls: ResolvedCallBinding[] = [];
-
-  for (const cs of sortedCalls) {
+  for (const cs of [...info.callSites].sort((a, b) => a.line - b.line)) {
     while (evIdx < events.length && (events[evIdx]!.line < cs.line || (events[evIdx]!.line === cs.line && events[evIdx]!.kind !== "unbind"))) {
       applyBrokenCallBindEvent(graph, rel, info, depFiles, scanRoots, events[evIdx]!, topSigs, topModFiles);
       evIdx += 1;
     }
-    const activeSigs = cs.inFn ? fullSigs : topSigs;
-    const activeModFiles = cs.inFn ? fullModFiles : topModFiles;
-    let sig: ResolvedFnSig | undefined;
-    if (cs.module) {
-      const mf = activeModFiles.get(cs.module);
-      if (mf) sig = resolveReexportedFnSig(graph, mf, cs.name, scanRoots) ?? undefined;
-    } else {
-      sig = activeSigs.get(cs.name);
-    }
+    const scopeChain = cs.inFn ? lexicalScopeChain(cs.scope) : [];
+    const scoped = scopeChain.some((sc) => localImpsByScope.has(sc))
+      ? resolveWithScopedInlineImports(graph, rel, info, depFiles, scanRoots, fullSigs, fullModFiles, localImpsByScope, scopeChain, cs)
+      : null;
+    const activeSigs: ReadonlyMap<string, ResolvedFnSig> = scoped ? scoped.sigs : cs.inFn ? fullSigs : topSigs;
+    const activeModFiles: ReadonlyMap<string, string> = scoped ? scoped.modFiles : cs.inFn ? fullModFiles : topModFiles;
+    const sig = cs.module
+      ? (activeModFiles.get(cs.module) ? (resolveReexportedFnSig(graph, activeModFiles.get(cs.module)!, cs.name, scanRoots) ?? undefined) : undefined)
+      : activeSigs.get(cs.name);
     if (sig) resolvedCalls.push({ callSite: cs, sig });
   }
   return { fullSigs, fullModFiles, resolvedCalls };
 }
 
-export function checkBrokenCalls(
-  graph: GraphIR,
-  addV: (rule: string, detail: string) => void,
-  scanRoots: readonly string[] = [],
-): void {
-  const files = graph.files;
-  for (const rel of Object.keys(files).sort(cmpStr)) {
-    const info = ownGet(files, rel)!;
-    if (info.callSites.length === 0) continue;
-    const { resolvedCalls } = resolveFileCallSites(graph, rel, scanRoots);
-    for (const { callSite: cs, sig } of resolvedCalls) {
+export function checkBrokenCalls(graph: GraphIR, addV: (rule: string, detail: string) => void, scanRoots: readonly string[] = []): void {
+  for (const rel of Object.keys(graph.files).sort(cmpStr)) {
+    if (ownGet(graph.files, rel)!.callSites.length === 0) continue;
+    for (const { callSite: cs, sig } of resolveFileCallSites(graph, rel, scanRoots).resolvedCalls) {
       const callLbl = cs.module ? `${cs.module}.${cs.name}` : cs.name;
       if (!sig.hasVarKw && cs.kwArgs.length > 0) {
         const allowed = new Set(sig.kwNames);
         const bad = cs.kwArgs.filter((k) => !allowed.has(k));
         if (bad.length > 0) {
-          addV(
-            "broken_call",
-            `${rel}:${cs.line} call '${callLbl}(...)' passes unknown keyword argument(s) ${JSON.stringify(bad)} (target ${sig.file}:${sig.line} accepts ${JSON.stringify(sig.kwNames.slice(0, 8))}) | FIX: Update call site to match '${callLbl}' signature.`,
-          );
+          addV("broken_call", `${rel}:${cs.line} call '${callLbl}(...)' passes unknown keyword argument(s) ${JSON.stringify(bad)} (target ${sig.file}:${sig.line} accepts ${JSON.stringify(sig.kwNames.slice(0, 8))}) | FIX: Update call site to match '${callLbl}' signature.`);
         }
       }
       if (cs.unpackLen !== null && sig.fixedReturnTupleLen !== null && cs.unpackLen !== sig.fixedReturnTupleLen) {
-        addV(
-          "broken_call",
-          `${rel}:${cs.line} unpacks ${cs.unpackLen} values from '${callLbl}(...)', which always returns a ${sig.fixedReturnTupleLen}-tuple (${sig.file}:${sig.line}) | FIX: Fix tuple unpacking to match return arity.`,
-        );
+        addV("broken_call", `${rel}:${cs.line} unpacks ${cs.unpackLen} values from '${callLbl}(...)', which always returns a ${sig.fixedReturnTupleLen}-tuple (${sig.file}:${sig.line}) | FIX: Fix tuple unpacking to match return arity.`);
       }
     }
   }

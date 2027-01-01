@@ -4,6 +4,8 @@ import { isTestFilePath } from "../../../core/glob.ts";
 import { cmpStr } from "../../../core/graph.ts";
 import {
   expectedImportModule,
+  importBoundNames,
+  lexicalScopeChain,
   type CallEdge,
   type FileInfo,
   type FunctionFact,
@@ -13,6 +15,7 @@ import {
 
 export interface PyRawCall {
   readonly fromFn: string;
+  readonly impScope?: string;
   readonly recv: string;
   readonly target: string;
   readonly line: number;
@@ -24,13 +27,21 @@ export interface PyRawStateRef {
   readonly recv: string;
   readonly name: string;
   readonly fn: string;
+  readonly impScope?: string;
   readonly line: number;
   readonly mode: "read" | "write";
+}
+
+interface PyScopeBindings {
+  readonly syms: Map<string, { readonly file: string; readonly name: string }>;
+  readonly mods: Map<string, string>;
+  readonly boundNames: Set<string>;
 }
 
 interface PyImportBindings {
   readonly syms: ReadonlyMap<string, { readonly file: string; readonly name: string }>;
   readonly mods: ReadonlyMap<string, string>;
+  readonly byScope: ReadonlyMap<string, PyScopeBindings>;
 }
 
 interface StateEntry {
@@ -81,6 +92,63 @@ function initStateEntry(st: StateNode): StateEntry {
   return { base: st, readers, writers, seen };
 }
 
+function recordPyImportInto(
+  src: string,
+  curMod: string,
+  imp: FileInfo["imports"][number],
+  hasRootInit: boolean,
+  resolveMod: (srcF: string, modKey: string) => string | null,
+  target: PyScopeBindings,
+): void {
+  const bound = importBoundNames(src, curMod, imp);
+  for (const bn of bound) target.boundNames.add(bn);
+  const baseMod = resolveImportBase(src, curMod, imp, hasRootInit);
+  if (baseMod === null) {
+    for (const bn of bound) { target.syms.delete(bn); target.mods.delete(bn); }
+    return;
+  }
+  if (imp.names.length > 0) {
+    imp.names.forEach((nm, idx) => {
+      if (nm === "*") return;
+      const al = imp.aliases[idx] ?? nm;
+      const subDst = baseMod ? resolveMod(src, `${baseMod}.${nm}`) : resolveMod(src, nm);
+      if (subDst) {
+        target.mods.set(al, subDst);
+        target.syms.delete(al);
+      } else if (baseMod) {
+        const modDst = resolveMod(src, baseMod);
+        if (modDst) { target.syms.set(al, { file: modDst, name: nm }); target.mods.delete(al); }
+        else { target.syms.delete(al); target.mods.delete(al); }
+      } else {
+        target.syms.delete(al);
+        target.mods.delete(al);
+      }
+    });
+  } else if (baseMod) {
+    if (imp.asname) {
+      const modDst = resolveMod(src, baseMod);
+      if (modDst) target.mods.set(imp.asname, modDst);
+      else target.mods.delete(imp.asname);
+      target.syms.delete(imp.asname);
+    } else if (!baseMod.includes(".")) {
+      const modDst = resolveMod(src, baseMod);
+      if (modDst) target.mods.set(baseMod, modDst);
+      else target.mods.delete(baseMod);
+      target.syms.delete(baseMod);
+    } else {
+      const top = baseMod.split(".")[0]!;
+      if (!target.mods.has(top)) {
+        const topDst = resolveMod(src, top);
+        if (topDst) target.mods.set(top, topDst);
+      }
+      const fullDst = resolveMod(src, baseMod);
+      if (fullDst) target.mods.set(baseMod, fullDst);
+      else target.mods.delete(baseMod);
+      target.syms.delete(top);
+    }
+  }
+}
+
 function buildPyImportBindings(
   src: string,
   info: FileInfo,
@@ -88,44 +156,56 @@ function buildPyImportBindings(
   hasRootInit: boolean,
   resolveMod: (srcF: string, modKey: string) => string | null,
 ): PyImportBindings {
-  const syms = new Map<string, { readonly file: string; readonly name: string }>();
-  const mods = new Map<string, string>();
+  const top: PyScopeBindings = { syms: new Map(), mods: new Map(), boundNames: new Set() };
+  const byScope = new Map<string, PyScopeBindings>();
   const curMod = fileToMod.get(src) ?? "";
   for (const imp of info.imports) {
     if (imp.typeOnly) continue;
-    const baseMod = resolveImportBase(src, curMod, imp, hasRootInit);
-    if (baseMod === null) continue;
-    if (imp.names.length > 0) {
-      imp.names.forEach((nm, idx) => {
-        if (nm === "*") return;
-        const al = imp.aliases[idx] ?? nm;
-        const subDst = baseMod ? resolveMod(src, `${baseMod}.${nm}`) : resolveMod(src, nm);
-        if (subDst) {
-          mods.set(al, subDst);
-        } else if (baseMod) {
-          const modDst = resolveMod(src, baseMod);
-          if (modDst) syms.set(al, { file: modDst, name: nm });
-        }
-      });
-    } else if (baseMod) {
-      if (imp.asname) {
-        const modDst = resolveMod(src, baseMod);
-        if (modDst) mods.set(imp.asname, modDst);
-      } else if (!baseMod.includes(".")) {
-        const modDst = resolveMod(src, baseMod);
-        if (modDst) mods.set(baseMod, modDst);
-      } else {
-        const top = baseMod.split(".")[0]!;
-        if (!mods.has(top)) {
-          const topDst = resolveMod(src, top);
-          if (topDst) mods.set(top, topDst);
-        }
-        const fullDst = resolveMod(src, baseMod);
-        if (fullDst) mods.set(baseMod, fullDst);
+    if (imp.local) {
+      if (!imp.scope) continue;
+      let sc = byScope.get(imp.scope);
+      if (!sc) {
+        sc = { syms: new Map(), mods: new Map(), boundNames: new Set() };
+        byScope.set(imp.scope, sc);
       }
+      recordPyImportInto(src, curMod, imp, hasRootInit, resolveMod, sc);
+    } else {
+      recordPyImportInto(src, curMod, imp, hasRootInit, resolveMod, top);
     }
   }
-  return { syms, mods };
+  return { syms: top.syms, mods: top.mods, byScope };
+}
+
+function lookupScopedSym(
+  binds: PyImportBindings,
+  scopeChain: readonly string[],
+  name: string,
+): { readonly hit?: { readonly file: string; readonly name: string }; readonly shadowed: boolean } {
+  for (const sc of scopeChain) {
+    const sb = binds.byScope.get(sc);
+    if (!sb) continue;
+    const hit = sb.syms.get(name);
+    if (hit) return { hit, shadowed: true };
+    if (sb.boundNames.has(name)) return { shadowed: true };
+  }
+  const topHit = binds.syms.get(name);
+  return topHit ? { hit: topHit, shadowed: false } : { shadowed: false };
+}
+
+function lookupScopedMod(
+  binds: PyImportBindings,
+  scopeChain: readonly string[],
+  modKey: string,
+): string | null {
+  const root = modKey.split(".")[0]!;
+  for (const sc of scopeChain) {
+    const sb = binds.byScope.get(sc);
+    if (!sb) continue;
+    const hit = sb.mods.get(modKey);
+    if (hit) return hit;
+    if (sb.boundNames.has(modKey) || sb.boundNames.has(root)) return null;
+  }
+  return binds.mods.get(modKey) ?? null;
 }
 
 interface PyCallContext {
@@ -142,11 +222,17 @@ function resolvePyClassRef(
   src: string,
   binds: PyImportBindings,
   clsName: string,
+  scopeChain: readonly string[] = [],
 ): { readonly file: string; readonly name: string } | null {
+  const { hit: localOrTop, shadowed } = lookupScopedSym(binds, scopeChain, clsName);
+  if (shadowed) {
+    if (!localOrTop) return null;
+    const fin = ctx.followSym(localOrTop.file, localOrTop.name);
+    return ctx.typeLookup.has(`${fin.file}\0${fin.name}`) ? fin : null;
+  }
   if (ctx.typeLookup.has(`${src}\0${clsName}`)) return { file: src, name: clsName };
-  const imp = binds.syms.get(clsName);
-  if (imp) {
-    const fin = ctx.followSym(imp.file, imp.name);
+  if (localOrTop) {
+    const fin = ctx.followSym(localOrTop.file, localOrTop.name);
     if (ctx.typeLookup.has(`${fin.file}\0${fin.name}`)) return fin;
   }
   const hits = ctx.prodTypesByName.get(clsName);
@@ -181,13 +267,15 @@ function resolvePyCallTarget(
   binds: PyImportBindings,
   importedFiles: ReadonlySet<string>,
   rc: PyRawCall,
+  scopeChain: readonly string[],
 ): { readonly dstFile: string; readonly dstFnName: string } | null {
   if (rc.recv === "") {
-    const impHit = binds.syms.get(rc.target);
+    const { hit: impHit, shadowed } = lookupScopedSym(binds, scopeChain, rc.target);
     if (impHit) {
       const fin = ctx.followSym(impHit.file, impHit.name);
       return { dstFile: fin.file, dstFnName: fin.name };
     }
+    if (shadowed) return null;
     return ctx.fnLookup.has(`${src}\0${rc.target}`) || ctx.typeLookup.has(`${src}\0${rc.target}`)
       ? { dstFile: src, dstFnName: rc.target }
       : null;
@@ -200,14 +288,14 @@ function resolvePyCallTarget(
     const t = ctx.typeLookup.get(`${src}\0${rc.recv.slice(6)}`);
     for (const rawBase of t?.bases ?? []) {
       const tail = (rawBase.split("[")[0] ?? "").split(".").pop()?.trim() ?? "";
-      const baseRef = tail ? resolvePyClassRef(ctx, src, binds, tail) : null;
+      const baseRef = tail ? resolvePyClassRef(ctx, src, binds, tail, scopeChain) : null;
       const hit = baseRef ? resolvePyClassMethod(ctx, baseRef.file, baseRef.name, rc.target) : null;
       if (hit) return { dstFile: hit.file, dstFnName: hit.fn };
     }
     return null;
   }
   if (rc.recv.startsWith("type:")) {
-    const clsRef = resolvePyClassRef(ctx, src, binds, rc.recv.slice(5));
+    const clsRef = resolvePyClassRef(ctx, src, binds, rc.recv.slice(5), scopeChain);
     const hit = clsRef ? resolvePyClassMethod(ctx, clsRef.file, clsRef.name, rc.target) : null;
     return hit ? { dstFile: hit.file, dstFnName: hit.fn } : null;
   }
@@ -218,7 +306,7 @@ function resolvePyCallTarget(
     const pick = impCands.length === 1 ? impCands[0]! : cands.length === 1 ? cands[0]! : null;
     return pick ? { dstFile: pick.file, dstFnName: `${pick.owner}.${rc.target}` } : null;
   }
-  const mf = binds.mods.get(rc.recv);
+  const mf = lookupScopedMod(binds, scopeChain, rc.recv);
   if (!mf) return null;
   const fin = ctx.followSym(mf, rc.target);
   return { dstFile: fin.file, dstFnName: fin.name };
@@ -284,24 +372,43 @@ export function buildPythonDataflow(
 
   for (const src of Object.keys(files).sort(cmpStr)) {
     const binds = bindingsByFile.get(src)!;
-    const importedFiles = new Set<string>([
+    const topImportedFiles = new Set<string>([
       ...binds.mods.values(),
       ...[...binds.syms.values()].map((s) => followSym(s.file, s.name).file),
     ]);
+    const scopedImpCache = new Map<string, Set<string>>();
+    const importedFilesForScope = (scopeKey: string, scopeChain: readonly string[]): ReadonlySet<string> => {
+      if (scopeChain.length === 0 || binds.byScope.size === 0) return topImportedFiles;
+      const hit = scopedImpCache.get(scopeKey);
+      if (hit) return hit;
+      const merged = new Set<string>(topImportedFiles);
+      for (const sc of scopeChain) {
+        const sb = binds.byScope.get(sc);
+        if (!sb) continue;
+        for (const mf of sb.mods.values()) merged.add(mf);
+        for (const s of sb.syms.values()) merged.add(followSym(s.file, s.name).file);
+      }
+      scopedImpCache.set(scopeKey, merged);
+      return merged;
+    };
     for (const rc of rawCallsByFile.get(src) ?? []) {
-      const resolved = resolvePyCallTarget(callCtx, src, binds, importedFiles, rc);
+      const scopeKey = rc.impScope ?? rc.fromFn;
+      const scopeChain = lexicalScopeChain(scopeKey);
+      const resolved = resolvePyCallTarget(callCtx, src, binds, importedFilesForScope(scopeKey, scopeChain), rc, scopeChain);
       if (!resolved) continue;
       const { dstFile, dstFnName } = resolved;
       const targetFn = fnLookup.get(`${dstFile}\0${dstFnName}`);
       const targetType = targetFn ? undefined : typeLookup.get(`${dstFile}\0${dstFnName}`);
       if (!targetFn && !targetType) continue;
-      const ck = `${src}\0${rc.fromFn}\0${dstFile}\0${dstFnName}\0${rc.line}`;
+      const ck = `${src}\0${scopeKey}\0${dstFile}\0${dstFnName}\0${rc.line}`;
       if (seenCalls.has(ck)) continue;
       seenCalls.add(ck);
       const initFn = targetType ? fnLookup.get(`${dstFile}\0${dstFnName}.__init__`) : undefined;
       const resolvedFn = targetFn ?? initFn;
       callEdges.push({
-        fromFile: src, fromFn: rc.fromFn, toFile: dstFile, toFn: dstFnName, line: rc.line,
+        fromFile: src, fromFn: rc.fromFn,
+        ...(rc.impScope && rc.impScope !== rc.fromFn ? { fromScope: rc.impScope } : {}),
+        toFile: dstFile, toFn: dstFnName, line: rc.line,
         inLoop: rc.inLoop, isAsync: rc.isAsync,
         argTypes: resolvedFn ? resolvedFn.paramTypes.slice(0, 6) : [],
         returnType: targetFn ? targetFn.returnType : (targetType?.name ?? "unknown"),
@@ -311,16 +418,17 @@ export function buildPythonDataflow(
 
     if (isTestFilePath(src)) continue;
     for (const ref of rawStateRefsByFile.get(src) ?? []) {
+      const scopeChain = lexicalScopeChain(ref.impScope ?? ref.fn);
       let target: { readonly file: string; readonly name: string } | null = null;
       if (ref.recv === "") {
-        const impHit = binds.syms.get(ref.name);
+        const { hit: impHit } = lookupScopedSym(binds, scopeChain, ref.name);
         if (impHit) target = followSym(impHit.file, impHit.name);
       } else {
-        const mf = binds.mods.get(ref.recv);
+        const mf = lookupScopedMod(binds, scopeChain, ref.recv);
         if (mf) {
           target = followSym(mf, ref.name);
         } else {
-          const symHit = binds.syms.get(ref.recv);
+          const { hit: symHit } = lookupScopedSym(binds, scopeChain, ref.recv);
           if (symHit) target = followSym(symHit.file, symHit.name);
         }
       }

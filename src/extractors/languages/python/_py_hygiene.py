@@ -281,12 +281,14 @@ def extract_dynamic_imports(
     node: ast.AST | None,
     cur_fn: str | None,
     type_only: bool,
+    cur_scope: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Extract importlib.import_module / import_module / __import__ calls from node and shallow descendants."""
     if node is None:
         return [], []
     imps: list[dict[str, Any]] = []
     inline_imps: list[dict[str, Any]] = []
+    scope_d: dict[str, Any] = {"scope": cur_scope} if (cur_fn is not None and cur_scope) else {}
     for n in (node, *walk_shallow(node)):
         if not isinstance(n, ast.Call):
             continue
@@ -315,7 +317,7 @@ def extract_dynamic_imports(
         imps.append({
             "module": mod, "topModule": "" if lvl > 0 else (mod.split(".")[0] if mod else ""), "asname": "",
             "names": [], "aliases": [], "level": lvl, "typeOnly": type_only,
-            "local": cur_fn is not None, "line": n.lineno,
+            "local": cur_fn is not None, "line": n.lineno, **scope_d,
         })
         if cur_fn is not None and not type_only:
             inline_imps.append({"line": n.lineno, "function": cur_fn, "module": spec})

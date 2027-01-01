@@ -34,6 +34,7 @@ export interface ImportFact {
   readonly level: number;
   readonly typeOnly: boolean;
   readonly local?: boolean;
+  readonly scope?: string;
   readonly conditional?: boolean;
   readonly line: number;
 }
@@ -218,6 +219,7 @@ export interface DoorNode {
 export interface CallEdge {
   readonly fromFile: string;
   readonly fromFn: string;
+  readonly fromScope?: string;
   readonly toFile: string;
   readonly toFn: string;
   readonly line: number;
@@ -403,4 +405,45 @@ export function expectedImportModule(
   const up = imp.level - 1;
   const kept = up === 0 ? pkgParts : pkgParts.slice(0, Math.max(0, pkgParts.length - up));
   return imp.module ? [...kept, imp.module].join(".") : kept.join(".");
+}
+
+/** Return lexical scope chain from innermost to outermost (e.g. ["outer.<locals>.inner", "outer"]). */
+export function lexicalScopeChain(scope: string | undefined): string[] {
+  if (!scope || scope === "<module>") return [];
+  const out: string[] = [scope];
+  let cur = scope;
+  while (true) {
+    const idx = cur.lastIndexOf(".<locals>.");
+    if (idx <= 0) break;
+    cur = cur.slice(0, idx);
+    out.push(cur);
+  }
+  return out;
+}
+
+/** Return top-level root scope name (stripping any nested `.<locals>.*` suffix). */
+export function rootScopeName(scope: string): string {
+  const idx = scope.indexOf(".<locals>.");
+  return idx > 0 ? scope.slice(0, idx) : scope;
+}
+
+/** Return all local binding names introduced by an import statement (regardless of whether target resolves in-repo). */
+export function importBoundNames(
+  rel: string,
+  mod: string | null,
+  imp: Pick<ImportFact, "module" | "asname" | "names" | "aliases" | "level">,
+): string[] {
+  if (imp.names.length === 0) {
+    if (imp.asname) return [imp.asname];
+    const expMod = expectedImportModule(rel, mod, imp);
+    if (!expMod) return [];
+    return expMod.includes(".") ? [expMod, expMod.split(".")[0]!] : [expMod];
+  }
+  if (imp.names.includes("*")) return imp.asname ? [imp.asname] : [];
+  const out: string[] = [];
+  imp.names.forEach((nm, i) => {
+    const al = imp.aliases[i] ?? nm;
+    if (al) out.push(al);
+  });
+  return out;
 }

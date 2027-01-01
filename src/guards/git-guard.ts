@@ -12,7 +12,6 @@ import type { JsonObject } from "../core/ir.ts";
 import {
   checkAppendOnlyLedger,
   checkBaselineRatchet,
-  checkContractRatchet,
   checkIsolatedFileCommit,
   checkMergeLedgerPreservation,
   DEFAULT_BASELINE_REL,
@@ -35,6 +34,7 @@ import {
   maximalCommits,
   mergeHooksCfgs,
   resolveSubPrefix,
+  runContractRatchetForTarget,
   runGit,
   runGitPaths,
   stripSubPrefix,
@@ -304,7 +304,7 @@ export function cmdPreMergeCommit(repo: string, runGates = true): string[] {
   const seenE = new Set<string>();
   for (const pref of [...(repoHasHead ? ["HEAD"] : []), ...mergeHeads]) {
     if (hasBlob(repo, pref, contractRel) || staged.includes(contractRel)) {
-      for (const e of checkContractRatchet(gitShowText(repo, `${pref}:${contractRel}`), newC, contractRel)) {
+      for (const e of runContractRatchetForTarget(repo, { staged: true }, subPrefix, contractRel, gitShowText(repo, `${pref}:${contractRel}`), newC)) {
         if (!seenE.has(e)) { seenE.add(e); errors.push(e); }
       }
     }
@@ -386,7 +386,7 @@ export function cmdPreCommit(repo: string, runGates = true): string[] {
       : repoHasHead
         ? [gitShowText(repo, `HEAD:${contractRel}`)]
         : [null];
-    for (const oldC of oldTexts) addErr(checkContractRatchet(oldC, newC, contractRel));
+    for (const oldC of oldTexts) addErr(runContractRatchetForTarget(repo, { staged: true }, subPrefix, contractRel, oldC, newC));
   }
   const newB = gitShowText(repo, `:${baselineRel}`);
   if (staged.includes(baselineRel) || (baselines.orphanBaseCommits.length > 0 && newB !== null)) {

@@ -5,7 +5,15 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { isRelativeEscape, safeRepoBase, walkRepoFilesSafe } from "./contract-fs.ts";
+import {
+  DEFAULT_SCAN_EXCLUDES,
+  DEFAULT_SCAN_EXTENSIONS,
+  DEFAULT_SCAN_ROOTS,
+  isRelativeEscape,
+  normalizeContractRootPath,
+  safeRepoBase,
+  walkRepoFilesSafe,
+} from "./contract-fs.ts";
 import { globHasTraversal, matchGlob } from "./glob.ts";
 import type { JsonObject } from "./ir.ts";
 
@@ -147,6 +155,55 @@ export function classifyLayer(relPath: string, contract: JsonObject): string | n
     }
   }
   return null;
+}
+
+/** Filter repo-relative paths by a contract's scan_roots/test_roots, scan_extensions, and scan_excludes. */
+export function filterPathsByContractScan(
+  relPaths: readonly string[],
+  contract: JsonObject,
+  opts?: { readonly useDefaults?: boolean },
+): string[] {
+  const useDefaults = opts?.useDefaults ?? false;
+  const rawRoots = contract.scan_roots;
+  const hasExplicitRoots = Array.isArray(rawRoots) && rawRoots.some((r) => typeof r === "string" && r.trim().length > 0);
+  let roots: string[] | null = null;
+  if (hasExplicitRoots || useDefaults) {
+    const baseRoots = hasExplicitRoots ? (rawRoots as unknown[]) : DEFAULT_SCAN_ROOTS;
+    roots = baseRoots
+      .filter((r): r is string => typeof r === "string" && r.trim().length > 0)
+      .map(normalizeContractRootPath);
+    if (Array.isArray(contract.test_roots)) {
+      for (const tr of contract.test_roots) {
+        if (typeof tr === "string" && tr.trim().length > 0) {
+          const nr = normalizeContractRootPath(tr);
+          if (!roots.includes(nr)) roots.push(nr);
+        }
+      }
+    }
+  }
+  const rawExts = contract.scan_extensions;
+  const hasExplicitExts = Array.isArray(rawExts) && rawExts.some((e) => typeof e === "string" && e.trim().length > 0);
+  const extSet = new Set(
+    hasExplicitExts
+      ? (rawExts as unknown[]).filter((e): e is string => typeof e === "string" && e.trim().length > 0)
+      : DEFAULT_SCAN_EXTENSIONS,
+  );
+  const rawExcl = "scan_excludes" in contract ? contract.scan_excludes : DEFAULT_SCAN_EXCLUDES;
+  const excludes = Array.isArray(rawExcl)
+    ? rawExcl.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+    : [];
+  const matchAnyRoot = roots === null || roots.includes(".");
+  const out: string[] = [];
+  for (const raw of relPaths) {
+    if (typeof raw !== "string") continue;
+    const norm = raw.trim().replaceAll("\\", "/").replace(/^(?:\.\/)+/, "");
+    if (!norm || norm.startsWith("/") || path.isAbsolute(norm) || globHasTraversal(norm)) continue;
+    if (!matchAnyRoot && roots !== null && !roots.some((r) => norm === r || norm.startsWith(`${r}/`))) continue;
+    if (!extSet.has(path.posix.extname(norm))) continue;
+    if (excludes.some((ex) => matchGlob(norm, ex))) continue;
+    out.push(norm);
+  }
+  return out;
 }
 
 export function getHooksConfig(contract: unknown): HooksConfig {

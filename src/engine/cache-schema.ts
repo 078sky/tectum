@@ -141,6 +141,7 @@ function isValidCallEdge(val: unknown): boolean {
     isPlainObject(val) &&
     typeof val.fromFile === "string" &&
     typeof val.fromFn === "string" &&
+    (val.fromScope === undefined || typeof val.fromScope === "string") &&
     typeof val.toFile === "string" &&
     typeof val.toFn === "string" &&
     typeof val.line === "number" &&

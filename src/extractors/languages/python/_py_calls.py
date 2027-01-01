@@ -6,9 +6,9 @@ import ast
 from typing import Any
 
 from _py_types import (
-    MATCH_CLS, TRY_TYPES, TYPE_ALIAS_CLS, ScopedNodeVisitor, collect_local_bindings,
+    MATCH_CLS, TRY_TYPES, TYPE_ALIAS_CLS, ScopedNodeVisitor,
     collect_match_pattern_names, collect_target_names, collect_walrus_targets,
-    dotted_name, is_main_guard, is_overload_fn, is_type_checking_guard,
+    dotted_name, is_main_guard, is_overload_fn, is_type_checking_guard, tc_guard_root,
 )
 
 SAFE_SIG_DECS = frozenset({"staticmethod", "classmethod", "property", "lru_cache", "cache", "contextmanager", "asynccontextmanager"})
@@ -37,17 +37,10 @@ def _fixed_return_tuple_len(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> int |
 
 def _extract_bool_default_false_params(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> list[dict[str, Any]]:
     """Return parameters whose default value is literally `False` (positional index or None for kw-only)."""
-    out: list[dict[str, Any]] = []
     pos_params = [*fn.args.posonlyargs, *fn.args.args]
-    defaults = fn.args.defaults
-    offset = len(pos_params) - len(defaults)
-    for i, d in enumerate(defaults):
-        if isinstance(d, ast.Constant) and d.value is False:
-            idx = offset + i
-            out.append({"name": pos_params[idx].arg, "posIndex": idx})
-    for param, d in zip(fn.args.kwonlyargs, fn.args.kw_defaults):
-        if isinstance(d, ast.Constant) and d.value is False:
-            out.append({"name": param.arg, "posIndex": None})
+    offset = len(pos_params) - len(fn.args.defaults)
+    out = [{"name": pos_params[offset + i].arg, "posIndex": offset + i} for i, d in enumerate(fn.args.defaults) if isinstance(d, ast.Constant) and d.value is False]
+    out.extend({"name": p.arg, "posIndex": None} for p, d in zip(fn.args.kwonlyargs, fn.args.kw_defaults) if isinstance(d, ast.Constant) and d.value is False)
     return out
 
 
@@ -130,21 +123,15 @@ def _collect_top_fn_sigs(tree: ast.Module) -> tuple[dict[str, Any], set[str], bo
                 fn_sigs[st.name] = _merge_sig(fn_sigs[st.name], sig) if (conditional and st.name in fn_sigs) else sig
             elif isinstance(st, ast.ClassDef):
                 top_cls_names.add(st.name)
-            elif isinstance(st, (ast.Assign, ast.AnnAssign)):
-                tgts = st.targets if isinstance(st, ast.Assign) else [st.target]
+            elif isinstance(st, (ast.Assign, ast.AnnAssign, ast.Expr)):
                 bound: set[str] = set()
-                for t in tgts:
-                    collect_target_names(t, bound)
+                if isinstance(st, (ast.Assign, ast.AnnAssign)):
+                    for t in (st.targets if isinstance(st, ast.Assign) else [st.target]):
+                        collect_target_names(t, bound)
                 if st.value is not None:
                     collect_walrus_targets(st.value, bound)
                 end_ln = getattr(st, "end_lineno", st.lineno) or st.lineno
                 for nm in bound:
-                    _mark_rebound(fn_sigs, nm, end_ln, imported_names, has_star_import)
-            elif isinstance(st, ast.Expr):
-                bound_w: set[str] = set()
-                collect_walrus_targets(st.value, bound_w)
-                end_ln = getattr(st, "end_lineno", st.lineno) or st.lineno
-                for nm in bound_w:
                     _mark_rebound(fn_sigs, nm, end_ln, imported_names, has_star_import)
             elif isinstance(st, ast.If):
                 if is_type_checking_guard(st.test, tc_names, typing_aliases):
@@ -175,9 +162,8 @@ class _CallVisitor(ScopedNodeVisitor):
         self.call_sites, self.imported_names, self.has_star_import = call_sites, imported_names, has_star_import
         self.top_fn_names, self.top_cls_names, self.tc_names, self.typing_aliases = top_fn_names, top_cls_names, tc_names, typing_aliases
         self.fn_depth = self.cls_depth = 0
+        self._scope_stack: list[str] = ["<module>"]
         self._active_top_fn: str | None = None
-        self._active_top_cls: str | None = None
-        self._active_top_method: str | None = None
         self._active_class: str | None = None
         self._active_method: str | None = None
         self._in_main_guard = self._in_type_checking = False
@@ -193,13 +179,13 @@ class _CallVisitor(ScopedNodeVisitor):
         self.local_dc_aliases: set[str] = set(); self.local_dc_ser_aliases: set[str] = set()
 
     def _cur_scope(self) -> str:
-        if self._in_main_guard:
-            return "__main__"
-        if self._active_top_fn is not None:
-            return self._active_top_fn
-        if self._active_top_cls is not None and self._active_top_method is not None:
-            return f"{self._active_top_cls}.{self._active_top_method}"
-        return "<module>"
+        return self._scope_stack[-1]
+
+    def _is_tc_if(self, test: ast.expr) -> bool:
+        if not is_type_checking_guard(test, self.tc_names, self.typing_aliases):
+            return False
+        root = tc_guard_root(test)
+        return root is None or self.lookup_local_binding(root) != "local"
 
     def _add_local_fn_ref(self, name: str, is_cls: bool = False) -> None:
         self.fn_local_refs.setdefault(self._cur_scope(), set()).add(name)
@@ -225,67 +211,68 @@ class _CallVisitor(ScopedNodeVisitor):
             self.member_refs.add(attr)
 
     def _visit_fn_header(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-        for d in node.decorator_list:
-            self.visit(d)
-        for default in (*node.args.defaults, *node.args.kw_defaults):
-            if default is not None:
-                self.visit(default)
+        for e in (*node.decorator_list, *node.args.defaults, *node.args.kw_defaults):
+            if e is not None:
+                self.visit(e)
         prev_tc = self._in_type_checking
         self._in_type_checking = True
-        anns = [a.annotation for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs) if a.annotation is not None]
-        for extra in (node.args.vararg, node.args.kwarg):
-            if extra and extra.annotation is not None:
-                anns.append(extra.annotation)
+        for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs, node.args.vararg, node.args.kwarg):
+            if a is not None and a.annotation is not None:
+                self.visit(a.annotation)
         if node.returns is not None:
-            anns.append(node.returns)
-        for ann in anns:
-            self.visit(ann)
+            self.visit(node.returns)
         self._in_type_checking = prev_tc
 
     def visit_If(self, node: ast.If) -> None:
-        if self.fn_depth == 0 and self.cls_depth == 0:
-            if is_main_guard(node):
-                self.visit(node.test)
-                prev_m = self._in_main_guard
-                self._in_main_guard = True
-                for st in node.body:
-                    self.visit(st)
-                self._in_main_guard = prev_m
-                for st in node.orelse:
-                    self.visit(st)
-                return
-            if is_type_checking_guard(node.test, self.tc_names, self.typing_aliases):
-                prev_tc = self._in_type_checking
-                self._in_type_checking = True
-                for st in node.body:
-                    self.visit(st)
-                self._in_type_checking = prev_tc
-                for st in node.orelse:
-                    self.visit(st)
-                return
+        if self.fn_depth == 0 and self.cls_depth == 0 and is_main_guard(node):
+            self.visit(node.test)
+            prev_m = self._in_main_guard
+            self._in_main_guard = True
+            self._scope_stack.append("__main__")
+            for st in node.body:
+                self.visit(st)
+            self._scope_stack.pop()
+            self._in_main_guard = prev_m
+            for st in node.orelse:
+                self.visit(st)
+            return
+        if self._is_tc_if(node.test):
+            prev_tc = self._in_type_checking
+            self._in_type_checking = True
+            for st in node.body:
+                self.visit(st)
+            self._in_type_checking = prev_tc
+            for st in node.orelse:
+                self.visit(st)
+            return
         self.generic_visit(node)
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         self._visit_fn_header(node)
-        saved = self.scopes
-        self.scopes = [(sc, False) for sc, is_cls in saved if not is_cls]
-        self.scopes.append((collect_local_bindings(node), False))
-        prev_top, prev_top_m, prev_method = self._active_top_fn, self._active_top_method, self._active_method
+        saved, imp_key, fn_bound = self.enter_fn_scope(node, self.tc_names, self.typing_aliases)
+        prev_top, prev_method = self._active_top_fn, self._active_method
         prev_ldc, prev_ldcs = self.local_dc_aliases, self.local_dc_ser_aliases
-        self.local_dc_aliases, self.local_dc_ser_aliases = set(prev_ldc), set(prev_ldcs)
-        if self.fn_depth == 0 and self.cls_depth == 0:
+        prev_tc, prev_ta = set(self.tc_names), set(self.typing_aliases)
+        self.local_dc_aliases, self.local_dc_ser_aliases = prev_ldc - fn_bound, prev_ldcs - fn_bound
+        parent_sc = self._scope_stack[-1]
+        if self.fn_depth == 0 and self.cls_depth == 0 and parent_sc == "<module>":
             self._active_top_fn = node.name
-        elif self.fn_depth == 0 and self.cls_depth > 0:
+            new_sc = node.name
+        elif self._active_class is not None and self._active_method is None:
             self._active_method = node.name
-            if self.cls_depth == 1:
-                self._active_top_method = node.name
+            new_sc = f"{self._active_class}.{node.name}" if parent_sc == "<module>" else f"{parent_sc}.{node.name}"
+        else:
+            new_sc = f"{parent_sc}.<locals>.{node.name}"
+        self._scope_stack.append(new_sc)
         self.fn_depth += 1
         for st in node.body:
             self.visit(st)
         self.fn_depth -= 1
-        self._active_top_fn, self._active_top_method, self._active_method = prev_top, prev_top_m, prev_method
+        self._scope_stack.pop()
+        self._active_top_fn, self._active_method = prev_top, prev_method
         self.local_dc_aliases, self.local_dc_ser_aliases = prev_ldc, prev_ldcs
-        self.scopes = saved
+        self.tc_names, self.typing_aliases = prev_tc, prev_ta
+        self.exit_fn_scope(saved, imp_key)
 
     visit_AsyncFunctionDef = visit_FunctionDef
 
@@ -296,6 +283,13 @@ class _CallVisitor(ScopedNodeVisitor):
                 cls_bound.difference_update(st.names)
                 continue
             if isinstance(st, ast.If):
+                if self._is_tc_if(st.test):
+                    prev_tc = self._in_type_checking
+                    self._in_type_checking = True
+                    self._visit_class_stmts(st.body, cls_bound, cls_globs)
+                    self._in_type_checking = prev_tc
+                    self._visit_class_stmts(st.orelse, cls_bound, cls_globs)
+                    continue
                 self.visit(st.test)
                 self._visit_class_stmts(st.body, cls_bound, cls_globs)
                 self._visit_class_stmts(st.orelse, cls_bound, cls_globs)
@@ -340,26 +334,23 @@ class _CallVisitor(ScopedNodeVisitor):
             cls_bound.update(new_names - cls_globs)
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
-        for d in node.decorator_list:
-            self.visit(d)
-        for b in node.bases:
-            self.visit(b)
-        for kw in node.keywords:
-            self.visit(kw.value)
+        for e in (*node.decorator_list, *node.bases, *(kw.value for kw in node.keywords)):
+            self.visit(e)
         cls_bound: set[str] = set()
         cls_globs: set[str] = set()
-        prev_cls, prev_top_cls, prev_top_m, prev_method = self._active_class, self._active_top_cls, self._active_top_method, self._active_method
-        self._active_class = node.name
-        self._active_method = None
-        if self.fn_depth == 0 and self.cls_depth == 0:
-            self._active_top_cls = node.name
-            self._active_top_method = None
+        prev_cls, prev_method = self._active_class, self._active_method
+        self._active_class, self._active_method = node.name, None
+        pushed_sc = self._scope_stack[-1] != "<module>"
+        if pushed_sc:
+            self._scope_stack.append(f"{self._scope_stack[-1]}.<locals>.{node.name}")
         self.cls_depth += 1
         self.scopes.append((cls_bound, True))
         self._visit_class_stmts(node.body, cls_bound, cls_globs)
         self.scopes.pop()
         self.cls_depth -= 1
-        self._active_class, self._active_top_cls, self._active_top_method, self._active_method = prev_cls, prev_top_cls, prev_top_m, prev_method
+        if pushed_sc:
+            self._scope_stack.pop()
+        self._active_class, self._active_method = prev_cls, prev_method
 
     def _visit_lambda_body(self, body: ast.AST) -> None:
         self.fn_depth += 1
@@ -370,28 +361,40 @@ class _CallVisitor(ScopedNodeVisitor):
         self.visit_lambda_scoped(node, self._visit_lambda_body)
 
     def visit_Import(self, node: ast.Import) -> None:
+        if self._in_type_checking:
+            return
         tgt = self.local_dc_aliases if self.fn_depth > 0 else self.dc_aliases
         for a in node.names:
+            al = a.asname or a.name
             if a.name == "dataclasses":
-                tgt.add(a.asname or a.name)
+                tgt.add(al)
+            elif a.name in ("typing", "typing_extensions"):
+                self.typing_aliases.add(al)
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
-        if node.level == 0 and node.module == "dataclasses":
+        if self._in_type_checking or node.level != 0:
+            return
+        if node.module == "dataclasses":
             tgt = self.local_dc_ser_aliases if self.fn_depth > 0 else self.dc_ser_aliases
             for a in node.names:
                 if a.name in _PY_SER_FUNCS:
                     tgt.add(a.asname or a.name)
+        elif node.module in ("typing", "typing_extensions"):
+            for a in node.names:
+                if a.name == "TYPE_CHECKING":
+                    self.tc_names.add(a.asname or a.name)
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
-        bucket = self.fn_type_refs.setdefault(self._cur_scope(), set())
-        for sub in ast.walk(node.annotation):
-            if isinstance(sub, ast.Name):
-                bucket.add(sub.id)
-            elif isinstance(sub, ast.Attribute):
-                dn = dotted_name(sub)
-                bucket.add(dn or sub.attr)
-            elif isinstance(sub, ast.Constant) and isinstance(sub.value, str) and sub.value.isidentifier():
-                bucket.add(sub.value)
+        if not self._in_type_checking:
+            bucket = self.fn_type_refs.setdefault(self._cur_scope(), set())
+            for sub in ast.walk(node.annotation):
+                if isinstance(sub, ast.Name):
+                    bucket.add(sub.id)
+                elif isinstance(sub, ast.Attribute):
+                    dn = dotted_name(sub)
+                    bucket.add(dn or sub.attr)
+                elif isinstance(sub, ast.Constant) and isinstance(sub.value, str) and sub.value.isidentifier():
+                    bucket.add(sub.value)
         self.visit(node.target)
         if node.value is not None:
             self.visit(node.value)
@@ -412,6 +415,24 @@ class _CallVisitor(ScopedNodeVisitor):
         if isinstance(cur, ast.Name):
             self._callee_node_ids.add(id(cur))
 
+    def _is_serializer_call(self, fn: ast.expr, mod: str) -> bool:
+        if isinstance(fn, ast.Name):
+            return (
+                (fn.id in self.local_dc_ser_aliases and self.lookup_local_binding(fn.id) != "local")
+                or ((fn.id in _PY_SER_FUNCS or fn.id in self.dc_ser_aliases) and not self.is_shadowed(fn.id))
+            )
+        if not isinstance(fn, ast.Attribute):
+            return False
+        if fn.attr in _PY_SER_METHODS:
+            return True
+        if fn.attr not in _PY_SER_FUNCS:
+            return False
+        mod_root = mod.split(".")[0] if mod else ""
+        return (
+            (mod in self.local_dc_aliases and self.lookup_local_binding(mod_root) != "local")
+            or ((mod in self.dc_aliases or mod.split(".")[-1] == "dataclasses") and not self.is_shadowed(mod_root))
+        )
+
     def visit_Call(self, node: ast.Call) -> None:
         mod, nm = "", ""
         if isinstance(node.func, ast.Name):
@@ -420,68 +441,38 @@ class _CallVisitor(ScopedNodeVisitor):
             dn = dotted_name(node.func.value)
             if dn:
                 mod, nm = dn, node.func.attr
-        if (
-            isinstance(node.func, ast.Name)
-            and node.func.id in ("getattr", "hasattr")
-            and not self.is_shadowed(node.func.id)
-            and len(node.args) >= 2
-            and isinstance(node.args[1], ast.Constant)
-            and isinstance(node.args[1].value, str)
-        ):
-            self._add_member_ref(node.args[1].value)
         if not self._in_type_checking:
-            if isinstance(node.func, ast.Attribute) and node.func.attr in ("get", "pop") and node.args:
-                if isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str) and node.args[0].value:
-                    self.fn_subscript_keys.setdefault(self._cur_scope(), set()).add(node.args[0].value)
-            is_ser_name = isinstance(node.func, ast.Name) and (
-                node.func.id in self.local_dc_ser_aliases
-                or ((node.func.id in _PY_SER_FUNCS or node.func.id in self.dc_ser_aliases) and not self.is_shadowed(node.func.id))
-            )
-            is_ser_attr = isinstance(node.func, ast.Attribute) and (
-                node.func.attr in _PY_SER_METHODS
-                or ((mod in self.local_dc_aliases or mod in self.dc_aliases or mod.split(".")[-1] == "dataclasses") and node.func.attr in _PY_SER_FUNCS)
-            )
-            if is_ser_name or is_ser_attr:
+            if isinstance(node.func, ast.Name) and node.func.id in ("getattr", "hasattr") and not self.is_shadowed(node.func.id) and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str):
+                self._add_member_ref(node.args[1].value)
+            if isinstance(node.func, ast.Attribute) and node.func.attr in ("get", "pop") and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str) and node.args[0].value:
+                self.fn_subscript_keys.setdefault(self._cur_scope(), set()).add(node.args[0].value)
+            if self._is_serializer_call(node.func, mod):
                 self.serializer_scopes.add(self._cur_scope())
-        if nm:
+        if nm and not self._in_type_checking:
             shadow_key = mod.split(".")[0] if mod else nm
-            if not self.is_shadowed(shadow_key):
+            binding = self.lookup_local_binding(shadow_key)
+            if binding != "local":
                 self._mark_callee_chain(node.func)
-                if not self._in_type_checking and not mod:
+                if not mod and binding == "none":
                     if nm in self.top_fn_names and nm != self._active_top_fn:
                         self._add_local_fn_ref(nm)
                     elif nm in self.top_cls_names:
                         self._add_local_fn_ref(nm, is_cls=True)
                 kws = [kw.arg for kw in node.keywords if kw.arg is not None]
                 ul = self._unpack_calls.get(id(node))
-                is_relevant = bool(
-                    kws
-                    or ul is not None
-                    or self.has_star_import
-                    or (nm in self.top_fn_names or nm in self.imported_names if not mod else shadow_key in self.imported_names)
-                )
-                if is_relevant:
-                    pos_count = sum(1 for a in node.args if not isinstance(a, ast.Starred))
+                if binding == "import" or kws or ul is not None or self.has_star_import or (nm in self.top_fn_names or nm in self.imported_names if not mod else shadow_key in self.imported_names):
                     has_var_args = any(isinstance(a, ast.Starred) for a in node.args)
-                    has_var_kw = any(kw.arg is None for kw in node.keywords)
-                    non_false_kws = [
-                        kw.arg
-                        for kw in node.keywords
-                        if kw.arg is not None and not (isinstance(kw.value, ast.Constant) and kw.value.value is False)
-                    ]
+                    non_false_kws = [kw.arg for kw in node.keywords if kw.arg is not None and not (isinstance(kw.value, ast.Constant) and kw.value.value is False)]
                     false_pos = [] if has_var_args else [i for i, a in enumerate(node.args) if isinstance(a, ast.Constant) and a.value is False]
                     cs: dict[str, Any] = {
-                        "line": node.lineno, "module": mod, "name": nm, "kwArgs": kws,
-                        "unpackLen": ul, "inFn": self.fn_depth > 0, "scope": self._cur_scope(), "posArgCount": pos_count,
+                        "line": node.lineno, "module": mod, "name": nm, "kwArgs": kws, "unpackLen": ul,
+                        "inFn": self.fn_depth > 0, "scope": self._cur_scope(),
+                        "posArgCount": sum(1 for a in node.args if not isinstance(a, ast.Starred)),
                     }
-                    if has_var_args:
-                        cs["hasVarArgs"] = True
-                    if has_var_kw:
-                        cs["hasVarKw"] = True
-                    if non_false_kws:
-                        cs["nonFalseKwArgs"] = non_false_kws
-                    if false_pos:
-                        cs["falsePosIndices"] = false_pos
+                    if has_var_args: cs["hasVarArgs"] = True
+                    if any(kw.arg is None for kw in node.keywords): cs["hasVarKw"] = True
+                    if non_false_kws: cs["nonFalseKwArgs"] = non_false_kws
+                    if false_pos: cs["falsePosIndices"] = false_pos
                     self.call_sites.append(cs)
         self.generic_visit(node)
 
@@ -504,14 +495,21 @@ class _CallVisitor(ScopedNodeVisitor):
             dn = dotted_name(node.value)
             if dn:
                 root = dn.split(".")[0]
-                if not self.is_shadowed(root) and root in self.imported_names:
+                binding = self.lookup_local_binding(root)
+                if binding == "import":
+                    self.fn_non_call_refs.setdefault(self._cur_scope(), set()).add(f"{dn}.{node.attr}")
+                    self._mark_callee_chain(node.value)
+                elif binding == "none" and root in self.imported_names:
                     self._add_non_call_fn_ref(f"{dn}.{node.attr}")
                     self._mark_callee_chain(node.value)
         self.generic_visit(node)
 
     def visit_Name(self, node: ast.Name) -> None:
         if id(node) not in self._callee_node_ids and isinstance(node.ctx, ast.Load) and not self._in_type_checking:
-            if not self.is_shadowed(node.id):
+            binding = self.lookup_local_binding(node.id)
+            if binding == "import":
+                self.fn_non_call_refs.setdefault(self._cur_scope(), set()).add(node.id)
+            elif binding == "none":
                 if node.id in self.top_fn_names and node.id != self._active_top_fn:
                     self._add_local_fn_ref(node.id)
                     self._add_non_call_fn_ref(node.id)

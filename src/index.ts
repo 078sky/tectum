@@ -68,6 +68,7 @@ export {
   checkContractRatchet,
   checkIsolatedFileCommit,
   checkMergeLedgerPreservation,
+  type ContractRatchetOptions,
   DEFAULT_BASELINE_REL,
   parseBaselineJson,
 } from "./core/ratchet.ts";

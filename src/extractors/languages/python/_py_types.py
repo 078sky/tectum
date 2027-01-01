@@ -115,6 +115,38 @@ def is_type_checking_guard(test: ast.expr, tc_names: set[str], typing_aliases: s
     return False
 
 
+def tc_guard_root(test: ast.expr) -> str | None:
+    if isinstance(test, ast.Name):
+        return test.id
+    if isinstance(test, ast.Attribute) and isinstance(test.value, ast.Name):
+        return test.value.id
+    return None
+
+
+def collect_tc_guards(tree: ast.Module) -> tuple[set[str], set[str]]:
+    """Collect module-level TYPE_CHECKING alias names and typing module aliases (excluding rebound TYPE_CHECKING)."""
+    tc_names: set[str] = set()
+    typing_aliases: set[str] = set()
+    rebound: set[str] = set()
+    for st in tree.body:
+        if isinstance(st, ast.Import):
+            for a in st.names:
+                if a.name in ("typing", "typing_extensions"):
+                    typing_aliases.add(a.asname or a.name)
+        elif isinstance(st, ast.ImportFrom) and (st.level or 0) == 0 and st.module in ("typing", "typing_extensions"):
+            for a in st.names:
+                if a.name == "TYPE_CHECKING":
+                    tc_names.add(a.asname or a.name)
+        elif isinstance(st, (ast.Assign, ast.AnnAssign)):
+            tgts = st.targets if isinstance(st, ast.Assign) else [st.target]
+            for t in tgts:
+                if isinstance(t, ast.Name):
+                    rebound.add(t.id)
+    tc_names.difference_update(rebound)
+    typing_aliases.difference_update(rebound)
+    return tc_names, typing_aliases
+
+
 def is_untyped_dict(ann: ast.AST | None, _depth: int = 0, _in_dict: bool = False) -> bool:
     """Detect untyped dict/Mapping annotations (and Any inside dict/Mapping values), safely handling forward-ref strings and deep unions."""
     if ann is None or _depth > 64:
@@ -337,53 +369,83 @@ def collect_walrus_targets(node: ast.AST, out: set[str]) -> None:
         stack.extend(ast.iter_child_nodes(n))
 
 
-def collect_local_bindings(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
-    """Collect all names lexically bound inside fn (excluding explicit `global` names)."""
-    bound: set[str] = set()
-    collect_args_names(fn.args, bound)
+def collect_local_bindings_split(
+    fn: ast.FunctionDef | ast.AsyncFunctionDef,
+    tc_names: set[str] | None = None,
+    typing_aliases: set[str] | None = None,
+) -> tuple[set[str], set[str]]:
+    """Return (non_import_bindings, import_only_bindings) lexically bound inside fn (skipping TYPE_CHECKING bodies & explicit globals)."""
+    non_imp: set[str] = set()
+    imp_bound: set[str] = set()
+    eff_tc = set(tc_names or ())
+    eff_ta = set(typing_aliases or ())
+    collect_args_names(fn.args, non_imp)
     globs: set[str] = set()
-    stack: list[ast.AST] = list(fn.body)
+    stack: list[ast.AST] = list(reversed(fn.body))
     while stack:
         n = stack.pop()
         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            bound.add(n.name)
+            non_imp.add(n.name)
             continue
         if isinstance(n, ast.Lambda):
             continue
         if isinstance(n, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
-            collect_walrus_targets(n, bound)
+            collect_walrus_targets(n, non_imp)
             continue
+        if isinstance(n, ast.If) and is_type_checking_guard(n.test, eff_tc, eff_ta):
+            root = tc_guard_root(n.test)
+            if root is None or root not in non_imp:
+                stack.extend(reversed(n.orelse))
+                continue
         if isinstance(n, ast.Global):
             globs.update(n.names)
         elif isinstance(n, ast.Assign):
             for t in n.targets:
-                collect_target_names(t, bound)
+                collect_target_names(t, non_imp)
         elif isinstance(n, (ast.AnnAssign, ast.AugAssign)):
-            collect_target_names(n.target, bound)
+            collect_target_names(n.target, non_imp)
         elif isinstance(n, (ast.For, ast.AsyncFor)):
-            collect_target_names(n.target, bound)
+            collect_target_names(n.target, non_imp)
         elif isinstance(n, (ast.With, ast.AsyncWith)):
             for item in n.items:
-                collect_target_names(item.optional_vars, bound)
+                collect_target_names(item.optional_vars, non_imp)
         elif isinstance(n, ast.ExceptHandler) and n.name:
-            bound.add(n.name)
+            non_imp.add(n.name)
         elif isinstance(n, ast.NamedExpr):
-            collect_target_names(n.target, bound)
+            collect_target_names(n.target, non_imp)
         elif MATCH_AS_CLS is not None and isinstance(n, MATCH_AS_CLS) and n.name:
-            bound.add(n.name)
+            non_imp.add(n.name)
         elif MATCH_STAR_CLS is not None and isinstance(n, MATCH_STAR_CLS) and n.name:
-            bound.add(n.name)
+            non_imp.add(n.name)
         elif MATCH_MAPPING_CLS is not None and isinstance(n, MATCH_MAPPING_CLS) and n.rest:
-            bound.add(n.rest)
+            non_imp.add(n.rest)
         elif TYPE_ALIAS_CLS is not None and isinstance(n, TYPE_ALIAS_CLS) and isinstance(n.name, ast.Name):
-            bound.add(n.name.id)
-        elif isinstance(n, (ast.Import, ast.ImportFrom)):
+            non_imp.add(n.name.id)
+        elif isinstance(n, ast.Import):
             for al in n.names:
                 if al.name != "*":
-                    bound.add(al.asname or al.name.split(".")[0])
-        stack.extend(ast.iter_child_nodes(n))
-    bound.difference_update(globs)
-    return bound
+                    nm = al.asname or al.name.split(".")[0]
+                    imp_bound.add(nm)
+                    if al.name in ("typing", "typing_extensions"):
+                        eff_ta.add(al.asname or al.name)
+        elif isinstance(n, ast.ImportFrom):
+            for al in n.names:
+                if al.name != "*":
+                    nm = al.asname or al.name.split(".")[0]
+                    imp_bound.add(nm)
+                    if (n.level or 0) == 0 and n.module in ("typing", "typing_extensions") and al.name == "TYPE_CHECKING":
+                        eff_tc.add(nm)
+        stack.extend(reversed(list(ast.iter_child_nodes(n))))
+    non_imp.difference_update(globs)
+    imp_bound.difference_update(globs)
+    imp_bound.difference_update(non_imp)
+    return non_imp, imp_bound
+
+
+def collect_local_bindings(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    """Collect all names lexically bound inside fn (excluding explicit `global` names)."""
+    non_imp, imp_only = collect_local_bindings_split(fn)
+    return non_imp | imp_only
 
 
 class ScopedNodeVisitor(ast.NodeVisitor):
@@ -391,9 +453,39 @@ class ScopedNodeVisitor(ast.NodeVisitor):
 
     def __init__(self) -> None:
         self.scopes: list[tuple[set[str], bool]] = []
+        self._imp_by_scope: dict[int, set[str]] = {}
 
     def is_shadowed(self, name: str) -> bool:
-        return any(name in sc for sc, _ in self.scopes)
+        return any(name in sc or name in self._imp_by_scope.get(id(sc), ()) for sc, _ in self.scopes)
+
+    def lookup_local_binding(self, name: str) -> str:
+        """Return innermost lexical binding kind for `name`: 'local', 'import', or 'none'."""
+        for sc, _ in reversed(self.scopes):
+            if name in sc:
+                return "local"
+            if name in self._imp_by_scope.get(id(sc), ()):
+                return "import"
+        return "none"
+
+    def enter_fn_scope(
+        self,
+        node: ast.FunctionDef | ast.AsyncFunctionDef,
+        tc_names: set[str] | None = None,
+        typing_aliases: set[str] | None = None,
+    ) -> tuple[list[tuple[set[str], bool]], int | None, set[str]]:
+        non_imp, imp_only = collect_local_bindings_split(node, tc_names, typing_aliases)
+        saved = self.scopes
+        self.scopes = [(sc, False) for sc, is_cls in saved if not is_cls]
+        self.scopes.append((non_imp, False))
+        if imp_only:
+            self._imp_by_scope[id(non_imp)] = imp_only
+            return saved, id(non_imp), non_imp | imp_only
+        return saved, None, non_imp
+
+    def exit_fn_scope(self, saved: list[tuple[set[str], bool]], imp_key: int | None) -> None:
+        if imp_key is not None:
+            self._imp_by_scope.pop(imp_key, None)
+        self.scopes = saved
 
     def _visit_comp(self, node: ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp) -> None:
         if node.generators:

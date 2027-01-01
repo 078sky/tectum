@@ -5,7 +5,19 @@ import path from "node:path";
 import { DEFAULT_SCAN_ROOTS, isPlainObject } from "../../core/contract.ts";
 import { matchGlob } from "../../core/glob.ts";
 import { cmpStr } from "../../core/graph.ts";
-import { expectedImportModule, type CallEdge, type CallSiteFact, type FileInfo, type GraphIR, type ImportFact, type JsonObject, type TypeFact } from "../../core/ir.ts";
+import {
+  expectedImportModule,
+  importBoundNames,
+  lexicalScopeChain,
+  rootScopeName,
+  type CallEdge,
+  type CallSiteFact,
+  type FileInfo,
+  type GraphIR,
+  type ImportFact,
+  type JsonObject,
+  type TypeFact,
+} from "../../core/ir.ts";
 import { matchImportTargetFiles, resolveFileCallSites, resolveNamespaceImportTargets, resolveReexportedFnSig, type FileCallResolution } from "../broken-calls.ts";
 import {
   buildMainGuardSpans,
@@ -125,6 +137,20 @@ interface PerFileIndex {
   readonly resolvedByScope: Map<string, { readonly callSite: CallSiteFact; readonly sig: { readonly file: string; readonly name: string } }[]>;
   readonly unresolvedByScope: Map<string, CallSiteFact[]>;
   readonly inlineImpsByScope: Map<string, ImportFact[]>;
+  readonly childScopesByParent: Map<string, Set<string>>;
+}
+
+function registerNestedScope(childScopesByParent: Map<string, Set<string>>, scope: string): void {
+  let cur = scope;
+  while (true) {
+    const idx = cur.lastIndexOf(".<locals>.");
+    if (idx <= 0) break;
+    const parent = cur.slice(0, idx);
+    let set = childScopesByParent.get(parent);
+    if (!set) { set = new Set(); childScopesByParent.set(parent, set); }
+    set.add(cur);
+    cur = parent;
+  }
 }
 
 function buildPerFileIndex(
@@ -132,24 +158,43 @@ function buildPerFileIndex(
   rel: string,
   scanRoots: readonly string[],
   mainGuardSpans: ReadonlyMap<string, readonly { readonly start: number; readonly end: number }[]>,
+  callEdgesByScope: ReadonlyMap<string, readonly CallEdge[]>,
 ): PerFileIndex {
   const info = ownGet(graph.files, rel)!;
   const res = resolveFileCallSites(graph, rel, scanRoots);
+  const childScopesByParent = new Map<string, Set<string>>();
   const resolvedByScope = new Map<string, { readonly callSite: CallSiteFact; readonly sig: { readonly file: string; readonly name: string } }[]>();
   const resolvedSet = new Set<CallSiteFact>();
   for (const rc of res.resolvedCalls) {
     resolvedSet.add(rc.callSite);
-    pushMap(resolvedByScope, rc.callSite.scope ?? resolveScopeAtLine(info, rc.callSite.line, mainGuardSpans), rc);
+    const sc = rc.callSite.scope ?? resolveScopeAtLine(info, rc.callSite.line, mainGuardSpans);
+    pushMap(resolvedByScope, sc, rc);
+    registerNestedScope(childScopesByParent, sc);
   }
   const unresolvedByScope = new Map<string, CallSiteFact[]>();
   for (const cs of info.callSites) {
-    if (!resolvedSet.has(cs)) pushMap(unresolvedByScope, cs.scope ?? resolveScopeAtLine(info, cs.line, mainGuardSpans), cs);
+    if (!resolvedSet.has(cs)) {
+      const sc = cs.scope ?? resolveScopeAtLine(info, cs.line, mainGuardSpans);
+      pushMap(unresolvedByScope, sc, cs);
+      registerNestedScope(childScopesByParent, sc);
+    }
   }
   const inlineImpsByScope = new Map<string, ImportFact[]>();
   for (const imp of info.imports) {
-    if (imp.local && !imp.typeOnly) pushMap(inlineImpsByScope, resolveScopeAtLine(info, imp.line, mainGuardSpans), imp);
+    if (imp.local && !imp.typeOnly && imp.scope) {
+      pushMap(inlineImpsByScope, imp.scope, imp);
+      registerNestedScope(childScopesByParent, imp.scope);
+    }
   }
-  return { res, resolvedByScope, unresolvedByScope, inlineImpsByScope };
+  for (const map of [info.fnLocalRefs, info.fnNonCallRefs, info.fnMemberRefs]) {
+    if (!map) continue;
+    for (const sc of Object.keys(map)) registerNestedScope(childScopesByParent, sc);
+  }
+  const pfx = `${rel}\0`;
+  for (const k of callEdgesByScope.keys()) {
+    if (k.startsWith(pfx)) registerNestedScope(childScopesByParent, k.slice(pfx.length));
+  }
+  return { res, resolvedByScope, unresolvedByScope, inlineImpsByScope, childScopesByParent };
 }
 
 function resolveImportAliasTargets(
@@ -158,10 +203,11 @@ function resolveImportAliasTargets(
   modName: string,
   symName: string,
   scanRoots: readonly string[],
+  activeScope?: string,
 ): { readonly file: string; readonly name: string }[] {
   const hits: { readonly file: string; readonly name: string }[] = [];
   if (modName) {
-    for (const tdf of resolveNamespaceImportTargets(graph, src, modName, scanRoots, false)) {
+    for (const tdf of resolveNamespaceImportTargets(graph, src, modName, scanRoots, false, activeScope)) {
       hits.push(...resolveSymbolTargets(graph, tdf, symName, scanRoots));
     }
     return hits;
@@ -169,8 +215,22 @@ function resolveImportAliasTargets(
   const info = ownGet(graph.files, src);
   if (!info) return [];
   const depFiles = ownGet(graph.uses, src) ?? [];
+  for (const sc of lexicalScopeChain(activeScope)) {
+    let bound = false;
+    for (const imp of info.imports) {
+      if (!imp.local || imp.scope !== sc || imp.typeOnly) continue;
+      if (importBoundNames(src, info.module, imp).includes(symName)) bound = true;
+      const idx = imp.names.findIndex((orig, i) => orig !== "*" && (imp.aliases[i] ?? orig) === symName);
+      if (idx === -1) continue;
+      const orig = imp.names[idx]!;
+      const expMod = expectedImportModule(src, info.module, imp);
+      const targets = expMod ? matchImportTargetFiles(src, expMod, depFiles, graph.files, scanRoots) : depFiles;
+      for (const tdf of targets) hits.push(...resolveSymbolTargets(graph, tdf, orig, scanRoots));
+    }
+    if (bound || hits.length > 0) return hits;
+  }
   for (const imp of info.imports) {
-    if (imp.typeOnly) continue;
+    if (imp.local || imp.typeOnly) continue;
     const idx = imp.names.findIndex((orig, i) => orig !== "*" && (imp.aliases[i] ?? orig) === symName);
     if (idx === -1) continue;
     const orig = imp.names[idx]!;
@@ -352,7 +412,7 @@ function propagateLiveScopes(state: ReachState): void {
   const fileIndexCache = new Map<string, PerFileIndex>();
   const getFileIdx = (rel: string): PerFileIndex => {
     let idx = fileIndexCache.get(rel);
-    if (!idx) { idx = buildPerFileIndex(graph, rel, scanRoots, mainGuardSpans); fileIndexCache.set(rel, idx); }
+    if (!idx) { idx = buildPerFileIndex(graph, rel, scanRoots, mainGuardSpans, callEdgesByScope); fileIndexCache.set(rel, idx); }
     return idx;
   };
 
@@ -361,8 +421,9 @@ function propagateLiveScopes(state: ReachState): void {
     const info = ownGet(graph.files, srcFile);
     if (!info) continue;
 
-    if (srcScope.includes(".")) {
-      const clsNm = srcScope.slice(0, srcScope.indexOf("."));
+    const rootSc = rootScopeName(srcScope);
+    if (rootSc.includes(".")) {
+      const clsNm = rootSc.slice(0, rootSc.indexOf("."));
       state.markScopeLive(srcFile, `${clsNm}.__init__`);
       state.markScopeLive(srcFile, `${clsNm}.constructor`);
     }
@@ -372,11 +433,12 @@ function propagateLiveScopes(state: ReachState): void {
     for (const m of info.fnMemberRefs?.[srcScope] ?? []) state.markMemberLive(m);
 
     const fIdx = getFileIdx(srcFile);
+    for (const childSc of fIdx.childScopesByParent.get(srcScope) ?? []) state.markScopeLive(srcFile, childSc);
     for (const { sig } of fIdx.resolvedByScope.get(srcScope) ?? []) {
       if (!(sig.file === srcFile && sig.name === srcScope)) state.activateSymbol(sig.file, sig.name);
     }
     for (const cs of fIdx.unresolvedByScope.get(srcScope) ?? []) {
-      for (const h of resolveImportAliasTargets(graph, srcFile, cs.module, cs.name, scanRoots)) {
+      for (const h of resolveImportAliasTargets(graph, srcFile, cs.module, cs.name, scanRoots, srcScope)) {
         if (!(h.file === srcFile && h.name === srcScope)) state.activateSymbol(h.file, h.name);
       }
     }
@@ -394,21 +456,27 @@ function propagateLiveScopes(state: ReachState): void {
         state.activateSymbol(ce.toFile, ce.toFn);
       }
     }
+    const scopeInlineNames = new Set<string>();
+    for (const sc of lexicalScopeChain(srcScope)) {
+      for (const imp of fIdx.inlineImpsByScope.get(sc) ?? []) {
+        for (const bn of importBoundNames(srcFile, info.module, imp)) scopeInlineNames.add(bn);
+      }
+    }
     for (const ref of info.fnNonCallRefs?.[srcScope] ?? []) {
       const dot = ref.lastIndexOf(".");
       if (dot > 0) {
         const modPart = ref.slice(0, dot), symNm = ref.slice(dot + 1);
-        const mf = fIdx.res.fullModFiles.get(modPart);
-        const hits = mf ? resolveSymbolTargets(graph, mf, symNm, scanRoots) : resolveImportAliasTargets(graph, srcFile, modPart, symNm, scanRoots);
+        const mf = scopeInlineNames.has(modPart.split(".")[0]!) ? undefined : fIdx.res.fullModFiles.get(modPart);
+        const hits = mf ? resolveSymbolTargets(graph, mf, symNm, scanRoots) : resolveImportAliasTargets(graph, srcFile, modPart, symNm, scanRoots, srcScope);
         for (const h of hits) state.activateSymbol(h.file, h.name);
-      } else {
+      } else if (!scopeInlineNames.has(ref)) {
         const sig = fIdx.res.fullSigs.get(ref);
         if (sig) {
           if (!(sig.file === srcFile && sig.name === srcScope)) state.activateSymbol(sig.file, sig.name);
         } else {
           const mf = fIdx.res.fullModFiles.get(ref);
           if (mf) state.activateAllPublic(mf);
-          else for (const h of resolveImportAliasTargets(graph, srcFile, "", ref, scanRoots)) state.activateSymbol(h.file, h.name);
+          else for (const h of resolveImportAliasTargets(graph, srcFile, "", ref, scanRoots, srcScope)) state.activateSymbol(h.file, h.name);
         }
       }
     }
@@ -484,7 +552,8 @@ export function computeLiveSymbols(
   const callEdgesByScope = new Map<string, CallEdge[]>();
   for (const ce of graph.callEdges) {
     if (isTestOnly(ce.fromFile) || isTestOnly(ce.toFile)) continue;
-    const sc = isLineInSpans(mainGuardSpans.get(ce.fromFile), ce.line) ? "__main__" : (ce.fromFn || "<module>");
+    const rawSc = ce.fromScope ?? (ce.fromFn || "<module>");
+    const sc = !rawSc.includes(".<locals>.") && isLineInSpans(mainGuardSpans.get(ce.fromFile), ce.line) ? "__main__" : rawSc;
     pushMap(callEdgesByScope, `${ce.fromFile}\0${sc}`, ce);
   }
 
