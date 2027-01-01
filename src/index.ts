@@ -15,7 +15,9 @@ export {
 } from "./core/contract.ts";
 export {
   type DuplicateConstantMatch,
+  type DuplicateFunctionNameMatch,
   detectDuplicateConstants,
+  detectDuplicateFunctionNames,
   detectShingleClones,
   detectStructuralTypeDuplicates,
   type ShingleCloneMatch,
@@ -27,6 +29,7 @@ export {
   type CallEdge,
   type CallSiteFact,
   type CapabilityTag,
+  type CheckAdvisory,
   type CoupledTag,
   type DependencyEdge,
   type DoorKind,
@@ -54,6 +57,7 @@ export {
   type SysPathMutationFact,
   type TypeFact,
   type UnclosedResourceFact,
+  type UndefinedNameFact,
   type UntypedAnyFact,
   type Violation,
 } from "./core/ir.ts";
@@ -64,6 +68,7 @@ export {
   checkContractRatchet,
   checkIsolatedFileCommit,
   checkMergeLedgerPreservation,
+  type ContractRatchetOptions,
   DEFAULT_BASELINE_REL,
   parseBaselineJson,
 } from "./core/ratchet.ts";

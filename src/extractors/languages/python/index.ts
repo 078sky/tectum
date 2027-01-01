@@ -188,17 +188,21 @@ function buildPythonEdges(
     const info = files[src]!;
     const tmap = new Map<string, { readonly syms: Set<string>; value: boolean }>();
     const curMod = fileToMod.get(src) ?? "";
+    const internalSpecs = new Set<string>();
     for (const imp of info.imports) {
       const baseMod = resolveImportBase(src, curMod, imp, hasRootInit);
       if (baseMod === null) continue;
       const targets: { readonly dst: string; readonly sym: string }[] = [];
+      let resolvedInternal = false;
       if (imp.names.length > 0) {
         for (const nm of imp.names) {
           const subDst = baseMod ? resolveMod(src, `${baseMod}.${nm}`) : resolveMod(src, nm);
+          if (subDst) resolvedInternal = true;
           if (subDst && subDst !== src) {
             targets.push({ dst: subDst, sym: nm });
           } else {
             const modDst = baseMod ? resolveMod(src, baseMod) : null;
+            if (modDst) resolvedInternal = true;
             if (modDst && modDst !== src) {
               targets.push({ dst: modDst, sym: nm });
               if (nm !== "*") {
@@ -212,8 +216,10 @@ function buildPythonEdges(
         }
       } else if (baseMod) {
         const modDst = resolveMod(src, baseMod);
+        if (modDst) resolvedInternal = true;
         if (modDst && modDst !== src) targets.push({ dst: modDst, sym: baseMod.split(".").at(-1) ?? baseMod });
       }
+      if (resolvedInternal && imp.module) internalSpecs.add(imp.module);
       const isVal = !imp.typeOnly && !imp.local;
       for (const { dst, sym } of targets) {
         const cur = tmap.get(dst) ?? { syms: new Set<string>(), value: false };
@@ -236,6 +242,9 @@ function buildPythonEdges(
           }
         }
       }
+    }
+    if (internalSpecs.size > 0) {
+      files[src] = { ...info, internalImportSpecs: [...internalSpecs].sort(cmpStr) };
     }
     for (const dst of [...tmap.keys()].sort(cmpStr)) {
       const ent = tmap.get(dst)!;

@@ -33,8 +33,10 @@ test("Improvement #1: Python sharded cache stays active with keepStripped=true a
   try {
     writeFiles(dir, {
       "pkg/__init__.py": "",
-      "pkg/core/logic.py": "def pure_add(a: int, b: int) -> int:\n    return a + b\n",
-      "pkg/app/runner.py": "import os\ndef run_cmd() -> int:\n    return os.system('echo ok')\n",
+      "pkg/models/item.py": "from dataclasses import dataclass\n\n@dataclass(frozen=True)\nclass Item:\n    val: int\n",
+      "pkg/core/logic.py": "from pkg.models.item import Item\n\ndef pure_add(a: int, b: int) -> int:\n    return Item(val=a + b).val\n",
+      "pkg/services/calc.py": "from pkg.core.logic import pure_add\n\ndef compute(a: int, b: int) -> int:\n    return pure_add(a, b)\n",
+      "pkg/app/runner.py": "import os\nfrom pkg.services.calc import compute\n\ndef run_cmd() -> int:\n    _ = compute(1, 2)\n    return os.system('echo ok')\n",
       "pkg/tests/test_logic.py": "from pkg.core.logic import pure_add\ndef test_add():\n    assert pure_add(1, 2) == 3\n",
     });
     initProject(dir, { lang: "python", srcRoot: "pkg", strict: true });
@@ -66,7 +68,7 @@ test("Improvement #1: Python sharded cache stays active with keepStripped=true a
 
     // RED proof: adding os.system() inside forbidden L0_Core MUST fail closed with effect violation (using cache!)
     writeFiles(dir, {
-      "pkg/core/logic.py": "import os\ndef pure_add(a: int, b: int) -> int:\n    os.system('bad')\n    return a + b\n",
+      "pkg/core/logic.py": "import os\nfrom pkg.models.item import Item\n\ndef pure_add(a: int, b: int) -> int:\n    os.system('bad')\n    return Item(val=a + b).val\n",
     });
     const redRes = evaluateContract(dir, contractWithPattern, { useCache: true });
     assert.equal(redRes.ok, false, "forbidden effect pattern in L0_Core must fail closed");
@@ -234,9 +236,19 @@ test("Precision #1, #3, #4: greenfield L_Tests omission + test shielding, Python
       "core/calc.py": "def add(a: int, b: int) -> int:\n    return a + b\n",
     });
     initProject(greenDir, { lang: "python", srcRoot: ".", strict: true });
-    const greenContract = loadContract(greenDir);
-    const greenLayerIds = (greenContract.layers as JsonObject[]).map((l) => String(l.id));
+    const rawGreenContract = loadContract(greenDir);
+    const greenLayerIds = (rawGreenContract.layers as JsonObject[]).map((l) => String(l.id));
     assert.ok(!greenLayerIds.includes("L_Tests"), `greenfield repo with 0 tests must not emit L_Tests: ${JSON.stringify(greenLayerIds)}`);
+    // Isolate data-boundary & test-shielding assertions on this single-file fixture without empty-layer / wiring noise.
+    const greenContract: JsonObject = {
+      ...rawGreenContract,
+      hygiene: {
+        ...(rawGreenContract.hygiene as JsonObject),
+        forbid_empty_layers: false,
+        forbid_orphan_modules_layers: [],
+        forbid_unused_exports_layers: [],
+      },
+    };
 
     // Adding tests/test_calc.py later with mock mutable dataclass + raw dict must NOT fail prod data-boundary checks
     writeFiles(greenDir, {

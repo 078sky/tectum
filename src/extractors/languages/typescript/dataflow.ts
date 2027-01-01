@@ -5,7 +5,7 @@ import ts from "typescript";
 
 import { isTestFilePath } from "../../../core/glob.ts";
 import type { CallEdge, DoorNode, EffectTag, FileInfo, JsonObject, StateAccess, StateNode } from "../../../core/ir.ts";
-import { enclosingFunctionName, enclosingNamespacePrefix, formatCheckerType, hasMod, isInsideLoop, isMutableCtorExpr, isObjectOrReflectMutator, isShallowWrapCall, isStateMutMethod, lineOf, MAX_AST_DEPTH, resolveCanonicalSymbol, resolveShorthandOrCanonicalSymbol, stripQuotes, unwrapExprAll, unwrapFnWrapperCall } from "./ast-utils.ts";
+import { enclosingFunctionName, enclosingNamespacePrefix, formatCheckerType, hasMod, isInsideLoop, isMutableCtorExpr, isObjectOrReflectMutator, isShallowWrapCall, isStateMutMethod, isStateReadMutMethod, lineOf, MAX_AST_DEPTH, resolveCanonicalSymbol, resolveShorthandOrCanonicalSymbol, stripQuotes, unwrapExprAll, unwrapFnWrapperCall } from "./ast-utils.ts";
 import { detectFileDoors, detectNodeEffect } from "./effects.ts";
 import { propNameLiteralKey, resolveTsSpecifier, type ProgramContext } from "./program.ts";
 import type { CachedStateAccess, CachedStateDecl } from "./ts-cache.ts";
@@ -182,6 +182,23 @@ function registerFileStates(sf: ts.SourceFile, rel: string, checker: ts.TypeChec
   }
 }
 
+function isReadMutAccess(node: ts.Node): boolean {
+  let cur = node;
+  if (ts.isIdentifier(node) && node.parent && ts.isPropertyAccessExpression(node.parent) && node.parent.name === node) {
+    cur = node.parent;
+  }
+  while (cur.parent) {
+    const p = cur.parent;
+    if (ts.isParenthesizedExpression(p) || ts.isNonNullExpression(p) || ts.isAsExpression(p) || ts.isSatisfiesExpression(p)) { cur = p; continue; }
+    if ((ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) && p.expression === cur) { cur = p; continue; }
+    break;
+  }
+  const p = cur.parent;
+  if (!p || !ts.isCallExpression(p) || p.expression !== cur) return false;
+  const ce = unwrapExprAll(p.expression);
+  return ts.isPropertyAccessExpression(ce) && isStateReadMutMethod(ce.name.text);
+}
+
 function isWriteAccess(node: ts.Node, isAlias: boolean): boolean {
   let cur = node;
   let stepped = false;
@@ -337,6 +354,31 @@ function collectFileImportLocalNames(sf: ts.SourceFile): string[] {
   return names;
 }
 
+function recordTrackedStateHit(
+  node: ts.Node,
+  st: TrackedState,
+  isAlias: boolean,
+  sf: ts.SourceFile,
+  rel: string,
+  fileStateAccesses: CachedStateAccess[],
+  recordEffect: (file: string, fn: string, tag: EffectTag) => void,
+): void {
+  const isWrite = isWriteAccess(node, isAlias);
+  const fn = enclosingFunctionName(node, sf);
+  const ln = lineOf(sf, node.getStart(sf));
+  const pushMode = (mode: "read" | "write"): void => {
+    const ak = `${mode}:${rel}:${fn}:${ln}`;
+    if (st.seenAccess.has(ak)) return;
+    st.seenAccess.add(ak);
+    const acc: StateAccess = { file: rel, fn, line: ln, mode };
+    fileStateAccesses.push({ stateId: st.id, ...acc });
+    if (mode === "write") { st.writers.push(acc); recordEffect(rel, fn, "state_write"); }
+    else st.readers.push(acc);
+  };
+  pushMode(isWrite ? "write" : "read");
+  if (isWrite && isReadMutAccess(node)) pushMode("read");
+}
+
 function scanFileCallsAndState(
   sf: ts.SourceFile,
   rel: string,
@@ -352,18 +394,8 @@ function scanFileCallsAndState(
 ): void {
   const localAliases = new Map<ts.Symbol, TrackedState>();
   const candidateNames = !isTest && stateBySym.size > 0 ? new Set<string>([...stateNames, ...collectFileImportLocalNames(sf)]) : null;
-  const recordHit = (node: ts.Node, st: TrackedState, isAlias: boolean): void => {
-    const mode: "read" | "write" = isWriteAccess(node, isAlias) ? "write" : "read";
-    const fn = enclosingFunctionName(node, sf);
-    const ln = lineOf(sf, node.getStart(sf));
-    const ak = `${mode}:${rel}:${fn}:${ln}`;
-    if (st.seenAccess.has(ak)) return;
-    st.seenAccess.add(ak);
-    const acc: StateAccess = { file: rel, fn, line: ln, mode };
-    fileStateAccesses.push({ stateId: st.id, ...acc });
-    if (mode === "write") { st.writers.push(acc); recordEffect(rel, fn, "state_write"); }
-    else st.readers.push(acc);
-  };
+  const recordHit = (node: ts.Node, st: TrackedState, isAlias: boolean): void =>
+    recordTrackedStateHit(node, st, isAlias, sf, rel, fileStateAccesses, recordEffect);
   const pushEdge = (
     node: ts.Node,
     targetNode: ts.Node,
@@ -465,7 +497,14 @@ function scanFileCallsAndState(
       }
     }
     if (candidateNames && ts.isIdentifier(n) && candidateNames.has(n.text)) {
-      const isDeclPos = Boolean(n.parent && (ts.isImportSpecifier(n.parent) || ts.isImportClause(n.parent) || ts.isExportSpecifier(n.parent) || (ts.isVariableDeclaration(n.parent) && n.parent.name === n)));
+      const isDeclPos = Boolean(
+        n.parent &&
+          (ts.isImportSpecifier(n.parent) ||
+            ts.isImportClause(n.parent) ||
+            ts.isExportSpecifier(n.parent) ||
+            (ts.isExportAssignment(n.parent) && n.parent.expression === n) ||
+            (ts.isVariableDeclaration(n.parent) && n.parent.name === n)),
+      );
       if (!isDeclPos) {
         const sym = resolveShorthandOrCanonicalSymbol(ctx.checker, n);
         const own = sym ? stateBySym.get(sym) : undefined;

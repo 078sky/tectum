@@ -5,7 +5,15 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { isRelativeEscape, safeRepoBase, walkRepoFilesSafe } from "./contract-fs.ts";
+import {
+  DEFAULT_SCAN_EXCLUDES,
+  DEFAULT_SCAN_EXTENSIONS,
+  DEFAULT_SCAN_ROOTS,
+  isRelativeEscape,
+  normalizeContractRootPath,
+  safeRepoBase,
+  walkRepoFilesSafe,
+} from "./contract-fs.ts";
 import { globHasTraversal, matchGlob } from "./glob.ts";
 import type { JsonObject } from "./ir.ts";
 
@@ -18,6 +26,7 @@ export {
   DEFAULT_SCAN_ROOTS,
   type ExternalSymlinkHit,
   findUnscannedSourceDirs,
+  normalizeContractRootPath,
   realpathClosest,
   safeRepoBase,
   symlinkTargetRel,
@@ -40,12 +49,21 @@ export const KNOWN_EXCEPTION_KINDS = new Set([
   "layer_edges",
   "cycles",
   "effects",
+  "gateways",
   "naming",
   "type_duplicates",
   "function_clones",
   "duplicate_constants",
+  "duplicate_function_names",
   "single_writer",
+  "write_only_state",
+  "write_only_fields",
   "orphan_modules",
+  "unused_exports",
+  "unused_methods",
+  "dead_default_flags",
+  "undefined_names",
+  "broken_imports",
 ]);
 
 export interface HooksConfig {
@@ -137,6 +155,55 @@ export function classifyLayer(relPath: string, contract: JsonObject): string | n
     }
   }
   return null;
+}
+
+/** Filter repo-relative paths by a contract's scan_roots/test_roots, scan_extensions, and scan_excludes. */
+export function filterPathsByContractScan(
+  relPaths: readonly string[],
+  contract: JsonObject,
+  opts?: { readonly useDefaults?: boolean },
+): string[] {
+  const useDefaults = opts?.useDefaults ?? false;
+  const rawRoots = contract.scan_roots;
+  const hasExplicitRoots = Array.isArray(rawRoots) && rawRoots.some((r) => typeof r === "string" && r.trim().length > 0);
+  let roots: string[] | null = null;
+  if (hasExplicitRoots || useDefaults) {
+    const baseRoots = hasExplicitRoots ? (rawRoots as unknown[]) : DEFAULT_SCAN_ROOTS;
+    roots = baseRoots
+      .filter((r): r is string => typeof r === "string" && r.trim().length > 0)
+      .map(normalizeContractRootPath);
+    if (Array.isArray(contract.test_roots)) {
+      for (const tr of contract.test_roots) {
+        if (typeof tr === "string" && tr.trim().length > 0) {
+          const nr = normalizeContractRootPath(tr);
+          if (!roots.includes(nr)) roots.push(nr);
+        }
+      }
+    }
+  }
+  const rawExts = contract.scan_extensions;
+  const hasExplicitExts = Array.isArray(rawExts) && rawExts.some((e) => typeof e === "string" && e.trim().length > 0);
+  const extSet = new Set(
+    hasExplicitExts
+      ? (rawExts as unknown[]).filter((e): e is string => typeof e === "string" && e.trim().length > 0)
+      : DEFAULT_SCAN_EXTENSIONS,
+  );
+  const rawExcl = "scan_excludes" in contract ? contract.scan_excludes : DEFAULT_SCAN_EXCLUDES;
+  const excludes = Array.isArray(rawExcl)
+    ? rawExcl.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+    : [];
+  const matchAnyRoot = roots === null || roots.includes(".");
+  const out: string[] = [];
+  for (const raw of relPaths) {
+    if (typeof raw !== "string") continue;
+    const norm = raw.trim().replaceAll("\\", "/").replace(/^(?:\.\/)+/, "");
+    if (!norm || norm.startsWith("/") || path.isAbsolute(norm) || globHasTraversal(norm)) continue;
+    if (!matchAnyRoot && roots !== null && !roots.some((r) => norm === r || norm.startsWith(`${r}/`))) continue;
+    if (!extSet.has(path.posix.extname(norm))) continue;
+    if (excludes.some((ex) => matchGlob(norm, ex))) continue;
+    out.push(norm);
+  }
+  return out;
 }
 
 export function getHooksConfig(contract: unknown): HooksConfig {
@@ -338,18 +405,26 @@ export function validateContractTop(
   return { layerAllow, layerRank, isolatedGlobs, exceptionLists, allowedCycles };
 }
 
-/** Return the set of layers requiring stripped text for regex `effects.pattern` rules, or `null` if all files are needed. */
+/** Return the set of layers requiring stripped text for regex `effects.pattern` / `gateways.pattern` rules, or `null` if all files are needed. */
 export function strippedLayersForContract(contract: JsonObject): ReadonlySet<string> | null {
-  if (!Array.isArray(contract.effects)) return null;
-  const patternRules = contract.effects.filter((e): e is JsonObject => isPlainObject(e) && typeof e.pattern === "string" && e.pattern.length > 0);
-  if (patternRules.length === 0) return null;
   const layers = new Set<string>();
-  for (const r of patternRules) {
-    if (!Array.isArray(r.forbidden_layers) || r.forbidden_layers.length === 0) return null;
-    for (const lid of r.forbidden_layers) {
-      if (typeof lid === "string") layers.add(lid);
+  let hasPatternRule = false;
+  const collectFrom = (raw: unknown, layerKey: string): boolean => {
+    if (!Array.isArray(raw)) return true;
+    for (const item of raw) {
+      if (!isPlainObject(item) || typeof item.pattern !== "string" || item.pattern.length === 0) continue;
+      hasPatternRule = true;
+      const rawLayers = item[layerKey];
+      if (!Array.isArray(rawLayers) || rawLayers.length === 0) return false;
+      for (const lid of rawLayers) {
+        if (typeof lid === "string") layers.add(lid);
+      }
     }
-  }
+    return true;
+  };
+  if (!collectFrom(contract.effects, "forbidden_layers")) return null;
+  if (!collectFrom(contract.gateways, "scopes")) return null;
+  if (!hasPatternRule) return null;
   return layers.size > 0 ? layers : null;
 }
 
@@ -413,13 +488,13 @@ function stripNonCommentStrings(src: string): string {
   return out.join("");
 }
 
-export function scanExtraCoupledFiles(repoRoot: string, contract: JsonObject): { readonly file: string; readonly line: number; readonly id: string }[] {
+export function collectExtraCoupledPaths(repoRoot: string, contract: JsonObject): string[] {
   const rawExtra = contract.coupled_extra_globs ?? [];
   if (!Array.isArray(rawExtra)) return [];
   const rootAbs = path.resolve(repoRoot);
   const rootReal = fs.existsSync(rootAbs) ? fs.realpathSync(rootAbs) : rootAbs;
   const seen = new Set<string>();
-  const hits: { readonly file: string; readonly line: number; readonly id: string }[] = [];
+  const rels: string[] = [];
 
   for (const g of rawExtra) {
     if (typeof g !== "string" || !g.trim() || g.startsWith("/") || g.startsWith("\\") || path.isAbsolute(g) || globHasTraversal(g)) {
@@ -446,13 +521,24 @@ export function scanExtraCoupledFiles(repoRoot: string, contract: JsonObject): {
       const rel = path.relative(rootAbs, p).replaceAll("\\", "/");
       if (!rel || isRelativeEscape(rel) || !matchGlob(rel, g)) continue;
       seen.add(p);
-      const lines = stripNonCommentStrings(fs.readFileSync(p, "utf-8")).split(/\r?\n/);
-      for (let i = 0; i < lines.length; i++) {
-        const m = GENERIC_COUPLED_RE.exec(lines[i] ?? "");
-        if (m) {
-          const cid = (m[1] ?? "").trim().split(/\s+/)[0] ?? "";
-          hits.push({ file: rel, line: i + 1, id: cid });
-        }
+      rels.push(rel);
+    }
+  }
+  return rels.sort();
+}
+
+export function scanExtraCoupledFiles(repoRoot: string, contract: JsonObject): { readonly file: string; readonly line: number; readonly id: string }[] {
+  const rootAbs = path.resolve(repoRoot);
+  const hits: { readonly file: string; readonly line: number; readonly id: string }[] = [];
+  for (const rel of collectExtraCoupledPaths(repoRoot, contract)) {
+    const abs = safeRepoBase(rootAbs, rel);
+    if (!abs || !fs.existsSync(abs)) continue;
+    const lines = stripNonCommentStrings(fs.readFileSync(abs, "utf-8")).split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const m = GENERIC_COUPLED_RE.exec(lines[i] ?? "");
+      if (m) {
+        const cid = (m[1] ?? "").trim().split(/\s+/)[0] ?? "";
+        hits.push({ file: rel, line: i + 1, id: cid });
       }
     }
   }

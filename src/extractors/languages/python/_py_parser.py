@@ -6,29 +6,18 @@ import ast
 import re
 from typing import Any
 
-from _py_calls import collect_fn_sigs_and_calls
-from _py_dataflow import collect_local_states, collect_py_dataflow
+from _py_calls import SAFE_SIG_DECS, collect_fn_sigs_and_calls
+from _py_dataflow import collect_py_dataflow
 from _py_hygiene import body_stmts, collect_hygiene, detect_fn_effects, extract_dynamic_imports, is_broad_handler, max_nesting, silent_body_label
+from _py_local_state import collect_local_states
+from _py_scopes import collect_module_defined_names, collect_undefined_names, compute_exact_body_hash
 from _py_strip import compute_shingles, count_loc, strip_bom, strip_py
 from _py_types import (
-    MATCH_CLS,
-    TRY_TYPES,
-    TYPE_ALIAS_CLS,
-    UPPER_RE,
-    doc_summary,
-    dotted_name,
-    extract_dataclass_info,
-    extract_pydantic_frozen,
-    extract_static_all,
-    format_type_params,
-    is_classvar_ann,
-    is_literal_const,
-    is_main_guard,
-    is_mutable_expr,
-    is_overload_fn,
-    is_type_checking_guard,
-    is_untyped_dict,
-    unparse_node,
+    MATCH_CLS, TRY_TYPES, TYPE_ALIAS_CLS, UPPER_ANY_RE, UPPER_RE,
+    collect_local_bindings_split, doc_summary, dotted_name, extract_dataclass_info, extract_pydantic_frozen,
+    extract_static_all, format_type_params, is_classvar_ann, is_literal_const,
+    is_main_guard, is_mutable_expr, is_overload_fn, is_regex_compile_call,
+    is_type_checking_guard, is_untyped_dict, make_empty_file_info, unparse_node,
 )
 
 CAP_RE = re.compile(r"@capability:\s*([A-Za-z0-9._-]+)")
@@ -39,25 +28,11 @@ CLI_DECS = frozenset({"command", "group"})
 GPU_JIT_DECS = frozenset({"jit", "njit", "autotune", "heuristics", "kernel"})
 
 
-def make_empty_file_info(rel_path: str, loc: int, parse_error: str | None, keep_stripped: bool, stripped: str = "") -> dict[str, Any]:
-    info: dict[str, Any] = {
-        "path": rel_path, "language": "python", "layer": None, "module": None, "packageName": None,
-        "loc": loc, "parseError": parse_error, "capabilities": [], "coupled": [],
-        "imports": [], "types": [], "typeStoredProps": [], "publicDecls": [], "functions": [],
-        "silentExcepts": [], "inlineImports": [], "publicConstants": [], "highEntropyConstants": [],
-        "fnSigs": {}, "callSites": [], "missingCtxManagers": [], "unclosedResources": [],
-        "privateImports": [], "sysPathMutations": [], "hardcodedUserPaths": [], "untypedAnyUsages": [],
-        "doors": [], "localStates": [],
-    }
-    if keep_stripped:
-        info["stripped"] = stripped
-    return info
-
-
 # COUPLED: test.path-match keep aligned with isTestFilePath in src/core/glob.ts
 _TEST_PATH_RE = re.compile(
     r"(?:^|/)(?:__tests__|tests?|__mocks__|__fixtures__)/|(?:^|/)(?:test_[^/]+\.py|conftest\.py)$|(?:_test|_selftest)\.py$"
 )
+_REGEX_NAME_RE = re.compile(r"_(?:RE|REGEX|PATTERN)$")
 _PUBLIC_DUNDERS = frozenset({"__init__", "__call__", "__new__"})
 
 
@@ -77,6 +52,7 @@ class _FileParser:
         self.funcs: list[dict[str, Any]] = []
         self.silent_ex: list[dict[str, Any]] = []
         self.pub_consts: list[dict[str, Any]] = []
+        self.regex_consts: list[dict[str, Any]] = []
         self.hi_consts: list[dict[str, Any]] = []
         self.doors: list[dict[str, Any]] = []
         self.tc_names: set[str] = set()
@@ -101,17 +77,18 @@ class _FileParser:
             return name in self.all_exports
         return not name.startswith("_")
 
-    def _rec_import(self, st: ast.Import | ast.ImportFrom, type_only: bool, cur_fn: str | None, conditional: bool = False) -> None:
+    def _rec_import(self, st: ast.Import | ast.ImportFrom, type_only: bool, cur_fn: str | None, conditional: bool = False, top_scope: str | None = None) -> None:
         cond_d: dict[str, Any] = {"conditional": True} if conditional else {}
+        scope_d: dict[str, Any] = {"scope": top_scope} if (cur_fn is not None and top_scope) else {}
         if isinstance(st, ast.Import):
             for a in st.names:
                 asnm = a.asname or ""
-                if a.name in ("typing", "typing_extensions"):
+                if not type_only and a.name in ("typing", "typing_extensions"):
                     self.typing_aliases.add(asnm or a.name)
                 self.imports.append({
                     "module": a.name, "topModule": a.name.split(".")[0], "asname": asnm,
                     "names": [], "aliases": [], "level": 0, "typeOnly": type_only,
-                    "local": cur_fn is not None, "line": st.lineno, **cond_d,
+                    "local": cur_fn is not None, "line": st.lineno, **scope_d, **cond_d,
                 })
                 if cur_fn is not None and not type_only:
                     self.inline_imps.append({"line": st.lineno, "function": cur_fn, "module": a.name})
@@ -120,14 +97,14 @@ class _FileParser:
             lvl = st.level or 0
             nms = [a.name for a in st.names]
             als = [a.asname or a.name for a in st.names]
-            if mod in ("typing", "typing_extensions") and lvl == 0:
+            if not type_only and mod in ("typing", "typing_extensions") and lvl == 0:
                 for nm, al in zip(nms, als):
                     if nm == "TYPE_CHECKING":
                         self.tc_names.add(al)
             self.imports.append({
                 "module": mod, "topModule": "" if lvl > 0 else (mod.split(".")[0] if mod else ""),
                 "asname": "", "names": nms, "aliases": als, "level": lvl, "typeOnly": type_only,
-                "local": cur_fn is not None, "line": st.lineno, **cond_d,
+                "local": cur_fn is not None, "line": st.lineno, **scope_d, **cond_d,
             })
             if cur_fn is not None and not type_only:
                 self.inline_imps.append({"line": st.lineno, "function": cur_fn, "module": ("." * lvl) + mod})
@@ -141,72 +118,81 @@ class _FileParser:
         if bh and lbl and not any(h.lineno - 1 <= sl <= el for sl in self.swallow_lines):
             self.silent_ex.append({"line": h.lineno, "handler": bh, "body": lbl})
 
-    def _scan_dynamic_imports(self, st: ast.AST | None, cur_fn: str | None, type_only: bool) -> None:
-        imps, inlines = extract_dynamic_imports(st, cur_fn, type_only)
+    def _scan_dynamic_imports(self, st: ast.AST | None, cur_fn: str | None, type_only: bool, cur_scope: str | None = None) -> None:
+        imps, inlines = extract_dynamic_imports(st, cur_fn, type_only, cur_scope)
         self.imports.extend(imps)
         self.inline_imps.extend(inlines)
 
-    def _scan_fn_header_imports(self, fn: ast.FunctionDef | ast.AsyncFunctionDef, cur_fn: str | None, type_only: bool) -> None:
+    def _scan_fn_header_imports(self, fn: ast.FunctionDef | ast.AsyncFunctionDef, cur_fn: str | None, type_only: bool, cur_scope: str | None = None) -> None:
         for dec in fn.decorator_list:
-            self._scan_dynamic_imports(dec, cur_fn, type_only)
+            self._scan_dynamic_imports(dec, cur_fn, type_only, cur_scope)
         for dft in (*fn.args.defaults, *fn.args.kw_defaults):
-            self._scan_dynamic_imports(dft, cur_fn, type_only)
+            self._scan_dynamic_imports(dft, cur_fn, type_only, cur_scope)
 
-    def _scan_cls_header_imports(self, cls: ast.ClassDef, cur_fn: str | None, type_only: bool) -> None:
+    def _scan_cls_header_imports(self, cls: ast.ClassDef, cur_fn: str | None, type_only: bool, cur_scope: str | None = None) -> None:
         for dec in cls.decorator_list:
-            self._scan_dynamic_imports(dec, cur_fn, type_only)
+            self._scan_dynamic_imports(dec, cur_fn, type_only, cur_scope)
         for base in cls.bases:
-            self._scan_dynamic_imports(base, cur_fn, type_only)
+            self._scan_dynamic_imports(base, cur_fn, type_only, cur_scope)
         for kw in cls.keywords:
-            self._scan_dynamic_imports(kw.value, cur_fn, type_only)
+            self._scan_dynamic_imports(kw.value, cur_fn, type_only, cur_scope)
 
-    def _scan_body_hygiene(self, stmts: list[ast.stmt], cur_fn: str | None, type_only: bool = False, conditional: bool = False) -> None:
+    def _scan_fn_body(self, fn: ast.FunctionDef | ast.AsyncFunctionDef, cur_fn: str, type_only: bool, cur_scope: str) -> None:
+        prev_tc, prev_ta = set(self.tc_names), set(self.typing_aliases)
+        non_imp, _ = collect_local_bindings_split(fn, self.tc_names, self.typing_aliases)
+        self.tc_names.difference_update(non_imp)
+        self.typing_aliases.difference_update(non_imp)
+        self._scan_body_hygiene(fn.body, cur_fn, type_only, False, cur_scope)
+        self.tc_names, self.typing_aliases = prev_tc, prev_ta
+
+    def _scan_body_hygiene(self, stmts: list[ast.stmt], cur_fn: str | None, type_only: bool = False, conditional: bool = False, top_scope: str | None = None, in_cls: bool = False) -> None:
         for st in stmts:
             if isinstance(st, (ast.Import, ast.ImportFrom)):
-                self._rec_import(st, type_only, cur_fn, conditional)
+                self._rec_import(st, type_only, cur_fn, conditional, top_scope)
             elif isinstance(st, ast.If):
                 if cur_fn is None and is_main_guard(st):
                     self.doors.append({"id": f"entrypoint:{self.rel_path}:__main__", "kind": "entrypoint", "file": self.rel_path, "symbol": "__main__", "line": st.lineno, "endLine": getattr(st, "end_lineno", st.lineno) or st.lineno})
-                tc_guard = cur_fn is None and is_type_checking_guard(st.test, self.tc_names, self.typing_aliases)
-                self._scan_dynamic_imports(st.test, cur_fn, type_only)
-                sub_cond = conditional or (cur_fn is None and not tc_guard)
-                self._scan_body_hygiene(st.body, cur_fn, type_only or tc_guard, sub_cond)
-                self._scan_body_hygiene(st.orelse, cur_fn, type_only, conditional or (cur_fn is None))
+                tc_guard = is_type_checking_guard(st.test, self.tc_names, self.typing_aliases)
+                self._scan_dynamic_imports(st.test, cur_fn, type_only, top_scope)
+                sub_cond = conditional or not tc_guard
+                self._scan_body_hygiene(st.body, cur_fn, type_only or tc_guard, sub_cond, top_scope, in_cls)
+                self._scan_body_hygiene(st.orelse, cur_fn, type_only, True, top_scope, in_cls)
             elif isinstance(st, TRY_TYPES):
-                sub_cond = conditional or (cur_fn is None)
-                self._scan_body_hygiene(st.body, cur_fn, type_only, sub_cond)
+                self._scan_body_hygiene(st.body, cur_fn, type_only, True, top_scope, in_cls)
                 for h in st.handlers:
                     if not self.is_test:
                         self._check_silent_handler(h)
-                    self._scan_body_hygiene(h.body, cur_fn, type_only, sub_cond)
-                self._scan_body_hygiene(st.orelse, cur_fn, type_only, sub_cond)
-                self._scan_body_hygiene(st.finalbody, cur_fn, type_only, conditional)
+                    self._scan_body_hygiene(h.body, cur_fn, type_only, True, top_scope, in_cls)
+                self._scan_body_hygiene(st.orelse, cur_fn, type_only, True, top_scope, in_cls)
+                self._scan_body_hygiene(st.finalbody, cur_fn, type_only, conditional, top_scope, in_cls)
             elif MATCH_CLS is not None and isinstance(st, MATCH_CLS):
-                self._scan_dynamic_imports(st.subject, cur_fn, type_only)
+                self._scan_dynamic_imports(st.subject, cur_fn, type_only, top_scope)
                 for mc in st.cases:
-                    self._scan_dynamic_imports(mc.guard, cur_fn, type_only)
-                    self._scan_body_hygiene(mc.body, cur_fn, type_only, True)
+                    self._scan_dynamic_imports(mc.guard, cur_fn, type_only, top_scope)
+                    self._scan_body_hygiene(mc.body, cur_fn, type_only, True, top_scope, in_cls)
             elif isinstance(st, (ast.For, ast.AsyncFor)):
-                self._scan_dynamic_imports(st.iter, cur_fn, type_only)
-                self._scan_body_hygiene(st.body, cur_fn, type_only, conditional)
-                self._scan_body_hygiene(st.orelse, cur_fn, type_only, conditional)
+                self._scan_dynamic_imports(st.iter, cur_fn, type_only, top_scope)
+                self._scan_body_hygiene(st.body, cur_fn, type_only, conditional, top_scope, in_cls)
+                self._scan_body_hygiene(st.orelse, cur_fn, type_only, conditional, top_scope, in_cls)
             elif isinstance(st, ast.While):
-                self._scan_dynamic_imports(st.test, cur_fn, type_only)
-                self._scan_body_hygiene(st.body, cur_fn, type_only, conditional)
-                self._scan_body_hygiene(st.orelse, cur_fn, type_only, conditional)
+                self._scan_dynamic_imports(st.test, cur_fn, type_only, top_scope)
+                self._scan_body_hygiene(st.body, cur_fn, type_only, conditional, top_scope, in_cls)
+                self._scan_body_hygiene(st.orelse, cur_fn, type_only, conditional, top_scope, in_cls)
             elif isinstance(st, (ast.With, ast.AsyncWith)):
                 for item in st.items:
-                    self._scan_dynamic_imports(item.context_expr, cur_fn, type_only)
-                self._scan_body_hygiene(st.body, cur_fn, type_only, conditional)
+                    self._scan_dynamic_imports(item.context_expr, cur_fn, type_only, top_scope)
+                self._scan_body_hygiene(st.body, cur_fn, type_only, conditional, top_scope, in_cls)
             elif isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                self._scan_fn_header_imports(st, cur_fn, type_only)
+                self._scan_fn_header_imports(st, cur_fn, type_only, top_scope)
                 nested_fn = f"{cur_fn}.{st.name}" if cur_fn else st.name
-                self._scan_body_hygiene(st.body, nested_fn, type_only, False)
+                nested_sc = f"{top_scope}.{st.name}" if (top_scope and in_cls) else (f"{top_scope}.<locals>.{st.name}" if top_scope else st.name)
+                self._scan_fn_body(st, nested_fn, type_only, nested_sc)
             elif isinstance(st, ast.ClassDef):
-                self._scan_cls_header_imports(st, cur_fn, type_only)
-                self._scan_body_hygiene(st.body, cur_fn, type_only, conditional)
+                self._scan_cls_header_imports(st, cur_fn, type_only, top_scope)
+                cls_sc = f"{top_scope}.<locals>.{st.name}" if top_scope else st.name
+                self._scan_body_hygiene(st.body, cur_fn, type_only, conditional, cls_sc, True)
             else:
-                self._scan_dynamic_imports(st, cur_fn, type_only)
+                self._scan_dynamic_imports(st, cur_fn, type_only, top_scope)
 
     def _collect_fn_doors(self, fn: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         el = getattr(fn, "end_lineno", fn.lineno) or fn.lineno
@@ -242,8 +228,9 @@ class _FileParser:
 
     def _record_fn(self, fn: ast.FunctionDef | ast.AsyncFunctionDef, owner: str | None, owner_pub: bool, top_level: bool) -> None:
         self._scan_fn_header_imports(fn, None, False)
+        fn_scope = f"{owner}.{fn.name}" if owner else fn.name
         if is_overload_fn(fn):
-            self._scan_body_hygiene(fn.body, f"{owner}.{fn.name}" if owner else fn.name, False)
+            self._scan_fn_body(fn, fn_scope, False, fn_scope)
             return
         is_dunder_pub = owner is not None and owner_pub and fn.name in _PUBLIC_DUNDERS
         is_pub = self._is_pub_top(fn.name) if owner is None else (owner_pub and (not fn.name.startswith("_") or is_dunder_pub))
@@ -262,7 +249,7 @@ class _FileParser:
                 "maxNesting": 0, "gpuJit": False, "untypedDictSlots": [],
                 "tokenShingles": [], "calls": [], "effects": [],
             })
-            self._scan_body_hygiene(fn.body, f"{owner}.{fn.name}" if owner else fn.name, False)
+            self._scan_fn_body(fn, fn_scope, False, fn_scope)
             return
         ptypes: list[str] = []
         pstrs: list[str] = []
@@ -288,17 +275,24 @@ class _FileParser:
         mnest = max_nesting(fn)
         bstmts = body_stmts(fn.body)
         shingles = [] if bstmts < 3 else compute_shingles(self.norm_toks, fn.lineno, el, tok_lines=self.tok_lines)
-        self.funcs.append({
+        exact_hash = compute_exact_body_hash(fn) if (floc >= 6 and bstmts >= 3) else None
+        fn_rec: dict[str, Any] = {
             "name": fn.name, "owner": owner, "ownerPublic": owner_pub, "topLevel": top_level, "access": access,
             "kind": "method" if owner else "function", "sig": short_sig, "paramTypes": ptypes, "returnType": ret,
             "doc": doc_summary(fn), "line": fn.lineno, "endLine": el, "loc": floc, "effectiveLoc": floc,
             "bodyLoc": max(1, floc - 1), "bodyStmts": bstmts, "paramCount": len(all_args),
             "maxNesting": mnest, "gpuJit": bool(dec_names & GPU_JIT_DECS), "untypedDictSlots": untyped,
             "tokenShingles": shingles, "calls": calls, "effects": effects,
-        })
+        }
+        if exact_hash:
+            fn_rec["exactBodyHash"] = exact_hash
+        method_safe_decs = SAFE_SIG_DECS - {"property"}
+        if (top_level and (dec_names - SAFE_SIG_DECS)) or (not top_level and (dec_names - method_safe_decs)):
+            fn_rec["hasCustomDecorator"] = True
+        self.funcs.append(fn_rec)
         if is_pub and not is_dunder_pub:
             self.pub_decls.append({"kind": "method" if owner else "function", "name": f"{owner}.{fn.name}" if owner else fn.name, "sig": f"def {fn.name}{full_sig}", "access": "public", "enclosingNonPublic": False, "line": fn.lineno})
-        self._scan_body_hygiene(fn.body, f"{owner}.{fn.name}" if owner else fn.name, False)
+        self._scan_fn_body(fn, fn_scope, False, fn_scope)
 
     def _add_cls_prop(self, cls_prop_idx: dict[str, int], entry: dict[str, Any]) -> None:
         pnm = entry["name"]
@@ -399,6 +393,9 @@ class _FileParser:
                     if is_pub:
                         self.pub_decls.append({"kind": "type", "name": vnm, "sig": f"type {vnm} = {rhs}", "access": "public", "enclosingNonPublic": False, "line": st.lineno})
                     continue
+                if UPPER_ANY_RE.match(vnm) and (is_regex_compile_call(val) or (_REGEX_NAME_RE.search(vnm) and isinstance(val, ast.Constant) and isinstance(val.value, str))):
+                    raw_rx = unparse_node(val)
+                    self.regex_consts.append({"name": vnm, "value": raw_rx, "valueHash": raw_rx, "line": st.lineno})
                 if UPPER_RE.match(vnm) and is_literal_const(val):
                     raw_v = unparse_node(val)
                     if is_pub:
@@ -437,7 +434,7 @@ class _FileParser:
                 self._scan_dynamic_imports(st.test, None, False)
                 if is_main_guard(st):
                     self.doors.append({"id": f"entrypoint:{self.rel_path}:__main__", "kind": "entrypoint", "file": self.rel_path, "symbol": "__main__", "line": st.lineno, "endLine": getattr(st, "end_lineno", st.lineno) or st.lineno})
-                    self._scan_body_hygiene(st.body, None, False, True)
+                    self._scan_body_hygiene(st.body, None, False, True, "__main__")
                     self.walk_top_stmts(st.orelse, True)
                 elif is_type_checking_guard(st.test, self.tc_names, self.typing_aliases):
                     self._scan_body_hygiene(st.body, None, True, conditional)
@@ -504,25 +501,46 @@ def parse_py_file(src: str, rel_path: str, keep_stripped: bool) -> dict[str, Any
                     parser.pub_decls.append({"kind": "reexport", "name": al, "sig": f"from {mod} import {orig} as {al}", "access": "public", "enclosingNonPublic": False, "line": int(imp.get("line", 1))})
 
     if is_test:
-        fn_sigs, call_sites = {}, []
+        call_info: dict[str, Any] = {"fnSigs": {}, "callSites": []}
         local_states, state_candidates = [], []
         priv_imps, sys_path, user_paths, miss_ctx, unclosed = [], [], [], [], []
+        undef_names: list[dict[str, Any]] = []
     else:
-        fn_sigs, call_sites = collect_fn_sigs_and_calls(tree)
+        call_info = collect_fn_sigs_and_calls(tree)
         local_states, state_candidates = collect_local_states(tree, rel_path, parser.mod_state_names)
         priv_imps, sys_path, user_paths, miss_ctx, unclosed = collect_hygiene(tree)
+        undef_names = collect_undefined_names(tree)
+    mod_defined_names, has_dyn_exports = collect_module_defined_names(
+        tree,
+        parser.all_exports if (parser.has_static_all and not parser.all_is_dynamic) else set(),
+    )
     py_calls, py_state_refs = collect_py_dataflow(tree, parser.imports, is_test=is_test)
 
     base.update({
         "imports": parser.imports, "types": parser.types, "typeStoredProps": parser.props,
         "publicDecls": parser.pub_decls, "functions": parser.funcs, "silentExcepts": parser.silent_ex,
         "inlineImports": parser.inline_imps, "publicConstants": parser.pub_consts,
-        "highEntropyConstants": parser.hi_consts, "fnSigs": fn_sigs, "callSites": call_sites,
+        "highEntropyConstants": parser.hi_consts, "fnSigs": call_info["fnSigs"], "callSites": call_info["callSites"],
         "missingCtxManagers": miss_ctx, "unclosedResources": unclosed, "privateImports": priv_imps,
         "sysPathMutations": sys_path, "hardcodedUserPaths": user_paths, "doors": parser.doors,
         "localStates": local_states, "pyStateCandidates": state_candidates,
         "pyCalls": py_calls, "pyStateRefs": py_state_refs,
     })
+    for ref_key in (
+        "localFnRefs", "mainLocalFnRefs", "nonCallFnRefs", "mainNonCallFnRefs",
+        "memberRefs", "mainMemberRefs", "mainGuardMemberRefs",
+        "fnLocalRefs", "fnNonCallRefs", "fnMemberRefs", "fnSubscriptKeys", "fnTypeRefs", "serializerScopes",
+    ):
+        vals = call_info.get(ref_key)
+        if vals:
+            base[ref_key] = vals
     if parser.has_static_all and not parser.all_is_dynamic:
         base["explicitAll"] = sorted(parser.all_exports)
+    if undef_names:
+        base["undefinedNames"] = undef_names
+    base["moduleDefinedNames"] = mod_defined_names
+    if has_dyn_exports:
+        base["hasDynamicExports"] = True
+    if parser.regex_consts:
+        base["regexConstants"] = parser.regex_consts
     return base

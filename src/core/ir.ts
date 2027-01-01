@@ -34,6 +34,7 @@ export interface ImportFact {
   readonly level: number;
   readonly typeOnly: boolean;
   readonly local?: boolean;
+  readonly scope?: string;
   readonly conditional?: boolean;
   readonly line: number;
 }
@@ -98,8 +99,11 @@ export interface FunctionFact {
   readonly paramCount: number;
   readonly maxNesting: number;
   readonly gpuJit: boolean;
+  readonly hasCustomDecorator?: boolean;
+  readonly isAccessor?: boolean;
   readonly untypedDictSlots: readonly string[];
   readonly tokenShingles: readonly string[];
+  readonly exactBodyHash?: string;
   readonly calls: readonly string[];
   readonly effects: readonly EffectTag[];
 }
@@ -130,12 +134,19 @@ export interface InlineImportFact {
   readonly module: string;
 }
 
+export interface BoolDefaultFalseParam {
+  readonly name: string;
+  readonly posIndex: number | null;
+  readonly optObjIndex?: number;
+}
+
 export interface FnSigFact {
   readonly line: number;
   readonly kwNames: readonly string[];
   readonly hasVarKw: boolean;
   readonly fixedReturnTupleLen: number | null;
   readonly reboundLine?: number;
+  readonly boolDefaultFalseParams?: readonly BoolDefaultFalseParam[];
 }
 
 export interface CallSiteFact {
@@ -145,6 +156,15 @@ export interface CallSiteFact {
   readonly kwArgs: readonly string[];
   readonly unpackLen: number | null;
   readonly inFn?: boolean;
+  readonly scope?: string;
+  readonly posArgCount?: number;
+  readonly hasVarArgs?: boolean;
+  readonly hasVarKw?: boolean;
+  readonly nonFalseKwArgs?: readonly string[];
+  readonly falsePosIndices?: readonly number[];
+  readonly dynamicArgIndices?: readonly number[];
+  readonly objArgNonFalseKeys?: Readonly<Record<string, readonly string[]>>;
+  readonly objArgSpreadIndices?: readonly number[];
 }
 
 export interface MissingCtxManagerFact {
@@ -175,6 +195,12 @@ export interface HardcodedUserPathFact {
   readonly sample: string;
 }
 
+export interface UndefinedNameFact {
+  readonly name: string;
+  readonly line: number;
+  readonly scope: string;
+}
+
 export interface UntypedAnyFact {
   readonly line: number;
   readonly kind: string;
@@ -193,6 +219,7 @@ export interface DoorNode {
 export interface CallEdge {
   readonly fromFile: string;
   readonly fromFn: string;
+  readonly fromScope?: string;
   readonly toFile: string;
   readonly toFn: string;
   readonly line: number;
@@ -261,6 +288,26 @@ export interface FileInfo {
   readonly doors: readonly DoorNode[];
   readonly localStates: readonly StateNode[];
   readonly explicitAll?: readonly string[];
+  readonly localFnRefs?: readonly string[];
+  readonly mainLocalFnRefs?: readonly string[];
+  readonly nonCallFnRefs?: readonly string[];
+  readonly mainNonCallFnRefs?: readonly string[];
+  readonly memberRefs?: readonly string[];
+  readonly mainMemberRefs?: readonly string[];
+  readonly mainGuardMemberRefs?: readonly string[];
+  readonly fnLocalRefs?: Readonly<Record<string, readonly string[]>>;
+  readonly fnNonCallRefs?: Readonly<Record<string, readonly string[]>>;
+  readonly fnMemberRefs?: Readonly<Record<string, readonly string[]>>;
+  readonly fnSubscriptKeys?: Readonly<Record<string, readonly string[]>>;
+  readonly fnTypeRefs?: Readonly<Record<string, readonly string[]>>;
+  readonly serializerScopes?: readonly string[];
+  readonly internalImportSpecs?: readonly string[];
+  readonly defaultExportFn?: string;
+  readonly localExportAliases?: Readonly<Record<string, string>>;
+  readonly undefinedNames?: readonly UndefinedNameFact[];
+  readonly moduleDefinedNames?: readonly string[];
+  readonly hasDynamicExports?: boolean;
+  readonly regexConstants?: readonly PublicConstantFact[];
 }
 
 export interface GraphIR {
@@ -283,6 +330,11 @@ export interface Violation {
   readonly detail: string;
 }
 
+export interface CheckAdvisory {
+  readonly kind: string;
+  readonly detail: string;
+}
+
 export interface TruncatedScc {
   readonly kind: "value" | "type" | "strict";
   readonly members: readonly string[];
@@ -300,6 +352,7 @@ export interface GateResult {
   readonly baselinedViolations?: number;
   readonly truncatedSccs?: readonly TruncatedScc[];
   readonly unscannedSourceDirs?: readonly string[];
+  readonly advisories?: readonly CheckAdvisory[];
   readonly debtCounts: Readonly<Record<string, number>>;
   readonly violations: readonly Violation[];
 }
@@ -352,4 +405,45 @@ export function expectedImportModule(
   const up = imp.level - 1;
   const kept = up === 0 ? pkgParts : pkgParts.slice(0, Math.max(0, pkgParts.length - up));
   return imp.module ? [...kept, imp.module].join(".") : kept.join(".");
+}
+
+/** Return lexical scope chain from innermost to outermost (e.g. ["outer.<locals>.inner", "outer"]). */
+export function lexicalScopeChain(scope: string | undefined): string[] {
+  if (!scope || scope === "<module>") return [];
+  const out: string[] = [scope];
+  let cur = scope;
+  while (true) {
+    const idx = cur.lastIndexOf(".<locals>.");
+    if (idx <= 0) break;
+    cur = cur.slice(0, idx);
+    out.push(cur);
+  }
+  return out;
+}
+
+/** Return top-level root scope name (stripping any nested `.<locals>.*` suffix). */
+export function rootScopeName(scope: string): string {
+  const idx = scope.indexOf(".<locals>.");
+  return idx > 0 ? scope.slice(0, idx) : scope;
+}
+
+/** Return all local binding names introduced by an import statement (regardless of whether target resolves in-repo). */
+export function importBoundNames(
+  rel: string,
+  mod: string | null,
+  imp: Pick<ImportFact, "module" | "asname" | "names" | "aliases" | "level">,
+): string[] {
+  if (imp.names.length === 0) {
+    if (imp.asname) return [imp.asname];
+    const expMod = expectedImportModule(rel, mod, imp);
+    if (!expMod) return [];
+    return expMod.includes(".") ? [expMod, expMod.split(".")[0]!] : [expMod];
+  }
+  if (imp.names.includes("*")) return imp.asname ? [imp.asname] : [];
+  const out: string[] = [];
+  imp.names.forEach((nm, i) => {
+    const al = imp.aliases[i] ?? nm;
+    if (al) out.push(al);
+  });
+  return out;
 }

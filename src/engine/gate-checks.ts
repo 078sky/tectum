@@ -148,6 +148,86 @@ function matchForbiddenImports(imports: GraphIR["files"][string]["imports"], imp
   return hits;
 }
 
+export function validateScopedRuleExceptions(
+  exList: readonly JsonObject[],
+  excLabel: string,
+  schemaRule: string,
+  addV: (rule: string, detail: string) => void,
+): Set<number> {
+  const invalidExc = new Set<number>();
+  exList.forEach((ex, idx) => {
+    const unk = Object.keys(ex).filter((k) => !EFFECT_EXC_ALLOWED_KEYS.has(k)).sort(cmpStr);
+    if (unk.length > 0) {
+      invalidExc.add(idx);
+      addV(schemaRule, `${excLabel}[${idx}] has unknown key(s) ${JSON.stringify(unk)} (fail-closed)`);
+    }
+    for (const sk of ["allowed_imports", "allowed_patterns"] as const) {
+      if (sk in ex && (!Array.isArray(ex[sk]) || (ex[sk] as unknown[]).some((x) => typeof x !== "string"))) {
+        invalidExc.add(idx);
+        addV(schemaRule, `${excLabel}[${idx}]['${sk}'] must be a list of strings (fail-closed)`);
+      }
+    }
+  });
+  return invalidExc;
+}
+
+export function reportScopedFileMatch(
+  opts: {
+    readonly rel: string;
+    readonly info: GraphIR["files"][string];
+    readonly ruleName: string;
+    readonly impRe: RegExp | null;
+    readonly patRe: RegExp | null;
+    readonly strippedMap: Readonly<Record<string, string>>;
+    readonly excLabel: string;
+    readonly exList: readonly JsonObject[];
+    readonly exMap: ReadonlyMap<string, number>;
+    readonly exUsed: Set<number>;
+    readonly invalidExc: ReadonlySet<number>;
+    readonly emitUnexcepted: (reason: string, rel: string, layer: string) => void;
+    readonly emitScopedMiss: (kind: "import" | "pattern", hit: string, rel: string, layer: string) => void;
+    readonly addV: (rule: string, detail: string) => void;
+  },
+): void {
+  const { rel, info, ruleName, impRe, patRe, strippedMap, excLabel, exList, exMap, exUsed, invalidExc, emitUnexcepted, emitScopedMiss, addV } = opts;
+  const impHits = impRe ? matchForbiddenImports(info.imports, impRe) : [];
+  const patHits: [string, string][] = [];
+  if (patRe) {
+    const seen = new Set<string>();
+    patRe.lastIndex = 0;
+    const text = ownGet(strippedMap, rel) ?? "";
+    for (const m of text.matchAll(patRe)) {
+      const disp = m[0].trim();
+      const np = disp.replace(/\s+/g, "");
+      if (!seen.has(np)) { seen.add(np); patHits.push([np, disp]); }
+    }
+  }
+  if (impHits.length === 0 && patHits.length === 0) return;
+  const layer = info.layer ?? "UNASSIGNED";
+  const exIdx = exMap.get(`${ruleName}\0${rel}`);
+  if (exIdx === undefined || invalidExc.has(exIdx)) {
+    const reason = impHits.length > 0 ? `imports '${impHits[0]}'` : `matches '${patHits[0]![1]}'`;
+    emitUnexcepted(reason, rel, layer);
+    return;
+  }
+  const ex = exList[exIdx]!;
+  if (!("allowed_imports" in ex) && !("allowed_patterns" in ex)) { exUsed.add(exIdx); return; }
+  const aImps = new Set((Array.isArray(ex.allowed_imports) ? ex.allowed_imports : []) as string[]);
+  const rawAPats = (Array.isArray(ex.allowed_patterns) ? ex.allowed_patterns : []) as string[];
+  const aPats = new Set(rawAPats.map((p) => p.replace(/\s+/g, "")));
+  const uImps = new Set<string>();
+  const uPats = new Set<string>();
+  for (const m of impHits) if (aImps.has(m)) uImps.add(m); else emitScopedMiss("import", m, rel, layer);
+  for (const [np, disp] of patHits) if (aPats.has(np)) uPats.add(np); else emitScopedMiss("pattern", disp, rel, layer);
+  if (uImps.size > 0 || uPats.size > 0) exUsed.add(exIdx);
+  for (const ai of [...aImps].sort(cmpStr)) {
+    if (!uImps.has(ai)) addV("stale_exception", `${excLabel}[${exIdx}].allowed_imports entry '${ai}' in ${rel} matches 0 violations — delete it`);
+  }
+  for (const ap of rawAPats) {
+    if (!uPats.has(ap.replace(/\s+/g, ""))) addV("stale_exception", `${excLabel}[${exIdx}].allowed_patterns entry '${ap}' in ${rel} matches 0 violations — delete it`);
+  }
+}
+
 export function checkEffectRules(
   graph: GraphIR,
   effectRules: unknown,
@@ -161,17 +241,7 @@ export function checkEffectRules(
     addV("effects", "contract.effects must be a JSON array (fail-closed)");
     return;
   }
-  const invalidExc = new Set<number>();
-  exEffectList.forEach((ex, idx) => {
-    const unk = Object.keys(ex).filter((k) => !EFFECT_EXC_ALLOWED_KEYS.has(k)).sort(cmpStr);
-    if (unk.length > 0) { invalidExc.add(idx); addV("effects", `exceptions.effects[${idx}] has unknown key(s) ${JSON.stringify(unk)} (fail-closed)`); }
-    for (const sk of ["allowed_imports", "allowed_patterns"] as const) {
-      if (sk in ex && (!Array.isArray(ex[sk]) || (ex[sk] as unknown[]).some((x) => typeof x !== "string"))) {
-        invalidExc.add(idx);
-        addV("effects", `exceptions.effects[${idx}]['${sk}'] must be a list of strings (fail-closed)`);
-      }
-    }
-  });
+  const invalidExc = validateScopedRuleExceptions(exEffectList, "exceptions.effects", "effects", addV);
   const strippedMap = graph.stripped ?? {};
   effectRules.forEach((eff, idxE) => {
     if (!isPlainObject(eff) || typeof eff.name !== "string" || !eff.name.trim()) {
@@ -210,44 +280,28 @@ export function checkEffectRules(
       addV("effects", `effects['${eff.name}'] defines neither 'forbidden_imports' nor 'pattern' (fail-closed)`);
       return;
     }
+    const effName = eff.name;
     for (const rel of Object.keys(graph.files).sort(cmpStr)) {
       const info = ownGet(graph.files, rel)!;
       if (!info.layer || !forbLayers.has(info.layer)) continue;
-      const impHits = impRe ? matchForbiddenImports(info.imports, impRe) : [];
-      const patHits: [string, string][] = [];
-      if (patRe) {
-        const seen = new Set<string>();
-        patRe.lastIndex = 0;
-        const text = ownGet(strippedMap, rel) ?? "";
-        for (const m of text.matchAll(patRe)) {
-          const disp = m[0].trim();
-          const np = disp.replace(/\s+/g, "");
-          if (!seen.has(np)) { seen.add(np); patHits.push([np, disp]); }
-        }
-      }
-      if (impHits.length === 0 && patHits.length === 0) continue;
-      const exIdx = exEffectMap.get(`${eff.name}\0${rel}`);
-      if (exIdx === undefined || invalidExc.has(exIdx)) {
-        const reason = impHits.length > 0 ? `imports '${impHits[0]}'` : `matches '${patHits[0]![1]}'`;
-        addV("effect", `${rel} (${info.layer}) violates effect rule '${eff.name}' (${reason}) | FIX: Move side-effectful code out of ${info.layer}.`);
-        continue;
-      }
-      const ex = exEffectList[exIdx]!;
-      if (!("allowed_imports" in ex) && !("allowed_patterns" in ex)) { exEffectUsed.add(exIdx); continue; }
-      const aImps = new Set((Array.isArray(ex.allowed_imports) ? ex.allowed_imports : []) as string[]);
-      const rawAPats = (Array.isArray(ex.allowed_patterns) ? ex.allowed_patterns : []) as string[];
-      const aPats = new Set(rawAPats.map((p) => p.replace(/\s+/g, "")));
-      const uImps = new Set<string>();
-      const uPats = new Set<string>();
-      for (const m of impHits) if (aImps.has(m)) uImps.add(m); else addV("effect", `${rel} (${info.layer}) violates effect rule '${eff.name}' (unexcepted import '${m}')`);
-      for (const [np, disp] of patHits) if (aPats.has(np)) uPats.add(np); else addV("effect", `${rel} (${info.layer}) violates effect rule '${eff.name}' (unexcepted '${disp}')`);
-      if (uImps.size > 0 || uPats.size > 0) exEffectUsed.add(exIdx);
-      for (const ai of [...aImps].sort(cmpStr)) {
-        if (!uImps.has(ai)) addV("stale_exception", `exceptions.effects[${exIdx}].allowed_imports entry '${ai}' in ${rel} matches 0 violations — delete it`);
-      }
-      for (const ap of rawAPats) {
-        if (!uPats.has(ap.replace(/\s+/g, ""))) addV("stale_exception", `exceptions.effects[${exIdx}].allowed_patterns entry '${ap}' in ${rel} matches 0 violations — delete it`);
-      }
+      reportScopedFileMatch({
+        rel,
+        info,
+        ruleName: effName,
+        impRe,
+        patRe,
+        strippedMap,
+        excLabel: "exceptions.effects",
+        exList: exEffectList,
+        exMap: exEffectMap,
+        exUsed: exEffectUsed,
+        invalidExc,
+        emitUnexcepted: (reason, f, layer) =>
+          addV("effect", `${f} (${layer}) violates effect rule '${effName}' (${reason}) | FIX: Move side-effectful code out of ${layer}.`),
+        emitScopedMiss: (kind, hit, f, layer) =>
+          addV("effect", `${f} (${layer}) violates effect rule '${effName}' (${kind === "import" ? `unexcepted import '${hit}'` : `unexcepted '${hit}'`})`),
+        addV,
+      });
     }
   });
 }

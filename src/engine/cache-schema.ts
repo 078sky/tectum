@@ -26,6 +26,14 @@ const FILE_INFO_ARRAY_KEYS = [
   "localStates",
 ] as const;
 
+function isOptionalStringArray(val: unknown): boolean {
+  return val === undefined || (Array.isArray(val) && val.every((x) => typeof x === "string"));
+}
+
+function isOptionalStringListRecord(val: unknown): boolean {
+  return val === undefined || isValidStringListRecord(val);
+}
+
 function isValidFileInfo(val: unknown): val is FileInfo {
   if (!isPlainObject(val)) return false;
   if (typeof val.path !== "string" || typeof val.language !== "string") return false;
@@ -35,7 +43,56 @@ function isValidFileInfo(val: unknown): val is FileInfo {
   if (typeof val.loc !== "number" || !Number.isFinite(val.loc)) return false;
   if (val.parseError !== null && typeof val.parseError !== "string") return false;
   if (!isPlainObject(val.fnSigs)) return false;
-  if (val.explicitAll !== undefined && (!Array.isArray(val.explicitAll) || val.explicitAll.some((x) => typeof x !== "string"))) {
+  if (
+    !isOptionalStringArray(val.explicitAll) ||
+    !isOptionalStringArray(val.localFnRefs) ||
+    !isOptionalStringArray(val.mainLocalFnRefs) ||
+    !isOptionalStringArray(val.nonCallFnRefs) ||
+    !isOptionalStringArray(val.mainNonCallFnRefs) ||
+    !isOptionalStringArray(val.memberRefs) ||
+    !isOptionalStringArray(val.mainMemberRefs) ||
+    !isOptionalStringArray(val.mainGuardMemberRefs) ||
+    !isOptionalStringArray(val.serializerScopes) ||
+    !isOptionalStringArray(val.internalImportSpecs) ||
+    !isOptionalStringArray(val.moduleDefinedNames) ||
+    !isOptionalStringListRecord(val.fnLocalRefs) ||
+    !isOptionalStringListRecord(val.fnNonCallRefs) ||
+    !isOptionalStringListRecord(val.fnMemberRefs) ||
+    !isOptionalStringListRecord(val.fnSubscriptKeys) ||
+    !isOptionalStringListRecord(val.fnTypeRefs)
+  ) {
+    return false;
+  }
+  if (val.hasDynamicExports !== undefined && typeof val.hasDynamicExports !== "boolean") {
+    return false;
+  }
+  if (
+    val.undefinedNames !== undefined &&
+    (!Array.isArray(val.undefinedNames) ||
+      val.undefinedNames.some(
+        (x) => !isPlainObject(x) || typeof x.name !== "string" || typeof x.line !== "number" || typeof x.scope !== "string",
+      ))
+  ) {
+    return false;
+  }
+  if (
+    val.regexConstants !== undefined &&
+    (!Array.isArray(val.regexConstants) ||
+      val.regexConstants.some(
+        (x) =>
+          !isPlainObject(x) ||
+          typeof x.name !== "string" ||
+          typeof x.value !== "string" ||
+          typeof x.valueHash !== "string" ||
+          typeof x.line !== "number",
+      ))
+  ) {
+    return false;
+  }
+  if (val.defaultExportFn !== undefined && typeof val.defaultExportFn !== "string") {
+    return false;
+  }
+  if (val.localExportAliases !== undefined && (!isPlainObject(val.localExportAliases) || Object.values(val.localExportAliases).some((x) => typeof x !== "string"))) {
     return false;
   }
   return FILE_INFO_ARRAY_KEYS.every((k) => Array.isArray(val[k]));
@@ -84,6 +141,7 @@ function isValidCallEdge(val: unknown): boolean {
     isPlainObject(val) &&
     typeof val.fromFile === "string" &&
     typeof val.fromFn === "string" &&
+    (val.fromScope === undefined || typeof val.fromScope === "string") &&
     typeof val.toFile === "string" &&
     typeof val.toFn === "string" &&
     typeof val.line === "number" &&

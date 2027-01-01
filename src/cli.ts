@@ -326,6 +326,7 @@ function runInitCli(rest: readonly string[]): number {
   }
   const trInfo = res.testRoots.length > 0 ? `, test_roots=${JSON.stringify(res.testRoots)}` : "";
   console.log(`Initialized Tectum (${res.lang}) in ${repoRoot} (scan_roots=${JSON.stringify(res.scanRoots)}${trInfo}): created=${JSON.stringify(res.created)} skipped=${JSON.stringify(res.skipped)}`);
+  if (res.entryDoors.length > 0) console.log(`Detected entrypoint candidate(s): ${res.entryDoors.join(", ")}`);
   if (v["no-baseline"] !== true && (res.created.includes(DEFAULT_CONTRACT_REL) || v.force === true)) {
     const cPath = path.join(repoRoot, DEFAULT_CONTRACT_REL);
     const stagePath = `${cPath}.init`;
@@ -346,6 +347,9 @@ function runInitCli(rest: readonly string[]): number {
         console.log(`Recorded brownfield baseline: ${total} pre-existing violation(s) in ${DEFAULT_BASELINE_REL} (ratchet-only; new regressions fail closed).`);
       } else if (v.force === true && fs.existsSync(bPath)) {
         fs.rmSync(bPath, { force: true });
+      }
+      if (gate.advisories?.length) {
+        for (const adv of gate.advisories) console.log(`Advisory [${adv.kind}]: ${adv.detail}`);
       }
       if (isFreshContract && fs.existsSync(stagePath)) fs.renameSync(stagePath, cPath);
     } catch (exc) {
@@ -427,10 +431,12 @@ function runGraphCli(cmd: string, rest: readonly string[]): number {
           `tectum check PASS — ${res.filesChecked} files, ${res.edgesChecked} edges, ${res.capabilitiesChecked} capabilities, ${res.coupledWires} coupled wires, ${vioLbl} (debt=${JSON.stringify(res.debtCounts)}; ${res.allowedCycles} allowed cycle(s)).`,
         );
         if (res.unscannedSourceDirs?.length) console.log(`Note: unscanned top-level source dir(s) outside scan_roots: ${res.unscannedSourceDirs.join(", ")}`);
+        if (res.advisories?.length) for (const adv of res.advisories) console.log(`Advisory [${adv.kind}]: ${adv.detail}`);
       } else {
         console.error(`tectum check FAIL — ${res.violations.length} ${bCount > 0 ? "new " : ""}violation(s)${bTag}:`);
         for (const vio of res.violations) console.error(`  [${vio.rule}] ${vio.detail}`);
         if (res.unscannedSourceDirs?.length) console.error(`Note: unscanned top-level source dir(s) outside scan_roots: ${res.unscannedSourceDirs.join(", ")}`);
+        if (res.advisories?.length) for (const adv of res.advisories) console.error(`Advisory [${adv.kind}]: ${adv.detail}`);
       }
       return res.ok ? 0 : 1;
     }

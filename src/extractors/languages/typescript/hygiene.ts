@@ -6,7 +6,7 @@ import type { HardcodedUserPathFact, InlineImportFact, ImportFact, SilentExceptF
 import { isObjectOrReflectMutator, isStateMutMethod, isZodChainExpr, lineOf, MAX_AST_DEPTH, silentBlockLabel, silentExprLabel, stripQuotes, unwrapExprAll } from "./ast-utils.ts";
 import { propNameLiteralKey } from "./program.ts";
 
-const HARDCODED_USER_PATH_RE = /(?:\/Users\/(?!(?:foo|bar|user|test|example|demo)\/)[A-Za-z0-9._-]+\/|\/home\/(?!(?:project|node|app|user|foo|bar|test|example|demo|agent|op|runner|ubuntu)\/)[A-Za-z0-9._-]+\/|[A-Za-z]:\\Users\\(?!(?:foo|bar|user|test|example|demo|runneradmin)\\)[A-Za-z0-9._-]+\\|\/(?:tmp|var\/tmp)\/(?!(?:test|demo|example|foo|bar))[A-Za-z0-9._-]+)/;
+const HARDCODED_USER_PATH_RE = /(?:file:\/\/\/(?:Users\/(?!(?:foo|bar|user|test|example|demo|Shared)\/)|home\/(?!(?:project|node|app|user|foo|bar|test|example|demo|agent|op|runner|ubuntu)\/)|(?:mnt|root)\/)[^\s"')>]+|\/Users\/(?!(?:foo|bar|user|test|example|demo)\/)[A-Za-z0-9._-]+\/|\/home\/(?!(?:project|node|app|user|foo|bar|test|example|demo|agent|op|runner|ubuntu)\/)[A-Za-z0-9._-]+\/|[A-Za-z]:\\Users\\(?!(?:foo|bar|user|test|example|demo|runneradmin)\\)[A-Za-z0-9._-]+\\|\/(?:tmp|var\/tmp)\/(?!(?:test|demo|example|foo|bar))[A-Za-z0-9._-]+)/;
 const RESOURCE_OPENS = new Map<string, readonly string[]>([
   ["setInterval", ["clearInterval"]],
   ["createReadStream", ["close", "destroy", "pipe", "pipeline"]],

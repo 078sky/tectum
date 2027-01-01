@@ -27,9 +27,9 @@ export const SECTION_SPECS: Readonly<Record<string, SectionSpec>> = {
   },
   data_boundaries: {
     nonShrink: [],
-    layerNonShrink: ["forbid_untyped_dict_layers"],
+    layerNonShrink: ["forbid_untyped_dict_layers", "forbid_write_only_fields_layers"],
     nonGrow: [],
-    flags: ["require_frozen_models", "forbid_multi_writer_state"],
+    flags: ["require_frozen_models", "forbid_multi_writer_state", "forbid_write_only_state"],
     maxNums: [],
   },
   hooks: {
@@ -40,18 +40,27 @@ export const SECTION_SPECS: Readonly<Record<string, SectionSpec>> = {
   },
   dedup: {
     nonShrink: [],
-    nonGrow: ["allow_constant_names"],
-    flags: ["forbid_type_duplicates", "forbid_function_clones", "forbid_duplicate_constants"],
+    nonGrow: ["allow_constant_names", "allow_function_names"],
+    flags: ["forbid_type_duplicates", "forbid_function_clones", "forbid_duplicate_constants", "forbid_duplicate_function_names"],
     maxNums: ["min_type_fields", "min_type_similarity", "min_type_compat", "min_clone_loc", "min_clone_shingles", "min_clone_jaccard"],
   },
   hygiene: {
     nonShrink: [],
-    layerNonShrink: ["forbid_stored_static_var_layers", "forbid_inline_imports_layers", "forbid_orphan_modules_layers"],
+    layerNonShrink: [
+      "forbid_stored_static_var_layers",
+      "forbid_inline_imports_layers",
+      "forbid_orphan_modules_layers",
+      "forbid_unused_exports_layers",
+      "forbid_unused_methods_layers",
+      "forbid_dead_default_flags_layers",
+    ],
     nonGrow: [],
     flags: [
       "forbid_empty_layers", "forbid_missing_literal_layer_globs", "forbid_silent_except",
       "forbid_broken_calls", "forbid_missing_context_manager", "forbid_private_imports",
       "forbid_sys_path_mutation", "forbid_hardcoded_user_paths",
+      "strict_entry_doors", "forbid_unscanned_source_dirs",
+      "forbid_undefined_names", "forbid_broken_imports",
     ],
     maxNums: ["max_function_loc", "max_file_loc", "max_dir_files", "max_function_params", "max_nesting_depth"],
   },
@@ -83,11 +92,16 @@ function strictStr(v: unknown): string {
   return typeof v === "string" ? v : `\x01non-string:${sortedJson(v)}`;
 }
 
-export function expandLayerIds(raw: unknown, validParts: ReadonlyMap<string, ReadonlySet<string>>): unknown {
+export function expandLayerIds(
+  raw: unknown,
+  validParts: ReadonlyMap<string, ReadonlySet<string>>,
+  retiredEmpty?: ReadonlySet<string>,
+): unknown {
   if (!Array.isArray(raw)) return raw;
   const out: unknown[] = [];
   for (const item of raw) {
     if (typeof item === "string") {
+      if (retiredEmpty?.has(item)) continue;
       const part = validParts.get(item);
       if (part) {
         for (const cid of [...part].sort(cmpStr)) out.push(cid);
@@ -103,7 +117,7 @@ function excKey(kind: string, entry: unknown): string {
   if (!isPlainObject(entry)) return `\x01raw:${sortedJson(entry)}`;
   if (kind === "layer_edges") return `${strictStr(entry.from ?? "")}\0${strictStr(entry.to ?? "")}`;
   if (kind === "cycles") return Array.isArray(entry.files) ? entry.files.map(strictStr).sort(cmpStr).join("\0") : strictStr(entry.files ?? "");
-  if (kind === "effects") return `${strictStr(entry.rule ?? "")}\0${strictStr(entry.file ?? "")}`;
+  if (kind === "effects" || kind === "gateways") return `${strictStr(entry.rule ?? "")}\0${strictStr(entry.file ?? "")}`;
   if (kind === "naming") return ["rule", "file", "symbol"].map((k) => (k in entry ? strictStr(entry[k]) : "")).join("\0");
   if (kind === "type_duplicates") {
     return [`${strictStr(entry.file_a ?? "")}:${strictStr(entry.type_a ?? "")}`, `${strictStr(entry.file_b ?? "")}:${strictStr(entry.type_b ?? "")}`].sort(cmpStr).join("\0");
@@ -111,10 +125,23 @@ function excKey(kind: string, entry: unknown): string {
   if (kind === "function_clones") {
     return [`${strictStr(entry.file_a ?? "")}:${strictStr(entry.func_a ?? "")}`, `${strictStr(entry.file_b ?? "")}:${strictStr(entry.func_b ?? "")}`].sort(cmpStr).join("\0");
   }
-  if (kind === "duplicate_constants" || kind === "single_writer") {
+  if (kind === "duplicate_function_names") {
+    return `${strictStr(entry.name ?? "")}\0${strictStr(entry.file ?? "")}`;
+  }
+  if (kind === "duplicate_constants" || kind === "single_writer" || kind === "write_only_state") {
     return `${strictStr(entry.name ?? entry.state ?? "")}\0${strictStr(entry.file ?? "")}`;
   }
   if (kind === "orphan_modules") return strictStr(entry.file ?? "");
+  if (
+    kind === "unused_exports" ||
+    kind === "unused_methods" ||
+    kind === "write_only_fields" ||
+    kind === "undefined_names" ||
+    kind === "broken_imports"
+  ) {
+    return `${strictStr(entry.file ?? "")}\0${strictStr(entry.symbol ?? "")}`;
+  }
+  if (kind === "dead_default_flags") return `${strictStr(entry.file ?? "")}\0${strictStr(entry.symbol ?? "")}\0${strictStr(entry.param ?? "")}`;
   return sortedJson(entry);
 }
 
@@ -132,6 +159,19 @@ function ruleIdFor(sec: string, entry: unknown): string {
     return `obj:${sortedJson(entry)}`;
   }
   return `raw:${sortedJson(entry)}`;
+}
+
+export function checkNoRetiredLayerIds(
+  label: string,
+  newVal: unknown,
+  retiredEmpty: ReadonlySet<string> | undefined,
+  cpath: string,
+): string[] {
+  if (!retiredEmpty || retiredEmpty.size === 0 || !Array.isArray(newVal)) return [];
+  const stale = [...new Set(newVal.filter((x): x is string => typeof x === "string" && retiredEmpty.has(x)))].sort(cmpStr);
+  return stale.length > 0
+    ? [`${cpath}: ${label} still references retired layer(s) ${JSON.stringify(stale)} (contract weakening forbidden)`]
+    : [];
 }
 
 export function checkListBound(label: string, oldVal: unknown, newVal: unknown, cpath: string, nonGrowing = false): string[] {
@@ -199,13 +239,22 @@ export function ratchetSection(
   cpath: string,
   validParts: ReadonlyMap<string, ReadonlySet<string>>,
   numDefaults?: Readonly<Record<string, number>>,
+  retiredEmpty?: ReadonlySet<string>,
 ): string[] {
-  if (!isPlainObject(oldD)) return [];
+  if (!isPlainObject(oldD)) {
+    if (!isPlainObject(newD) || !retiredEmpty || retiredEmpty.size === 0) return [];
+    const errs: string[] = [];
+    for (const k of spec.layerNonShrink ?? []) {
+      errs.push(...checkNoRetiredLayerIds(`${label}['${k}']`, newD[k], retiredEmpty, cpath));
+    }
+    return errs;
+  }
   if (!isPlainObject(newD)) return [`${cpath}: ${label} deleted (contract weakening forbidden)`];
   const errs: string[] = [];
   for (const k of spec.nonShrink) errs.push(...checkListBound(`${label}['${k}']`, oldD[k], newD[k], cpath));
   for (const k of spec.layerNonShrink ?? []) {
-    errs.push(...checkListBound(`${label}['${k}']`, expandLayerIds(oldD[k], validParts), newD[k], cpath));
+    errs.push(...checkListBound(`${label}['${k}']`, expandLayerIds(oldD[k], validParts, retiredEmpty), newD[k], cpath));
+    errs.push(...checkNoRetiredLayerIds(`${label}['${k}']`, newD[k], retiredEmpty, cpath));
   }
   for (const k of spec.nonGrow) {
     if (Array.isArray(oldD[k]) || newD[k] !== undefined) {
@@ -232,18 +281,18 @@ export function ratchetSection(
   return errs;
 }
 
-function checkEffectExceptionMatch(oeFx: JsonObject, entry: JsonObject, key: string, cpath: string): string[] {
+function checkScopedRuleExceptionMatch(kind: string, oeFx: JsonObject, entry: JsonObject, key: string, cpath: string): string[] {
   const errs: string[] = [];
   const hasAnyScope = ["allowed_imports", "allowed_patterns"].some((sk) => sk in oeFx && oeFx[sk] !== undefined);
   for (const sk of ["allowed_imports", "allowed_patterns"] as const) {
     if (sk in oeFx && oeFx[sk] !== undefined) {
       if (!(sk in entry) || !Array.isArray(entry[sk])) {
-        errs.push(`${cpath}: exceptions.effects ${key} removed scoping '${sk}' (contract weakening forbidden)`);
+        errs.push(`${cpath}: exceptions.${kind} ${key} removed scoping '${sk}' (contract weakening forbidden)`);
       } else {
-        errs.push(...checkListBound(`exceptions.effects[${key}]['${sk}']`, oeFx[sk], entry[sk], cpath, true));
+        errs.push(...checkListBound(`exceptions.${kind}[${key}]['${sk}']`, oeFx[sk], entry[sk], cpath, true));
       }
     } else if (hasAnyScope && entry[sk] !== undefined) {
-      errs.push(...checkListBound(`exceptions.effects[${key}]['${sk}']`, [], entry[sk], cpath, true));
+      errs.push(...checkListBound(`exceptions.${kind}[${key}]['${sk}']`, [], entry[sk], cpath, true));
     }
   }
   return errs;
@@ -284,9 +333,9 @@ function checkExceptions(oldData: JsonObject, newData: JsonObject, cpath: string
           continue;
         }
         const key = excKey(kind, entry);
-        if (kind === "effects") {
+        if (kind === "effects" || kind === "gateways") {
           if (seenEffectKeys.has(key)) {
-            errs.push(`${cpath}: exceptions.effects has duplicate rule/file key '${key}' (contract weakening forbidden)`);
+            errs.push(`${cpath}: exceptions.${kind} has duplicate rule/file key '${key}' (contract weakening forbidden)`);
             continue;
           }
           seenEffectKeys.add(key);
@@ -294,10 +343,10 @@ function checkExceptions(oldData: JsonObject, newData: JsonObject, cpath: string
         const prevList = oldByK.get(key);
         if (!prevList || prevList.length === 0) {
           errs.push(`${cpath}: new exception added in exceptions['${kind}']: ${key} (debt may only shrink)`);
-        } else if (kind === "effects" && isPlainObject(entry)) {
+        } else if ((kind === "effects" || kind === "gateways") && isPlainObject(entry)) {
           const prevObjs = prevList.filter(isPlainObject);
-          if (prevObjs.length > 0 && !prevObjs.some((oe) => checkEffectExceptionMatch(oe, entry, key, cpath).length === 0)) {
-            errs.push(...checkEffectExceptionMatch(prevObjs[0]!, entry, key, cpath));
+          if (prevObjs.length > 0 && !prevObjs.some((oe) => checkScopedRuleExceptionMatch(kind, oe, entry, key, cpath).length === 0)) {
+            errs.push(...checkScopedRuleExceptionMatch(kind, prevObjs[0]!, entry, key, cpath));
           }
         }
       }
@@ -306,11 +355,20 @@ function checkExceptions(oldData: JsonObject, newData: JsonObject, cpath: string
   return errs;
 }
 
+function isRuleFullyRetired(sec: string, oe: unknown, retiredEmpty?: ReadonlySet<string>): boolean {
+  if (!retiredEmpty || retiredEmpty.size === 0 || !isPlainObject(oe)) return false;
+  const key = sec === "effects" ? "forbidden_layers" : sec === "gateways" ? "scopes" : "";
+  if (!key) return false;
+  const list = oe[key];
+  return Array.isArray(list) && list.length > 0 && list.every((x) => typeof x === "string" && retiredEmpty.has(x));
+}
+
 export function checkRulesAndExceptions(
   oldData: JsonObject,
   newData: JsonObject,
   validParts: ReadonlyMap<string, ReadonlySet<string>>,
   cpath: string,
+  retiredEmpty?: ReadonlySet<string>,
 ): string[] {
   const errs = checkExceptions(oldData, newData, cpath);
   if ("allowed_cycles" in newData && !Array.isArray(newData.allowed_cycles)) {
@@ -329,6 +387,7 @@ export function checkRulesAndExceptions(
 
   const ruleSecs: readonly [string, readonly string[]][] = [
     ["effects", ["forbidden_imports", "pattern"]],
+    ["gateways", ["forbidden_imports", "pattern"]],
     ["manifest_checks", ["file", "scope_pattern", "forbidden_pattern"]],
   ];
   for (const [sec, lockedKeys] of ruleSecs) {
@@ -349,13 +408,19 @@ export function checkRulesAndExceptions(
           errs.push(`${cpath}: '${sec}' has duplicate rule id '${rid}' (contract weakening forbidden)`);
         } else {
           newMap.set(rid, e);
+          if (retiredEmpty && retiredEmpty.size > 0 && (sec === "effects" || sec === "gateways")) {
+            const lk = sec === "effects" ? "forbidden_layers" : "scopes";
+            errs.push(...checkNoRetiredLayerIds(`${sec}['${rid}']['${lk}']`, e[lk], retiredEmpty, cpath));
+          }
         }
       }
     }
     for (const oe of oldL) {
       const rid = ruleIdFor(sec, oe);
       if (!newMap.has(rid)) {
-        errs.push(`${cpath}: rule '${rid}' deleted from '${sec}' (contract weakening forbidden)`);
+        if (!isRuleFullyRetired(sec, oe, retiredEmpty)) {
+          errs.push(`${cpath}: rule '${rid}' deleted from '${sec}' (contract weakening forbidden)`);
+        }
         continue;
       }
       const ne = newMap.get(rid);
@@ -371,7 +436,23 @@ export function checkRulesAndExceptions(
         errs.push(`${cpath}: manifest_checks['${rid}']['scope_pattern'] narrowed whole-file check (contract weakening forbidden)`);
       }
       if (sec === "effects" && Array.isArray(oe.forbidden_layers)) {
-        errs.push(...checkListBound(`effects['${rid}']['forbidden_layers']`, expandLayerIds(oe.forbidden_layers, validParts), ne.forbidden_layers, cpath));
+        errs.push(...checkListBound(`effects['${rid}']['forbidden_layers']`, expandLayerIds(oe.forbidden_layers, validParts, retiredEmpty), ne.forbidden_layers, cpath));
+        if (Array.isArray(ne.forbidden_layers) && ne.forbidden_layers.length === 0) {
+          errs.push(`${cpath}: effects['${rid}']['forbidden_layers'] must remain a non-empty list (contract weakening forbidden)`);
+        }
+      }
+      if (sec === "gateways") {
+        if (Array.isArray(oe.scopes)) {
+          errs.push(...checkListBound(`gateways['${rid}']['scopes']`, expandLayerIds(oe.scopes, validParts, retiredEmpty), ne.scopes, cpath));
+          if (Array.isArray(ne.scopes) && ne.scopes.length === 0) {
+            errs.push(`${cpath}: gateways['${rid}']['scopes'] must remain a non-empty list (contract weakening forbidden)`);
+          }
+        }
+        if (!Array.isArray(ne.owners) || ne.owners.length === 0) {
+          errs.push(`${cpath}: gateways['${rid}']['owners'] must remain a non-empty list (contract weakening forbidden)`);
+        } else {
+          errs.push(...checkListBound(`gateways['${rid}']['owners']`, Array.isArray(oe.owners) ? oe.owners : [], ne.owners, cpath, true));
+        }
       }
     }
   }
@@ -383,6 +464,7 @@ export function checkBoundariesAndNaming(
   newData: JsonObject,
   validParts: ReadonlyMap<string, ReadonlySet<string>>,
   cpath: string,
+  retiredEmpty?: ReadonlySet<string>,
 ): string[] {
   const errs: string[] = [];
   const oldDb = isPlainObject(oldData.data_boundaries) ? oldData.data_boundaries : null;
@@ -392,18 +474,43 @@ export function checkBoundariesAndNaming(
   if (newDb && "model_layers" in newDb && newMl !== undefined) {
     if (!Array.isArray(newMl) || newMl.some((x) => typeof x !== "string" || !x.trim())) {
       errs.push(`${cpath}: data_boundaries['model_layers'] must be a list of non-empty strings (contract weakening forbidden)`);
+    } else if (!Array.isArray(oldMl) || oldMl.length === 0) {
+      errs.push(...checkNoRetiredLayerIds("data_boundaries['model_layers']", newMl, retiredEmpty, cpath));
     }
   }
   if (Array.isArray(oldMl) && oldMl.length > 0) {
     if (!newDb || !Array.isArray(newMl) || newMl.length === 0) {
       errs.push(`${cpath}: data_boundaries.model_layers emptied or deleted (contract weakening forbidden)`);
     } else {
-      errs.push(...checkListBound("data_boundaries['model_layers']", expandLayerIds(oldMl, validParts), newMl, cpath, true));
+      errs.push(...checkListBound("data_boundaries['model_layers']", expandLayerIds(oldMl, validParts, retiredEmpty), newMl, cpath, true));
     }
   }
+  const oldHh = isPlainObject(oldData.hygiene) ? oldData.hygiene : null;
+  const hasPublicSymbolWiringGate = Boolean(
+    (oldHh &&
+      ["forbid_unused_exports_layers", "forbid_unused_methods_layers"].some(
+        (k) => Array.isArray(oldHh[k]) && (oldHh[k] as unknown[]).length > 0,
+      )) ||
+      (oldDb && Array.isArray(oldDb.forbid_write_only_fields_layers) && oldDb.forbid_write_only_fields_layers.length > 0),
+  );
+  const hasNonEmptyAllowedPublicGlobs = (obj: unknown): boolean =>
+    isPlainObject(obj) &&
+    "allowed_public_globs" in obj &&
+    obj.allowed_public_globs !== undefined &&
+    (!Array.isArray(obj.allowed_public_globs) || obj.allowed_public_globs.length > 0);
   if (isPlainObject(oldData.public_api_boundary) && isPlainObject(newData.public_api_boundary)) {
     if (oldData.public_api_boundary.module_root && newData.public_api_boundary.module_root !== oldData.public_api_boundary.module_root) {
       errs.push(`${cpath}: public_api_boundary.module_root mutated (contract weakening forbidden)`);
+    }
+  } else if (hasPublicSymbolWiringGate && !isPlainObject(oldData.public_api_boundary) && hasNonEmptyAllowedPublicGlobs(newData.public_api_boundary)) {
+    errs.push(`${cpath}: public_api_boundary added with allowed_public_globs while hygiene.forbid_unused_exports_layers/forbid_unused_methods_layers is active (contract weakening forbidden)`);
+  }
+  const newPubRoot = isPlainObject(newData.public_api_boundary) ? normalizeBoundaryRoot(newData.public_api_boundary.module_root) : "";
+  const oldExtraRoots = new Set<string>();
+  if (Array.isArray(oldData.extra_public_api_boundaries)) {
+    for (const oe of oldData.extra_public_api_boundaries) {
+      const normMr = isPlainObject(oe) ? normalizeBoundaryRoot(oe.module_root) : "";
+      if (normMr) oldExtraRoots.add(normMr);
     }
   }
   if (Array.isArray(newData.extra_public_api_boundaries)) {
@@ -416,6 +523,12 @@ export function checkBoundariesAndNaming(
         errs.push(`${cpath}: extra_public_api_boundaries has duplicate module_root '${normMr}' (contract weakening forbidden)`);
       } else {
         seenMr.add(normMr);
+        if (newPubRoot && normMr === newPubRoot) {
+          errs.push(`${cpath}: extra_public_api_boundaries duplicates public_api_boundary.module_root '${normMr}' (contract weakening forbidden)`);
+        }
+        if (hasPublicSymbolWiringGate && !oldExtraRoots.has(normMr) && hasNonEmptyAllowedPublicGlobs(x)) {
+          errs.push(`${cpath}: extra_public_api_boundaries['${normMr}'] added with allowed_public_globs while hygiene.forbid_unused_exports_layers/forbid_unused_methods_layers is active (contract weakening forbidden)`);
+        }
       }
     }
   }

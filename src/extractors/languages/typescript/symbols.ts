@@ -4,13 +4,16 @@ import ts from "typescript";
 
 import { formatSignatureCompact, isTestFilePath } from "../../../core/glob.ts";
 import { emptyFileInfo, type FileInfo, type FunctionFact, type HardcodedUserPathFact, type HighEntropyConstFact, type ImportFact, type InlineImportFact, type MissingCtxManagerFact, type PrivateImportFact, type PublicConstantFact, type PublicDeclFact, type SilentExceptFact, type StoredPropFact, type TypeFact, type UnclosedResourceFact, type UntypedAnyFact } from "../../../core/ir.ts";
-import { astShingles, collapseWs, collectFileIdentRefs, countSourceLines, extractZodFields, hasMod, isAnyTypeNode, isLiteralConstExpr, isMemberPrivate, isMutableCtorExpr, isPureTypeSymbol, isShallowWrapCall, jsdocSummary, lineOf, scanBodyMetrics, stripImportQualifiers, stripQuotes, typeParamsSig, unwrapExprAll, unwrapFnWrapperCall } from "./ast-utils.ts";
-import { handleCommonJsExportStmt, isModuleExportsExpr } from "./cjs-exports.ts";
+import { astShingles, collapseWs, collectFileIdentRefs, computeTsExactBodyHash, countSourceLines, extractZodFields, hasMod, isAnyTypeNode, isLiteralConstExpr, isMemberPrivate, isMutableCtorExpr, isPureTypeSymbol, isRegexConstExpr, isShallowWrapCall, jsdocSummary, lineOf, scanBodyMetrics, stripImportQualifiers, stripQuotes, typeParamsSig, unwrapExprAll, unwrapFnWrapperCall } from "./ast-utils.ts";
+import { collectTsCallsAndRefs } from "./calls.ts";
+import { collectTsModuleExports, handleCommonJsExportStmt, isModuleExportsExpr } from "./cjs-exports.ts";
 import { extractCommentFacts, stripTsCommentsAndStrings } from "./comments.ts";
 import { collectCloserNames, findAcquiredResourcesInCtor, scanMutationsAndHygiene } from "./hygiene.ts";
 import { getTsParseError, propNameLiteralKey } from "./program.ts";
 
 const UPPER_CONST_RE = /^[A-Z][A-Z0-9_]{2,}$/;
+const UPPER_ANY_CONST_RE = /^_?[A-Z][A-Z0-9_]{2,}$/;
+const REGEX_NAME_SUFFIX_RE = /_(?:RE|REGEX|PATTERN)$/;
 const CLEANUP_METHOD_RE = /^(?:close|dispose|destroy|cleanup|shutdown|disconnect|stop|disable|end|\[Symbol\.(?:async)?dispose\])/i;
 
 interface NamespaceCtx {
@@ -34,6 +37,7 @@ interface FileAccum {
   readonly functions: FunctionFact[];
   readonly silentExcepts: SilentExceptFact[];
   readonly publicConstants: PublicConstantFact[];
+  readonly regexConstants: PublicConstantFact[];
   readonly highEntropyConstants: HighEntropyConstFact[];
   readonly hardcodedUserPaths: HardcodedUserPathFact[];
   readonly untypedAnyUsages: UntypedAnyFact[];
@@ -104,6 +108,8 @@ function collectLocalExportedNames(sf: ts.SourceFile): Set<string> {
             }
           }
         }
+      } else if (ts.isPropertyAccessExpression(lhs) && isModuleExportsExpr(lhs.expression) && ts.isIdentifier(rhs)) {
+        names.add(rhs.text);
       }
     }
   }
@@ -120,6 +126,7 @@ interface RecordFnMeta {
   readonly declLine: number;
   readonly docNode: ts.Node;
   readonly isAmbient?: boolean;
+  readonly isAccessor?: boolean;
   readonly firstParamFallbackType?: string;
 }
 
@@ -128,7 +135,7 @@ function recordFn(
   fnNode: ts.SignatureDeclaration & { readonly body?: ts.ConciseBody },
   meta: RecordFnMeta,
 ): void {
-  const { name, owner, ownerPublic, access, kind, topLevel, declLine, docNode, isAmbient, firstParamFallbackType } = meta;
+  const { name, owner, ownerPublic, access, kind, topLevel, declLine, docNode, isAmbient, isAccessor, firstParamFallbackType } = meta;
   const { sf } = acc;
   const okKey = `${owner ?? ""}\0${name}`;
   const ownDoc = jsdocSummary(docNode, sf);
@@ -158,11 +165,17 @@ function recordFn(
   const loc = Math.max(1, endLine - declLine + 1);
   const metrics = fnNode.body ? scanBodyMetrics(fnNode.body, sf) : { bodyLoc: 1, bodyStmts: 0, maxNesting: 0, calls: [] };
   const shingles = fnNode.body && !isTestFilePath(acc.rel) && metrics.bodyStmts >= 3 ? astShingles(fnNode.body, sf) : [];
+  const exactBodyHash = fnNode.body && !isTestFilePath(acc.rel) && loc >= 6 && metrics.bodyStmts >= 3 ? computeTsExactBodyHash(fnNode.body, sf) : undefined;
+  const hasCustomDecorator = Boolean(ts.canHaveDecorators(docNode) && (ts.getDecorators(docNode)?.length ?? 0) > 0);
   acc.functions.push({
     name, owner, ownerPublic, topLevel, access, kind, sig, paramTypes, returnType: retTy,
     doc, line: declLine, endLine, loc, effectiveLoc: loc,
     bodyLoc: metrics.bodyLoc, bodyStmts: metrics.bodyStmts, paramCount: fnNode.parameters.length,
-    maxNesting: metrics.maxNesting, gpuJit: false, untypedDictSlots: untypedSlots, tokenShingles: shingles,
+    maxNesting: metrics.maxNesting, gpuJit: false,
+    ...(hasCustomDecorator ? { hasCustomDecorator: true } : {}),
+    ...(isAccessor ? { isAccessor: true } : {}),
+    untypedDictSlots: untypedSlots, tokenShingles: shingles,
+    ...(exactBodyHash ? { exactBodyHash } : {}),
     calls: metrics.calls, effects: [],
   });
   if (access === "public") {
@@ -296,7 +309,8 @@ function handleClassLike(acc: FileAccum, cls: ts.ClassLikeDeclaration, exp: bool
       if (!mnames.includes(mn)) mnames.push(mn);
       if (CLEANUP_METHOD_RE.test(mn.replace(/^_+/, ""))) hasCleanup = true;
       const priv = isMemberPrivate(mem, mn);
-      recordFn(acc, mem, { name: mn, owner: cname, ownerPublic: exp, access: exp && !priv ? "public" : "private", kind: "method", topLevel: false, declLine: ml, docNode: mem, isAmbient });
+      const isAccessor = ts.isGetAccessorDeclaration(mem) || ts.isSetAccessorDeclaration(mem);
+      recordFn(acc, mem, { name: mn, owner: cname, ownerPublic: exp, access: exp && !priv ? "public" : "private", kind: "method", topLevel: false, declLine: ml, docNode: mem, isAmbient, ...(isAccessor ? { isAccessor: true } : {}) });
     } else if (ts.isConstructorDeclaration(mem)) {
       for (const p of mem.parameters) {
         if (ts.isParameterPropertyDeclaration(p, mem) && ts.isIdentifier(p.name)) {
@@ -423,6 +437,10 @@ function handleVarStmt(acc: FileAccum, st: ts.VariableStatement, stmtExp: boolea
         continue;
       }
       if (ts.isClassExpression(unw)) { handleClassLike(acc, unw, declExp, dline, rawName, nsCtx); continue; }
+      if (!nsCtx && isConst && UPPER_ANY_CONST_RE.test(rawName) && (isRegexConstExpr(init) || (REGEX_NAME_SUFFIX_RE.test(rawName) && (ts.isStringLiteral(rawUnw) || ts.isNoSubstitutionTemplateLiteral(rawUnw))))) {
+        const rawRx = collapseWs(init.getText(sf));
+        acc.regexConstants.push({ name: vname, value: rawRx, valueHash: rawRx, line: dline });
+      }
       if (isConst && UPPER_CONST_RE.test(rawName) && isLiteralConstExpr(init)) {
         const rawVal = collapseWs(init.getText(sf));
         if (declExp) acc.publicConstants.push({ name: vname, value: rawVal, valueHash: rawVal, line: dline });
@@ -534,12 +552,14 @@ export function extractTsFileFacts(
   const acc: FileAccum = {
     rel: relPath, sf, checker, swallowSpans, localExportedNames: collectLocalExportedNames(sf),
     imports: [], inlineImports: [], privateImports: [], types: [], typeStoredProps: [],
-    publicDecls: [], functions: [], silentExcepts: [], publicConstants: [], highEntropyConstants: [],
+    publicDecls: [], functions: [], silentExcepts: [], publicConstants: [], regexConstants: [], highEntropyConstants: [],
     hardcodedUserPaths: [], untypedAnyUsages: [...ignoreAnys], unclosedResources: [], missingCtxManagers: [],
     mutatedNames: new Set(), overloadDocs: new Map(), cjsExportAliases: new Set(),
   };
   scanMutationsAndHygiene(acc);
   for (const st of sf.statements) handleTopStmt(acc, st);
+  const { moduleDefinedNames, hasDynamicExports } = collectTsModuleExports(sf);
+  const tsCalls = isTestFilePath(relPath) ? null : collectTsCallsAndRefs(sf, acc.imports);
   return {
     ...base,
     capabilities, coupled,
@@ -549,6 +569,29 @@ export function extractTsFileFacts(
     highEntropyConstants: acc.highEntropyConstants, hardcodedUserPaths: acc.hardcodedUserPaths,
     untypedAnyUsages: acc.untypedAnyUsages, unclosedResources: acc.unclosedResources,
     missingCtxManagers: acc.missingCtxManagers,
+    moduleDefinedNames,
+    ...(hasDynamicExports ? { hasDynamicExports: true } : {}),
+    ...(acc.regexConstants.length > 0 ? { regexConstants: acc.regexConstants } : {}),
+    ...(tsCalls
+      ? {
+          fnSigs: tsCalls.fnSigs,
+          callSites: tsCalls.callSites,
+          ...(tsCalls.localFnRefs.length > 0 ? { localFnRefs: tsCalls.localFnRefs } : {}),
+          ...(tsCalls.mainLocalFnRefs.length > 0 ? { mainLocalFnRefs: tsCalls.mainLocalFnRefs } : {}),
+          ...(tsCalls.nonCallFnRefs.length > 0 ? { nonCallFnRefs: tsCalls.nonCallFnRefs } : {}),
+          ...(tsCalls.mainNonCallFnRefs.length > 0 ? { mainNonCallFnRefs: tsCalls.mainNonCallFnRefs } : {}),
+          ...(tsCalls.memberRefs.length > 0 ? { memberRefs: tsCalls.memberRefs } : {}),
+          ...(tsCalls.mainMemberRefs.length > 0 ? { mainMemberRefs: tsCalls.mainMemberRefs } : {}),
+          ...(Object.keys(tsCalls.fnLocalRefs).length > 0 ? { fnLocalRefs: tsCalls.fnLocalRefs } : {}),
+          ...(Object.keys(tsCalls.fnNonCallRefs).length > 0 ? { fnNonCallRefs: tsCalls.fnNonCallRefs } : {}),
+          ...(Object.keys(tsCalls.fnMemberRefs).length > 0 ? { fnMemberRefs: tsCalls.fnMemberRefs } : {}),
+          ...(Object.keys(tsCalls.fnSubscriptKeys).length > 0 ? { fnSubscriptKeys: tsCalls.fnSubscriptKeys } : {}),
+          ...(Object.keys(tsCalls.fnTypeRefs).length > 0 ? { fnTypeRefs: tsCalls.fnTypeRefs } : {}),
+          ...(tsCalls.serializerScopes.length > 0 ? { serializerScopes: tsCalls.serializerScopes } : {}),
+          ...(tsCalls.defaultExportFn ? { defaultExportFn: tsCalls.defaultExportFn } : {}),
+          ...(tsCalls.localExportAliases ? { localExportAliases: tsCalls.localExportAliases } : {}),
+        }
+      : {}),
     ...(opts.keepStripped ? { stripped } : {}),
   };
 }

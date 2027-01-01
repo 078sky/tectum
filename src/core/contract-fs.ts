@@ -585,10 +585,15 @@ function dirContainsExtension(
   return false;
 }
 
-/** Detect top-level repo directories containing source files outside `scan_roots` / `test_roots` (non-blocking check notice). */
+export function normalizeContractRootPath(raw: string): string {
+  const norm = path.posix.normalize(raw.replaceAll("\\", "/")).replace(/\/+$/, "");
+  return norm === "" ? "." : norm;
+}
+
+/** Detect repo directories (top-level and uncovered siblings/files of nested roots) containing source files outside `scan_roots` / `test_roots`. */
 export function findUnscannedSourceDirs(repoRoot: string, contract: JsonObject): string[] {
-  const roots = getContractRoots(contract, true).map((r) => r.replaceAll("\\", "/").replace(/^\.\/+/, "").replace(/\/+$/, ""));
-  if (roots.length === 0 || roots.includes(".") || roots.includes("")) return [];
+  const rawRoots = getContractRoots(contract, true).map(normalizeContractRootPath);
+  if (rawRoots.length === 0 || rawRoots.includes(".")) return [];
   const rawExts = contract.scan_extensions ?? DEFAULT_SCAN_EXTENSIONS;
   const rawExcludes = contract.scan_excludes ?? DEFAULT_SCAN_EXCLUDES;
   if (!Array.isArray(rawExts) || !Array.isArray(rawExcludes)) return [];
@@ -598,22 +603,74 @@ export function findUnscannedSourceDirs(repoRoot: string, contract: JsonObject):
   const rootAbs = path.resolve(repoRoot);
   const rootReal = fs.existsSync(rootAbs) ? fs.realpathSync(rootAbs) : rootAbs;
   const isGitIgnored = createGitIgnoreMatcher(rootReal, rootAbs);
-  const coveredTop = new Set(roots.map((r) => r.split("/")[0] ?? "").filter(Boolean));
-  let ents: fs.Dirent[];
-  try {
-    ents = fs.readdirSync(rootAbs, { withFileTypes: true });
-  } catch {
-    // allow-swallow unreadable repo root skipped
-    return [];
-  }
-  const found: string[] = [];
-  for (const ent of ents) {
-    if (!ent.isDirectory() || ent.isSymbolicLink() || ent.name.startsWith(".")) continue;
-    if (UNSCANNED_SKIP_DIRS.has(ent.name) || coveredTop.has(ent.name)) continue;
-    if (excludes.some((ex) => isRecursiveDirExclude(ex, ent.name)) || isGitIgnored(ent.name, true)) continue;
-    if (dirContainsExtension(rootReal, rootAbs, path.join(rootAbs, ent.name), exts, excludes, isGitIgnored, 4)) {
-      found.push(ent.name);
+
+  const coveredDirs = new Set<string>();
+  const coveredFiles = new Set<string>();
+  const existingRoots: string[] = [];
+  for (const r of rawRoots) {
+    const base = safeRepoBase(rootAbs, r);
+    if (!base) continue;
+    try {
+      const st = fs.statSync(base);
+      existingRoots.push(r);
+      if (st.isDirectory()) coveredDirs.add(r);
+      else if (st.isFile()) coveredFiles.add(r);
+    } catch {
+      // allow-swallow nonexistent root grants zero coverage
     }
   }
-  return found.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const isCoveredByRoot = (relDir: string): boolean => {
+    if (coveredDirs.has(relDir)) return true;
+    for (const cd of coveredDirs) {
+      if (relDir.startsWith(`${cd}/`)) return true;
+    }
+    return false;
+  };
+  const ancestorPrefixes = new Set<string>([""]);
+  for (const r of existingRoots) {
+    const parts = r.split("/");
+    let cur = "";
+    for (let i = 0; i < parts.length - 1; i++) {
+      if (UNSCANNED_SKIP_DIRS.has(parts[i]!)) break;
+      cur = cur ? `${cur}/${parts[i]!}` : parts[i]!;
+      if (!isCoveredByRoot(cur)) ancestorPrefixes.add(cur);
+    }
+  }
+
+  const found = new Set<string>();
+  for (const prefix of [...ancestorPrefixes].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
+    if (prefix && (excludes.some((ex) => isRecursiveDirExclude(ex, prefix)) || isGitIgnored(prefix, true))) continue;
+    const absDir = prefix ? path.join(rootAbs, prefix) : rootAbs;
+    let ents: fs.Dirent[];
+    try {
+      ents = fs.readdirSync(absDir, { withFileTypes: true });
+    } catch {
+      // allow-swallow unreadable directory skipped
+      continue;
+    }
+    for (const ent of ents) {
+      if (ent.isSymbolicLink() || ent.name.startsWith(".")) continue;
+      const childRel = prefix ? `${prefix}/${ent.name}` : ent.name;
+      if (ent.isFile()) {
+        if (
+          prefix &&
+          !found.has(prefix) &&
+          exts.has(path.extname(ent.name)) &&
+          !coveredFiles.has(childRel) &&
+          !excludes.some((ex) => matchGlob(childRel, ex)) &&
+          !isGitIgnored(childRel, false)
+        ) {
+          found.add(prefix);
+        }
+        continue;
+      }
+      if (!ent.isDirectory() || UNSCANNED_SKIP_DIRS.has(ent.name)) continue;
+      if (isCoveredByRoot(childRel) || ancestorPrefixes.has(childRel)) continue;
+      if (excludes.some((ex) => isRecursiveDirExclude(ex, childRel)) || isGitIgnored(childRel, true)) continue;
+      if (dirContainsExtension(rootReal, rootAbs, path.join(absDir, ent.name), exts, excludes, isGitIgnored, 16)) {
+        found.add(childRel);
+      }
+    }
+  }
+  return [...found].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 }

@@ -4,22 +4,9 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
-import {
-  DEFAULT_CONTRACT_REL,
-  getHooksConfig,
-  isPlainObject,
-  loadContract,
-  type HooksConfig,
-} from "../core/contract.ts";
+import { DEFAULT_CONTRACT_REL, filterPathsByContractScan, getHooksConfig, isPlainObject, loadContract, type HooksConfig } from "../core/contract.ts";
 import type { JsonObject } from "../core/ir.ts";
-import {
-  checkAppendOnlyLedger,
-  checkBaselineRatchet,
-  checkContractRatchet,
-  checkIsolatedFileCommit,
-  checkMergeLedgerPreservation,
-  DEFAULT_BASELINE_REL,
-} from "../core/ratchet.ts";
+import { checkAppendOnlyLedger, checkBaselineRatchet, checkContractRatchet, checkIsolatedFileCommit, checkMergeLedgerPreservation, DEFAULT_BASELINE_REL } from "../core/ratchet.ts";
 
 export const ZERO_SHA = "0".repeat(40);
 export const BASE_REFS = ["origin/main", "main", "origin/master", "master"] as const;
@@ -165,6 +152,30 @@ export function resolveSubPrefix(repo: string): { readonly gitTop: string; reado
 export function stripSubPrefix(gitRel: string, subPrefix: string): string | null {
   if (!subPrefix) return gitRel;
   return gitRel.startsWith(`${subPrefix}/`) ? gitRel.slice(subPrefix.length + 1) : null;
+}
+
+export function runContractRatchetForTarget(
+  repo: string,
+  source: { readonly staged: true } | { readonly commit: string },
+  subPrefix: string,
+  contractRel: string,
+  oldC: string | null,
+  newC: string | null,
+): string[] {
+  const oldP = parseContractRaw(oldC).contract;
+  const newP = parseContractRaw(newC).contract;
+  const needFiles =
+    oldP !== null &&
+    newP !== null &&
+    ((isPlainObject(oldP.hygiene) && oldP.hygiene.forbid_empty_layers === true) ||
+      (isPlainObject(newP.hygiene) && newP.hygiene.forbid_empty_layers === true));
+  if (!needFiles) return checkContractRatchet(oldC, newC, contractRel);
+  const res = "staged" in source
+    ? runGitPaths(repo, ["ls-files", "--cached", "--full-name", "-z"])
+    : runGitPaths(repo, ["ls-tree", "-r", "--name-only", "--full-tree", "-z", source.commit]);
+  if (res.err) return checkContractRatchet(oldC, newC, contractRel);
+  const localPaths = res.paths.map((f) => stripSubPrefix(f, subPrefix)).filter((f): f is string => f !== null);
+  return checkContractRatchet(oldC, newC, contractRel, { currentFiles: filterPathsByContractScan(localPaths, oldP, { useDefaults: true }) });
 }
 
 export function loadHooksCfg(
@@ -356,7 +367,7 @@ function checkBaselineAgainstHead(
   const netChanged = new Set(netRes.paths);
   const baselineRel = subPrefix ? `${subPrefix}/${DEFAULT_BASELINE_REL}` : DEFAULT_BASELINE_REL;
   if (netChanged.has(contractRel) || (requireCheckWithoutDiff && (hasBlob(repo, baseCommit, contractRel) || hasBlob(repo, headCommit, contractRel)))) {
-    pushUniqueErrors(errors, seen, checkContractRatchet(gitShowText(repo, `${baseCommit}:${contractRel}`), gitShowText(repo, `${headCommit}:${contractRel}`), contractRel));
+    pushUniqueErrors(errors, seen, runContractRatchetForTarget(repo, { commit: headCommit }, subPrefix, contractRel, gitShowText(repo, `${baseCommit}:${contractRel}`), gitShowText(repo, `${headCommit}:${contractRel}`)));
   }
   if (netChanged.has(baselineRel) || (requireCheckWithoutDiff && (hasBlob(repo, baseCommit, baselineRel) || hasBlob(repo, headCommit, baselineRel)))) {
     pushUniqueErrors(errors, seen, checkBaselineRatchet(gitShowText(repo, `${baseCommit}:${baselineRel}`), gitShowText(repo, `${headCommit}:${baselineRel}`), hasBlob(repo, baseCommit, contractRel), baselineRel));
@@ -398,7 +409,7 @@ function verifyWalkedCommits(
       if (touched.has(contractRel)) {
         const shaC = gitShowText(repo, `${sha}:${contractRel}`);
         for (const p of parents) {
-          pushUniqueErrors(errors, seen, checkContractRatchet(gitShowText(repo, `${p}:${contractRel}`), shaC, contractRel).map((e) => `[${sha.slice(0, 7)} vs ${p.slice(0, 7)}] ${e}`));
+          pushUniqueErrors(errors, seen, runContractRatchetForTarget(repo, { commit: sha }, subPrefix, contractRel, gitShowText(repo, `${p}:${contractRel}`), shaC).map((e) => `[${sha.slice(0, 7)} vs ${p.slice(0, 7)}] ${e}`));
         }
       }
       if (touched.has(baselineRel)) {
@@ -432,7 +443,7 @@ function verifyWalkedCommits(
         }
         const baselineRel = subPrefix ? `${subPrefix}/${DEFAULT_BASELINE_REL}` : DEFAULT_BASELINE_REL;
         if (!hasEffectiveBase && changed.includes(contractRel)) {
-          pushUniqueErrors(errors, seen, checkContractRatchet(gitShowText(repo, `${parent}:${contractRel}`), gitShowText(repo, `${sha}:${contractRel}`), contractRel).map((e) => `[${sha.slice(0, 7)}] ${e}`));
+          pushUniqueErrors(errors, seen, runContractRatchetForTarget(repo, { commit: sha }, subPrefix, contractRel, gitShowText(repo, `${parent}:${contractRel}`), gitShowText(repo, `${sha}:${contractRel}`)).map((e) => `[${sha.slice(0, 7)}] ${e}`));
         }
         if (!hasEffectiveBase && changed.includes(baselineRel)) {
           pushUniqueErrors(errors, seen, checkBaselineRatchet(gitShowText(repo, `${parent}:${baselineRel}`), gitShowText(repo, `${sha}:${baselineRel}`), hasBlob(repo, parent, contractRel), baselineRel).map((e) => `[${sha.slice(0, 7)}] ${e}`));

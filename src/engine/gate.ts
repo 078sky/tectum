@@ -11,6 +11,7 @@ import {
   DEFAULT_SCAN_ROOTS,
   findUnscannedSourceDirs,
   isPlainObject,
+  normalizeContractRootPath,
   safeRepoBase,
   symlinkTargetRel,
   validateContractTop,
@@ -19,12 +20,18 @@ import { escapeRegex, isTestFilePath, matchGlob, normalizeBoundaryRoot, stripTsS
 import { cmpStr } from "../core/graph.ts";
 import type { DependencyEdge, GateResult, GraphIR, JsonObject, TruncatedScc, Violation } from "../core/ir.ts";
 import type { LanguageExtractor } from "../extractors/protocol.ts";
+import { computeAdvisories } from "./analysis/advisories.ts";
+import { finalizeExceptionsAndDebt, indexExceptions } from "./analysis/exception-index.ts";
+import { checkWriteOnlyFields } from "./analysis/field-checks.ts";
+import { checkBrokenImports, checkUndefinedNames } from "./analysis/symbol-checks.ts";
 import { applyBaselineReconciliation } from "./baseline-reconcile.ts";
 import { buildRepoGraph } from "./build-map.ts";
 import { checkEffectRules, checkLayerCycles, checkLayerEdges, reconcileTruncatedSccs } from "./gate-checks.ts";
+import { checkGatewayRules, checkOrphanModules, checkWriteOnlyState } from "./gateway-checks.ts";
 import { checkNamingAndCapabilities } from "./naming-checks.ts";
 import { collectPythonStarReexportedDecls, isPythonNonTypeConstAlias } from "./py-reexports.ts";
-import { checkDataBoundaries, checkDedupRules, checkHygieneAndFunctionCaps, checkOrphanModules, checkStructuralHygiene } from "./quality-checks.ts";
+import { checkDataBoundaries, checkDedupRules, checkHygieneAndFunctionCaps, checkStructuralHygiene } from "./quality-checks.ts";
+import { checkDeadDefaultFlags, checkUnusedExports, checkUnusedMethods, computeLiveMainFiles } from "./wiring-checks.ts";
 
 function ownGet<T>(rec: Readonly<Record<string, T>>, key: string): T | undefined {
   return Object.hasOwn(rec, key) ? rec[key] : undefined;
@@ -47,13 +54,11 @@ function getIndexedRoots(contract: JsonObject): string[] {
 }
 
 function isPathInsideScanRoots(relPath: string, scanRoots: readonly string[]): boolean {
-  const norm = relPath.replaceAll("\\", "/").replace(/^\.\/+/, "").replace(/\/+$/, "");
-  for (const r of scanRoots) {
-    const nr = r.replaceAll("\\", "/").replace(/^\.\/+/, "").replace(/\/+$/, "");
-    if (nr === "" || nr === ".") return true;
-    if (norm === nr || norm.startsWith(`${nr}/`)) return true;
-  }
-  return false;
+  const norm = normalizeContractRootPath(relPath);
+  return scanRoots.some((r) => {
+    const nr = normalizeContractRootPath(r);
+    return nr === "." || norm === nr || norm.startsWith(`${nr}/`);
+  });
 }
 
 function checkPublicApiBoundaries(
@@ -286,91 +291,6 @@ function validateHooksSchema(contract: JsonObject, addV: (rule: string, detail: 
   }
 }
 
-function indexPairMap(
-  list: readonly JsonObject[],
-  kind: string,
-  keys: readonly [string, string, string, string],
-  addV: (rule: string, detail: string) => void,
-): Map<string, number> {
-  const m = new Map<string, number>();
-  list.forEach((e, i) => {
-    const [fa, sa, fb, sb] = keys;
-    if (typeof e[fa] === "string" && typeof e[sa] === "string" && typeof e[fb] === "string" && typeof e[sb] === "string") {
-      m.set([`${e[fa]}:${e[sa]}`, `${e[fb]}:${e[sb]}`].sort(cmpStr).join("\0"), i);
-    } else addV("contract_schema", `exceptions.${kind}[${i}] requires string ${keys.join("/")} (fail-closed)`);
-  });
-  return m;
-}
-
-function indexExceptions(
-  exceptionLists: Readonly<Record<string, JsonObject[]>>,
-  allowedCycles: readonly JsonObject[],
-  addV: (rule: string, detail: string) => void,
-) {
-  const exLayerList = exceptionLists.layer_edges ?? [], exLayerUsed = new Set<number>(), exLayerMap = new Map<string, number>();
-  exLayerList.forEach((e, i) => {
-    if (typeof e.from === "string" && typeof e.to === "string") exLayerMap.set(`${e.from}\0${e.to}`, i);
-    else addV("contract_schema", `exceptions.layer_edges[${i}] requires string 'from' and 'to' (fail-closed)`);
-  });
-  const exCycleList = exceptionLists.cycles ?? [], exCycleUsed = new Set<number>(), exCycleByKey = new Map<string, number[]>();
-  exCycleList.forEach((e, i) => {
-    if (Array.isArray(e.files) && e.files.length >= 2 && e.files.every((f) => typeof f === "string")) {
-      const k = (e.files as string[]).slice().sort(cmpStr).join(" <-> ");
-      (exCycleByKey.get(k) ?? exCycleByKey.set(k, []).get(k)!).push(i);
-    } else addV("contract_schema", `exceptions.cycles[${i}] requires 'files' (>=2 strings) (fail-closed)`);
-  });
-  const allowedCycleUsed = new Set<number>(), allowedCycleByKey = new Map<string, number[]>();
-  allowedCycles.forEach((e, i) => {
-    const k = (e.files as string[]).slice().sort(cmpStr).join(" <-> ");
-    (allowedCycleByKey.get(k) ?? allowedCycleByKey.set(k, []).get(k)!).push(i);
-  });
-  const exEffectList = exceptionLists.effects ?? [], exEffectUsed = new Set<number>(), exEffectMap = new Map<string, number>();
-  exEffectList.forEach((e, i) => {
-    if (typeof e.rule === "string" && typeof e.file === "string") exEffectMap.set(`${e.rule}\0${e.file}`, i);
-    else addV("contract_schema", `exceptions.effects[${i}] requires string 'rule' and 'file' (fail-closed)`);
-  });
-  const exNamingList = exceptionLists.naming ?? [], exNamingUsed = new Set<number>(), exNamingMap = new Map<string, number>();
-  exNamingList.forEach((e, i) => {
-    if (typeof e.rule === "string" && typeof e.file === "string") {
-      if ("symbol" in e && e.symbol !== undefined && typeof e.symbol !== "string") {
-        addV("contract_schema", `exceptions.naming[${i}].symbol must be a string when present (fail-closed)`);
-      } else exNamingMap.set(`${e.rule}\0${e.file}\0${typeof e.symbol === "string" ? e.symbol : ""}`, i);
-    } else addV("contract_schema", `exceptions.naming[${i}] requires string 'rule' and 'file' (fail-closed)`);
-  });
-  const exTdupList = exceptionLists.type_duplicates ?? [], exTdupUsed = new Set<number>();
-  const exTdupMap = indexPairMap(exTdupList, "type_duplicates", ["file_a", "type_a", "file_b", "type_b"], addV);
-  const exFcloneList = exceptionLists.function_clones ?? [], exFcloneUsed = new Set<number>();
-  const exFcloneMap = indexPairMap(exFcloneList, "function_clones", ["file_a", "func_a", "file_b", "func_b"], addV);
-  const exDconstList = exceptionLists.duplicate_constants ?? [], exDconstUsed = new Set<number>(), exDconstMap = new Map<string, number>();
-  exDconstList.forEach((e, i) => {
-    if (typeof e.name === "string" && typeof e.file === "string") exDconstMap.set(`${e.name}\0${e.file}`, i);
-    else addV("contract_schema", `exceptions.duplicate_constants[${i}] requires string 'name' and 'file' (fail-closed)`);
-  });
-  const exSwList = exceptionLists.single_writer ?? [], exSwUsed = new Set<number>(), exSwMap = new Map<string, number>();
-  exSwList.forEach((e, i) => {
-    const nm = "name" in e ? e.name : e.state;
-    if (typeof nm === "string" && typeof e.file === "string") exSwMap.set(`${nm}\0${e.file}`, i);
-    else addV("contract_schema", `exceptions.single_writer[${i}] requires string 'name'/'state' and 'file' (fail-closed)`);
-  });
-  const exOrphanList = exceptionLists.orphan_modules ?? [], exOrphanUsed = new Set<number>(), exOrphanMap = new Map<string, number>();
-  exOrphanList.forEach((e, i) => {
-    if (typeof e.file === "string" && e.file.trim().length > 0) exOrphanMap.set(e.file, i);
-    else addV("contract_schema", `exceptions.orphan_modules[${i}] requires string 'file' (fail-closed)`);
-  });
-  return {
-    exLayerList, exLayerUsed, exLayerMap,
-    exCycleList, exCycleUsed, exCycleByKey,
-    allowedCycleUsed, allowedCycleByKey,
-    exEffectList, exEffectUsed, exEffectMap,
-    exNamingList, exNamingUsed, exNamingMap,
-    exTdupList, exTdupUsed, exTdupMap,
-    exFcloneList, exFcloneUsed, exFcloneMap,
-    exDconstList, exDconstUsed, exDconstMap,
-    exSwList, exSwUsed, exSwMap,
-    exOrphanList, exOrphanUsed, exOrphanMap,
-  };
-}
-
 export function evaluateContract(
   repoRoot: string,
   contract: JsonObject,
@@ -381,7 +301,9 @@ export function evaluateContract(
     readonly extractors?: readonly LanguageExtractor[];
   } = {},
 ): GateResult {
-  const needsStripped = Array.isArray(contract.effects) && contract.effects.some((e) => isPlainObject(e) && typeof e.pattern === "string" && e.pattern.length > 0);
+  const hasPatternRule = (raw: unknown): boolean =>
+    Array.isArray(raw) && raw.some((e) => isPlainObject(e) && typeof e.pattern === "string" && e.pattern.length > 0);
+  const needsStripped = hasPatternRule(contract.effects) || hasPatternRule(contract.gateways);
   const graph = buildRepoGraph(repoRoot, contract, {
     useCache: opts.useCache ?? true,
     keepStripped: needsStripped,
@@ -417,8 +339,10 @@ export function evaluateContract(
   const symlinkEdges = collectSymlinkViolationsAndEdges(repoRoot, graph, contract, indexedRoots, addV);
   const allEdges = [...graph.edges, ...symlinkEdges];
 
-  const { adjAll, adjVal } = checkLayerEdges(allEdges, layerAllow, isolatedGlobs, ex.exLayerMap, ex.exLayerUsed, addV);
-  checkEffectRules(graph, "effects" in contract ? contract.effects : [], new Set(layerAllow.keys()), ex.exEffectList, ex.exEffectMap, ex.exEffectUsed, addV);
+  const { adjAll, adjVal } = checkLayerEdges(allEdges, layerAllow, isolatedGlobs, ex.exLayer.map, ex.exLayer.used, addV);
+  const knownLayerSet = new Set(layerAllow.keys());
+  checkEffectRules(graph, "effects" in contract ? contract.effects : [], knownLayerSet, ex.exEffect.list, ex.exEffect.map, ex.exEffect.used, addV);
+  checkGatewayRules(graph, "gateways" in contract ? contract.gateways : [], knownLayerSet, ex.exGw.list, ex.exGw.map, ex.exGw.used, addV, isTestOnlyFile);
   const truncatedSccs: TruncatedScc[] = [];
   checkLayerCycles(
     graph, adjAll, adjVal, contract,
@@ -432,30 +356,36 @@ export function evaluateContract(
   checkManifestRules(repoRoot, contract, addV);
   checkHygieneAndFunctionCaps(graph, contract, addV, isTestOnlyFile);
   checkStructuralHygiene(graph, contract, addV, isTestOnlyFile);
-  checkOrphanModules(graph, allEdges, contract, ex.exOrphanMap, ex.exOrphanUsed, addV, isTestOnlyFile);
-  checkDataBoundaries(graph, contract, ex.exSwMap, ex.exSwUsed, addV, isTestOnlyFile);
+  checkUndefinedNames(graph, contract, ex.exUndef.map, ex.exUndef.used, addV, isTestOnlyFile);
+  checkBrokenImports(graph, contract, ex.exBrokenImp.map, ex.exBrokenImp.used, addV);
+  checkOrphanModules(graph, allEdges, contract, ex.exOrphan.map, ex.exOrphan.used, addV, isTestOnlyFile);
+  const liveMainFiles = isPlainObject(contract.hygiene) && contract.hygiene.strict_entry_doors === true
+    ? computeLiveMainFiles(graph, contract, isTestOnlyFile)
+    : undefined;
+  checkUnusedExports(graph, contract, ex.exUnused.map, ex.exUnused.used, addV, isTestOnlyFile);
+  checkUnusedMethods(graph, contract, ex.exUnusedMethods.map, ex.exUnusedMethods.used, addV, isTestOnlyFile);
+  checkDeadDefaultFlags(graph, contract, ex.exDdf.map, ex.exDdf.used, addV, isTestOnlyFile, liveMainFiles);
+  checkDataBoundaries(graph, contract, ex.exSw.map, ex.exSw.used, addV, isTestOnlyFile);
+  checkWriteOnlyState(graph, contract, ex.exWos.map, ex.exWos.used, addV, isTestOnlyFile);
+  checkWriteOnlyFields(graph, contract, ex.exWof.map, ex.exWof.used, addV, isTestOnlyFile, liveMainFiles);
   checkDedupRules(
     graph, contract, layerRank,
-    { typeDups: ex.exTdupMap, typeDupsUsed: ex.exTdupUsed, funcClones: ex.exFcloneMap, funcClonesUsed: ex.exFcloneUsed, dupConsts: ex.exDconstMap, dupConstsUsed: ex.exDconstUsed },
+    {
+      typeDups: ex.exTdupMap, typeDupsUsed: ex.exTdupUsed,
+      funcClones: ex.exFcloneMap, funcClonesUsed: ex.exFcloneUsed,
+      dupConsts: ex.exDconst.map, dupConstsUsed: ex.exDconst.used,
+      dupFnNames: ex.exDfn.map, dupFnNamesUsed: ex.exDfn.used,
+    },
     addV,
+    isTestOnlyFile,
   );
-
-  for (const [label, lst, used] of [
-    ["exceptions.layer_edges", ex.exLayerList, ex.exLayerUsed],
-    ["exceptions.cycles", ex.exCycleList, ex.exCycleUsed],
-    ["allowed_cycles", allowedCycles, ex.allowedCycleUsed],
-    ["exceptions.effects", ex.exEffectList, ex.exEffectUsed],
-    ["exceptions.naming", ex.exNamingList, ex.exNamingUsed],
-    ["exceptions.type_duplicates", ex.exTdupList, ex.exTdupUsed],
-    ["exceptions.function_clones", ex.exFcloneList, ex.exFcloneUsed],
-    ["exceptions.duplicate_constants", ex.exDconstList, ex.exDconstUsed],
-    ["exceptions.single_writer", ex.exSwList, ex.exSwUsed],
-    ["exceptions.orphan_modules", ex.exOrphanList, ex.exOrphanUsed],
-  ] as const) {
-    lst.forEach((e, i) => {
-      if (!used.has(i)) addV("stale_exception", `${label}[${i}] matches 0 violations — delete it: ${JSON.stringify(e)}`);
-    });
+  const unscannedSourceDirs = findUnscannedSourceDirs(repoRoot, contract);
+  if (isPlainObject(contract.hygiene) && contract.hygiene.forbid_unscanned_source_dirs === true) {
+    for (const dir of unscannedSourceDirs) {
+      addV("unscanned_source_dir", `directory '${dir}/' contains source files outside contract.scan_roots | FIX: Add '${dir}' to contract.scan_roots (and assign a layer), move files into an existing scan root, or exclude non-production directories in scan_excludes.`);
+    }
   }
+  const debtCounts = finalizeExceptionsAndDebt(ex, allowedCycles, addV);
 
   let finalViolations = violations;
   let baselinedCount = 0;
@@ -469,8 +399,8 @@ export function evaluateContract(
   if (!baselineApplied && truncatedSccs.length > 0) {
     reconcileTruncatedSccs(graph, truncatedSccs, undefined, (rule, detail) => violations.push({ rule, detail }));
   }
-  const unscannedSourceDirs = findUnscannedSourceDirs(repoRoot, contract);
 
+  const advisories = computeAdvisories(graph, contract, isTestOnlyFile);
   return {
     ok: finalViolations.length === 0,
     filesChecked: fileCount,
@@ -481,11 +411,8 @@ export function evaluateContract(
     ...(baselinedCount > 0 ? { baselinedViolations: baselinedCount } : {}),
     ...(truncatedSccs.length > 0 ? { truncatedSccs } : {}),
     ...(unscannedSourceDirs.length > 0 ? { unscannedSourceDirs } : {}),
-    debtCounts: {
-      layer_edges: ex.exLayerUsed.size, cycles: ex.exCycleUsed.size, effects: ex.exEffectUsed.size,
-      naming: ex.exNamingUsed.size, type_duplicates: ex.exTdupUsed.size, function_clones: ex.exFcloneUsed.size,
-      duplicate_constants: ex.exDconstUsed.size, single_writer: ex.exSwUsed.size, orphan_modules: ex.exOrphanUsed.size,
-    },
+    ...(advisories.length > 0 ? { advisories } : {}),
+    debtCounts,
     violations: finalViolations,
   };
 }

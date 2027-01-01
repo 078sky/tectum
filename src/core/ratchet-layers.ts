@@ -2,7 +2,13 @@
 
 import path from "node:path";
 
-import { isForbiddenIdentifier, isPlainObject, isStrictInt } from "./contract.ts";
+import {
+  classifyLayer,
+  filterPathsByContractScan,
+  isForbiddenIdentifier,
+  isPlainObject,
+  isStrictInt,
+} from "./contract.ts";
 import { globHasTraversal, globStaticPrefix, matchGlob, normGlobKey } from "./glob.ts";
 import { cmpStr } from "./graph.ts";
 import type { JsonObject } from "./ir.ts";
@@ -283,17 +289,78 @@ function checkLayerOrderAndGlobs(
   return errs;
 }
 
+function countBaselineLayerMatches(oldData: JsonObject, currentFiles: readonly string[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const rel of filterPathsByContractScan(currentFiles, oldData, { useDefaults: false })) {
+    const lid = classifyLayer(rel, oldData);
+    if (lid !== null) counts.set(lid, (counts.get(lid) ?? 0) + 1);
+  }
+  return counts;
+}
+
+function checkRetiredLayerOverlaps(
+  oldValid: readonly JsonObject[],
+  newById: ReadonlyMap<string, JsonObject>,
+  newOnly: readonly JsonObject[],
+  claimed: ReadonlySet<string>,
+  retiredEmpty: ReadonlySet<string>,
+  cpath: string,
+): string[] {
+  if (retiredEmpty.size === 0) return [];
+  const errs: string[] = [];
+  const oldPos = new Map<string, number>();
+  const oldPrefs = new Map<string, string[]>();
+  oldValid.forEach((ol, idx) => {
+    const lid = String(ol.id);
+    oldPos.set(lid, idx);
+    oldPrefs.set(lid, nonEmptyPrefixes(ol));
+  });
+  const retiredIds = [...retiredEmpty].sort(cmpStr);
+  for (const nl of newOnly) {
+    const nid = String(nl.id);
+    if (claimed.has(nid)) continue;
+    const nPrefs = nonEmptyPrefixes(nl);
+    for (const pid of retiredIds) {
+      const pPrefs = oldPrefs.get(pid) ?? [];
+      if (nPrefs.some((np) => pPrefs.some((pp) => prefixesOverlap(np, pp)))) {
+        errs.push(`${cpath}: new layer '${nid}' overlaps retired empty layer '${pid}' (contract weakening forbidden)`);
+      }
+    }
+  }
+  for (const ol of oldValid) {
+    const lid = String(ol.id);
+    const nlMatch = newById.get(lid);
+    if (!nlMatch) continue;
+    const oldG = strGlobs(ol).map(normGlobKey).filter(Boolean);
+    const oldGSet = new Set(oldG);
+    const addedPrefs = strGlobs(nlMatch)
+      .map(normGlobKey)
+      .filter((g) => Boolean(g) && !oldGSet.has(g) && !oldG.some((og) => globSubsumedBy(g, og)))
+      .map((g) => globStaticPrefix(g));
+    if (addedPrefs.length === 0) continue;
+    for (const pid of retiredIds) {
+      if (oldPos.get(lid)! <= oldPos.get(pid)!) continue;
+      const pPrefs = oldPrefs.get(pid) ?? [];
+      if (addedPrefs.some((ap) => pPrefs.some((pp) => prefixesOverlap(ap, pp)))) {
+        errs.push(`${cpath}: layer '${lid}' added glob overlapping retired empty layer '${pid}' (contract weakening forbidden)`);
+      }
+    }
+  }
+  return errs;
+}
+
 export function checkLayers(
   oldData: JsonObject,
   newData: JsonObject,
   cpath: string,
-): { readonly errs: string[]; readonly validParts: Map<string, Set<string>> } {
+  currentFiles?: readonly string[],
+): { readonly errs: string[]; readonly validParts: Map<string, Set<string>>; readonly retiredEmpty: Set<string> } {
   const oldLayers = oldData.layers ?? [];
   const newLayers = newData.layers ?? [];
   if (!Array.isArray(newLayers) || newLayers.length === 0) {
-    return { errs: [`${cpath}: 'layers' must remain a non-empty list (contract weakening forbidden)`], validParts: new Map() };
+    return { errs: [`${cpath}: 'layers' must remain a non-empty list (contract weakening forbidden)`], validParts: new Map(), retiredEmpty: new Set() };
   }
-  if (!Array.isArray(oldLayers)) return { errs: [], validParts: new Map() };
+  if (!Array.isArray(oldLayers)) return { errs: [], validParts: new Map(), retiredEmpty: new Set() };
   const errs: string[] = [];
   const newById = new Map<string, JsonObject>();
   const newPos = new Map<string, number>();
@@ -326,7 +393,12 @@ export function checkLayers(
   const oldIds = new Set(oldValid.map((ol) => String(ol.id)));
   const newOnly = [...newById.entries()].filter(([lid]) => !oldIds.has(lid)).map(([, nl]) => nl);
   const validParts = new Map<string, Set<string>>();
+  const retiredEmpty = new Set<string>();
   const claimed = new Set<string>();
+  const forbidEmptyActive =
+    (isPlainObject(oldData.hygiene) && oldData.hygiene.forbid_empty_layers === true) ||
+    (isPlainObject(newData.hygiene) && newData.hygiene.forbid_empty_layers === true);
+  const baselineCounts = forbidEmptyActive && currentFiles !== undefined ? countBaselineLayerMatches(oldData, currentFiles) : null;
 
   for (const ol of oldValid) {
     const pid = String(ol.id);
@@ -334,6 +406,7 @@ export function checkLayers(
     const pGlobs = strGlobs(ol).map(normGlobKey).filter(Boolean);
     const cands: string[] = [];
     const gsets = new Set<string>();
+    let hasEscapingCand = false;
     for (const nl of newOnly) {
       const cid = String(nl.id);
       const rg = nl.globs;
@@ -341,6 +414,7 @@ export function checkLayers(
       const srg = rg as string[];
       if (pGlobs.length === 0 || !srg.some((g) => pGlobs.some((pg) => globInsideParent(g, pg)))) continue;
       if (srg.some((g) => !isValidLayerGlob(g) || !pGlobs.some((pg) => globInsideParent(g, pg)))) {
+        hasEscapingCand = true;
         errs.push(`${cpath}: partition child '${cid}' of '${pid}' has escaping glob (contract weakening forbidden)`);
         continue;
       }
@@ -348,7 +422,11 @@ export function checkLayers(
       gsets.add([...new Set(srg.map(normGlobKey))].sort(cmpStr).join("\0"));
     }
     if (cands.length < 2 || gsets.size < 2) {
-      errs.push(`${cpath}: existing layer '${pid}' removed (contract weakening forbidden; partition requires >= 2 distinct sublayers)`);
+      if (baselineCounts !== null && (baselineCounts.get(pid) ?? 0) === 0 && cands.length === 0 && !hasEscapingCand) {
+        retiredEmpty.add(pid);
+      } else {
+        errs.push(`${cpath}: existing layer '${pid}' removed (contract weakening forbidden; partition requires >= 2 distinct sublayers)`);
+      }
     } else {
       validParts.set(pid, new Set(cands));
       for (const c of cands) claimed.add(c);
@@ -356,13 +434,25 @@ export function checkLayers(
   }
 
   errs.push(...checkLayerOrderAndGlobs(oldValid, newById, newPos, newOnly, validParts, claimed, cpath));
+  errs.push(...checkRetiredLayerOverlaps(oldValid, newById, newOnly, claimed, retiredEmpty, cpath));
   errs.push(...checkLayerRanks(oldValid, oldOrigIdx, newById, newPos, validParts, cpath));
+
+  if (retiredEmpty.size > 0) {
+    for (const [lid, nl] of newById) {
+      if (!Array.isArray(nl.allow)) continue;
+      for (const x of nl.allow) {
+        if (typeof x === "string" && retiredEmpty.has(x)) {
+          errs.push(`${cpath}: layer '${lid}' still references retired layer '${x}' in 'allow' (contract weakening forbidden)`);
+        }
+      }
+    }
+  }
 
   const expand = (raw: unknown): Set<string> => {
     const out = new Set<string>();
     if (!Array.isArray(raw)) return out;
     for (const x of raw) {
-      if (typeof x !== "string") continue;
+      if (typeof x !== "string" || retiredEmpty.has(x)) continue;
       const part = validParts.get(x);
       if (part) for (const c of part) out.add(c);
       else out.add(x);
@@ -379,7 +469,7 @@ export function checkLayers(
       errs.push(`${cpath}: ${lbl} 'allow' contains non-string entry (contract weakening forbidden)`);
       return;
     }
-    const widened = [...new Set(rawAllow as string[])].filter((x) => !pool.has(x)).sort(cmpStr);
+    const widened = [...new Set(rawAllow as string[])].filter((x) => !pool.has(x) && !retiredEmpty.has(x)).sort(cmpStr);
     if (widened.length > 0) {
       errs.push(`${cpath}: ${lbl} widened 'allow' with ${JSON.stringify(widened)} (contract weakening forbidden)`);
     }
@@ -399,5 +489,5 @@ export function checkLayers(
       allowOk(`layer '${lid}'`, newById.get(lid)!, expand(ol.allow));
     }
   }
-  return { errs, validParts };
+  return { errs, validParts, retiredEmpty };
 }
