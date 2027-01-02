@@ -379,6 +379,8 @@ test("C++20/ObjC++/Metal hygiene, dedup, and multi-writer state gates (RED + GRE
     writeFiles(tmp, {
       "src/state/store.hpp": [
         "#pragma once",
+        "#include <cstdint>",
+        "#include <string>",
         "#include <vector>",
         "extern std::vector<int> g_metrics;",
         "struct FramePacket {",
@@ -394,6 +396,7 @@ test("C++20/ObjC++/Metal hygiene, dedup, and multi-writer state gates (RED + GRE
       ].join("\n"),
       "src/core/detail/secret.hpp": "#pragma once\ninline int secret_val() { return 7; }\n",
       "src/app/bad.mm": [
+        "#include <cstdio>",
         '#include "state/store.hpp"',
         '#include "core/detail/secret.hpp"',
         "#define MAX_BATCH_SIZE 256",

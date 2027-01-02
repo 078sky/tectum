@@ -4,7 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { buildRepoGraph, evaluateContract } from "../dist/src/index.js";
+import { buildRepoGraph } from "../src/engine/build-map.ts";
+import { evaluateContract } from "../src/engine/gate.ts";
 
 function writeFiles(root: string, files: Record<string, string | Buffer>): void {
   for (const [rel, content] of Object.entries(files)) {
@@ -550,7 +551,7 @@ test("Verifier hardening: compile-db -Xclang/-U/-mavx2, contextual module/import
         '#include "core/hdr_stat.hpp"',
         "#include <vector>",
         "int g_hdr_bump = 0;",
-        "int func_const(int x) { return x; }",
+        "constexpr int func_const(int x) { return x; }",
         "constexpr int kCallA = func_const(1);",
         "constexpr int kCallB(func_const(1));",
         "struct BasePair { int base_a; int base_b; };",
@@ -580,7 +581,7 @@ test("Verifier hardening: compile-db -Xclang/-U/-mavx2, contextual module/import
           directory: path.join(tmp, "build"),
           file: path.join(tmp, "src/flags.cpp"),
           arguments: [
-            "clang++", "-std=c++20", "-target", "x86_64-apple-macos13", "-mavx2",
+            "clang++", "-std=c++20", "-target", "x86_64-linux-gnu", "-mavx2",
             "-Xclang", "-include", "-Xclang", "../src/bogus.hpp",
             "-include../src/inc_defs.hpp",
             "-DUNDEFD_FLAG=1", "-UUNDEFD_FLAG",
