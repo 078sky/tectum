@@ -195,6 +195,8 @@ function resolveAllCalls(
           reach,
         );
         if (ownerHit) return ownerHit;
+        // Qualified free-function call (`ns::fn`) must not fall back to an unrelated namespace's bare `fn`.
+        return pickReach(freeByQual.get(rc.callee), reach);
       }
       return pickReach(freeByQual.get(rc.callee) ?? freeBySimple.get(rc.leaf), reach);
     }
@@ -262,21 +264,50 @@ function mergeCppStates(
   parsedByRel: ReadonlyMap<string, ClangParsedFile>,
   reachableByFile: ReadonlyMap<string, ReadonlySet<string>>,
 ): StateNode[] {
-  type Bucket = { readonly node: StateNode; readonly readers: StateAccess[]; readonly writers: StateAccess[]; readonly seen: Set<string> };
-  const byName = new Map<string, Bucket>();
-  const byUsr = new Map<string, Bucket>();
-  const byLeaf = new Map<string, Bucket[]>();
+  type Bucket = {
+    readonly node: StateNode;
+    readonly internal: boolean;
+    readonly readers: StateAccess[];
+    readonly writers: StateAccess[];
+    readonly seen: Set<string>;
+  };
+  const allBuckets: Bucket[] = [];
+  const extByKey = new Map<string, Bucket>();
+  const extByUsr = new Map<string, Bucket>();
+  const extByName = new Map<string, Bucket[]>();
+  const extByLeaf = new Map<string, Bucket[]>();
+  const intByFileUsr = new Map<string, Map<string, Bucket>>();
+  const intByFileName = new Map<string, Map<string, Bucket>>();
 
   for (const rel of relList) {
     const parsed = parsedByRel.get(rel)!;
-    for (const st of files[rel]!.localStates) {
-      if (byName.has(st.name)) continue;
-      const b: Bucket = { node: st, readers: [], writers: [], seen: new Set() };
-      byName.set(st.name, b);
-      const usr = parsed.stateUsrs[st.name];
-      if (usr) byUsr.set(usr, b);
+    const localStates = files[rel]!.localStates;
+    for (let idx = 0; idx < localStates.length; idx += 1) {
+      const st = localStates[idx]!;
+      const meta = parsed.stateMeta[idx];
+      const usr = meta?.usr ?? "";
+      const isInternal = Boolean(meta?.internal);
+      if (isInternal) {
+        const b: Bucket = { node: st, internal: true, readers: [], writers: [], seen: new Set() };
+        allBuckets.push(b);
+        const fNames = intByFileName.get(rel) ?? intByFileName.set(rel, new Map()).get(rel)!;
+        if (!fNames.has(st.name)) fNames.set(st.name, b);
+        if (usr) {
+          const fUsrs = intByFileUsr.get(rel) ?? intByFileUsr.set(rel, new Map()).get(rel)!;
+          fUsrs.set(usr, b);
+        }
+        continue;
+      }
+      // Deduplicate external-linkage states by USR (preserving distinct namespaces and avoiding cross-TU drops).
+      const dedupKey = usr || st.id;
+      if (extByKey.has(dedupKey)) continue;
+      const b: Bucket = { node: st, internal: false, readers: [], writers: [], seen: new Set() };
+      extByKey.set(dedupKey, b);
+      allBuckets.push(b);
+      if (usr) extByUsr.set(usr, b);
+      (extByName.get(st.name) ?? extByName.set(st.name, []).get(st.name)!).push(b);
       const leaf = st.name.split("::").pop() ?? st.name;
-      (byLeaf.get(leaf) ?? byLeaf.set(leaf, []).get(leaf)!).push(b);
+      (extByLeaf.get(leaf) ?? extByLeaf.set(leaf, []).get(leaf)!).push(b);
     }
   }
   const externByFile = new Map<string, Set<string>>();
@@ -287,23 +318,42 @@ function mergeCppStates(
     const reach = reachableByFile.get(rel) ?? new Set([rel]);
     const visExtern = new Set<string>();
     for (const f of reach) for (const ex of externByFile.get(f) ?? []) visExtern.add(ex);
+    const sameFileUsrs = intByFileUsr.get(rel);
+    const sameFileNames = intByFileName.get(rel);
+
+    const canAccess = (b: Bucket, refName: string, leafName: string): boolean => {
+      if (b.internal) return b.node.file === rel;
+      return b.node.file === rel || reach.has(b.node.file) || visExtern.has(refName) || visExtern.has(leafName);
+    };
 
     for (const ref of parsed.stateRefs) {
-      let bucket = (ref.usr ? byUsr.get(ref.usr) : undefined) ?? byName.get(ref.name);
+      const leafName = ref.name.split("::").pop() ?? ref.name;
+      // Trust exact Clang-resolved USR matches (same-file internal or cross-TU external like out-of-line class statics).
+      let exactUsrMatch = false;
+      let bucket = ref.usr ? sameFileUsrs?.get(ref.usr) : undefined;
+      if (bucket) {
+        exactUsrMatch = true;
+      } else if (ref.usr) {
+        bucket = extByUsr.get(ref.usr);
+        if (bucket) exactUsrMatch = true;
+      }
+      if (!bucket) bucket = sameFileNames?.get(ref.name);
       if (!bucket) {
-        const leaf = ref.name.split("::").pop() ?? ref.name;
-        const cands = byLeaf.get(leaf);
+        const nameCands = extByName.get(ref.name);
+        if (nameCands) bucket = nameCands.find((c) => canAccess(c, ref.name, leafName));
+      }
+      if (!bucket) {
+        const cands = extByLeaf.get(leafName);
         if (cands) {
           bucket = cands.find((c) => {
+            if (!canAccess(c, ref.name, leafName)) return false;
             const sep = c.node.name.lastIndexOf("::");
             const owner = sep !== -1 ? c.node.name.slice(0, sep) : "";
             return !owner || ref.fn === owner || ref.fn.includes(`${owner}.`) || ref.fn.includes(`${owner}::`);
           });
         }
       }
-      if (!bucket) continue;
-      const leafName = ref.name.split("::").pop() ?? ref.name;
-      if (bucket.node.file !== rel && !reach.has(bucket.node.file) && !visExtern.has(ref.name) && !visExtern.has(leafName)) continue;
+      if (!bucket || (!exactUsrMatch && !canAccess(bucket, ref.name, leafName))) continue;
       const ak = `${rel}:${ref.fn}:${ref.line}:${ref.mode}`;
       if (bucket.seen.has(ak)) continue;
       bucket.seen.add(ak);
@@ -312,7 +362,7 @@ function mergeCppStates(
       else bucket.readers.push(acc);
     }
   }
-  return [...byName.values()].map((b) => ({ ...b.node, readers: b.readers, writers: b.writers })).sort((a, b) => cmpStr(a.id, b.id));
+  return allBuckets.map((b) => ({ ...b.node, readers: b.readers, writers: b.writers })).sort((a, b) => cmpStr(a.id, b.id));
 }
 
 function resolveWrapperShaderRefs(
@@ -351,7 +401,7 @@ function resolveWrapperShaderRefs(
     for (const dl of parsedByRel.get(rel)!.directShaderLoaders) registerLoader(rel, dl.fn, dl.paramIdx);
   }
   const loaderSlots = (rel: string, callee: string, leaf: string): Set<number> | null => {
-    const norm = callee.replace("::", ".");
+    const norm = callee.replaceAll("::", ".");
     let merged: Set<number> | null = null;
     for (const cf of reachableByFile.get(rel) ?? []) {
       const m = loadersByFile.get(cf);
@@ -524,10 +574,28 @@ export function assembleCppBatch(
     .map((e) => ({ from: e.from, to: e.to, fromLayer: layerByRel.get(e.from) ?? null, toLayer: layerByRel.get(e.to) ?? null, symbols: [...e.symbols].sort(cmpStr), value: e.value }))
     .sort((a, b) => cmpStr(a.from, b.from) || cmpStr(a.to, b.to));
 
+  const externalDepSet = new Set<string>();
+  const scannedAbs = new Set<string>(relList.map((r) => path.join(repoReal, r)));
+  for (const parsed of parsedByRel.values()) {
+    for (const hdr of parsed.includedHeaders) {
+      if (!scannedAbs.has(hdr)) externalDepSet.add(hdr);
+    }
+  }
+  const externalDeps = [...externalDepSet].sort(cmpStr);
   const toSortedRec = (m: ReadonlyMap<string, ReadonlySet<string>>): Record<string, string[]> => {
     const rec: Record<string, string[]> = {};
     for (const [k, s] of [...m.entries()].sort((a, b) => cmpStr(a[0], b[0]))) rec[k] = [...s].sort(cmpStr);
     return rec;
   };
-  return { files, edges, uses: toSortedRec(usesSets), usedBy: toSortedRec(usedBySets), symbolUsedBy: toSortedRec(symbolUsedBySets), doors, callEdges, states };
+  return {
+    files,
+    edges,
+    uses: toSortedRec(usesSets),
+    usedBy: toSortedRec(usedBySets),
+    symbolUsedBy: toSortedRec(symbolUsedBySets),
+    doors,
+    callEdges,
+    states,
+    ...(externalDeps.length > 0 ? { externalDeps } : {}),
+  };
 }

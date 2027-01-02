@@ -1,6 +1,6 @@
 # Tectum (`@078sky/tectum`) — Agent Installation & Operating Guide
 
-> Lightweight, deterministic architecture map, dataflow IR, SSOT contract gate, and anti-weakening git ratchet for TypeScript, JavaScript, and Python repositories (`Node >= 20`, 0 LLM calls).
+> Lightweight, deterministic architecture map, dataflow IR, SSOT contract gate, and anti-weakening git ratchet for TypeScript, JavaScript, Python, and C/C++20/Objective-C++/Metal repositories (`Node >= 20`, 0 LLM calls).
 
 ## Safe-First Setup for Coding Agents
 
@@ -13,11 +13,11 @@ npm install -D @078sky/tectum
 #    Pure-Python repos (avoids creating an untracked package.json):
 #    npm install -g @078sky/tectum
 
-# 2. Auto-detect language & source roots (TS/JS, Python, or mixed; including PEP 420 / root packages)
+# 2. Auto-detect language & source roots (TS/JS, Python, C/C++20/ObjC++/Metal, or mixed; including PEP 420 / root packages)
 #    and scaffold .tectum/contract.json, .githooks/*, .agents/hooks.json, and AGENTS.md
 #    (does NOT modify git config yet):
 npx tectum init
-# Optional flags: --lang <typescript|python|both> --src-root <path> --strict
+# Optional flags: --lang <typescript|python|cpp|both|a,b> --src-root <path> --strict
 
 # 3. Verify the generated contract and build the local map cache
 #    (requires at least one source file under scan_roots):
@@ -30,7 +30,7 @@ npx tectum check --no-cache
 - **Git hooks:** After tailoring `.tectum/contract.json`, activate `.githooks` with `npx tectum init --install-hooks` (or `git config core.hooksPath .githooks`).
   - Requires `git init`, protects `main`/`master` by default (commit on a feature branch), and checks for partial-index drift on scanned files during `pre-commit`.
   - **Husky / Lefthook repos:** Do NOT run `--install-hooks` (it overwrites `core.hooksPath`). Instead, invoke `npx tectum git-guard pre-commit` (and `pre-push` / `pre-merge-commit`) inside your existing Husky or Lefthook hook scripts.
-- **Python requirement:** Python repositories require `python3` (or `python` on Windows) in `PATH`, or `TECTUM_PYTHON=/path/to/python3`.
+- **Python & C/C++/ObjC++/Metal requirements:** Python repositories require `python3` (or `python` on Windows) in `PATH` or `TECTUM_PYTHON=/path/to/python3`. C/C++20/ObjC++/Metal repositories additionally require system `libclang` (macOS: `xcode-select --install`; Ubuntu/Debian: `sudo apt-get install libclang-dev`; Windows: LLVM; or `TECTUM_LIBCLANG=/path/to/libclang`). Pure TS/JS/Python repos do not require `libclang`.
 - **Claude Code / Antigravity `PreToolUse` hook:** Copy the `hooks.PreToolUse` block from `.agents/hooks.json` into `.claude/settings.json` (uses `tectum agent-guard`).
 - **Cursor `preToolUse` hook:** Create `.cursor/hooks.json` using Cursor's native schema (`--format cursor`):
 

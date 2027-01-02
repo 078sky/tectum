@@ -7,7 +7,7 @@ import type { FileInfo, GraphIR } from "../core/ir.ts";
 export const DEFAULT_MIN_COHESION_FAN_IN = 6;
 export const DEFAULT_MAX_COHESION_COMPONENTS = 2;
 const MAX_DOMINANT_CLUSTER_SHARE = 0.7;
-const HEADER_EXT_RE = /\.(?:h|hh|hpp|hxx|inl|metalh)$/i;
+const HEADER_EXT_RE = /\.(?:h|hh|hpp|hxx|inl|ipp|metalh)$/i;
 const IDENT_RE = /\b[A-Za-z_][A-Za-z0-9_]*\b/g;
 
 function normalizeOwnerOrSymbol(raw: string): string {

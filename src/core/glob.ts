@@ -124,6 +124,10 @@ const TEST_FILE_SUFFIXES = [
   ".test.cjs",
   ".spec.cjs",
   "-test.cjs",
+  "_test.c",
+  "_tests.c",
+  ".test.c",
+  "Test.c",
   "_test.cpp",
   "_test.cc",
   "_test.cxx",
@@ -397,7 +401,7 @@ export function canonicalFieldType(rawTy: string): string {
   return canonBase;
 }
 
-// COUPLED: test.path-match keep aligned with _TEST_PATH_RE in src/extractors/languages/python/_py_parser.py
+// COUPLED: test.path-match keep aligned with _TEST_PATH_RE in src/extractors/languages/python/_py_parser.py and TEST_PATH_RE in src/extractors/languages/cpp/_clang_decls.py
 export function isTestFilePath(relPath: string): boolean {
   const parts = relPath.replaceAll("\\", "/").split("/");
   if (parts.slice(0, -1).some((d) => d === "__tests__" || d === "tests" || d === "test" || d === "__mocks__" || d === "__fixtures__")) {

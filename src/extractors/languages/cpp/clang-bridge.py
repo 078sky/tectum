@@ -19,6 +19,7 @@ from _clang_ffi import TU_LEX_ONLY, LibClangAPI, load_libclang  # noqa: E402
 from _clang_metal import ensure_metal_include_dir, find_macos_sdk_path  # noqa: E402
 from _clang_strip import (  # noqa: E402
     adapt_source_for_libclang,
+    clang_lang_args_for_path,
     extract_comment_metadata,
     mask_from_clang_tokens,
     scan_raw_tokens_metadata,
@@ -74,11 +75,17 @@ def build_compile_args(
         return args
 
     is_objc = dialect == "objcpp"
-    args = ["-x", "objective-c++" if is_objc else "c++", "-std=c++20", "-ferror-limit=0"]
-    if is_objc:
-        args.append("-fobjc-exceptions")
-        if metal_inc_dir and "Foundation/" not in src and "Metal/Metal.h" not in src:
-            args.extend(["-include", os.path.join(metal_inc_dir, "objc_fwd.h")])
+    low = rel_path.lower()
+    if low.endswith(".c"):
+        args = ["-x", "c", "-std=c17", "-ferror-limit=0"]
+    elif low.endswith(".m"):
+        args = ["-x", "objective-c", "-std=c17", "-ferror-limit=0", "-fobjc-exceptions"]
+    else:
+        args = ["-x", "objective-c++" if is_objc else "c++", "-std=c++20", "-ferror-limit=0"]
+        if is_objc:
+            args.append("-fobjc-exceptions")
+    if is_objc and metal_inc_dir and "Foundation/" not in src and "Metal/Metal.h" not in src:
+        args.extend(["-include", os.path.join(metal_inc_dir, "objc_fwd.h")])
     if sdk_path and sys.platform == "darwin":
         args.extend(["-isysroot", sdk_path])
     args.extend(common_defines)
@@ -104,6 +111,14 @@ def _empty_error_payload(dialect: str, err: str, loc: int = 0, stripped: str | N
     return out
 
 
+def _read_normalized_source(abs_p: Path) -> tuple[str, bool]:
+    """Read UTF-8 text normalizing BOM/CRLF -> LF; return `(src, disk_differs)` so libclang receives exact byte-aligned buffers."""
+    disk_bytes = abs_p.read_bytes()
+    body = disk_bytes[3:] if disk_bytes.startswith(b"\xef\xbb\xbf") else disk_bytes
+    src = body.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    return src, (src.encode("utf-8") != disk_bytes)
+
+
 def parse_single_cpp(
     api: LibClangAPI,
     idx: Any,
@@ -116,15 +131,17 @@ def parse_single_cpp(
     common_defines: list[str],
     sdk_path: str | None,
     metal_inc_dir: str | None,
+    force_unsaved: bool = False,
+    repo_root_real: str = "",
 ) -> dict[str, Any]:
     dialect = detect_dialect(rel_path, src)
     is_metal = dialect == "metal"
     raw_bytes = src.encode("utf-8")
     main_abs = os.path.realpath(abs_path) if os.path.exists(abs_path) else abs_path
 
-    # Only run a lightweight -nostdinc pre-lex when Metal 3 [[...]], C++20 module/import, or ObjC @import adaptation may be required.
+    # Only run a lightweight -nostdinc pre-lex when Metal 3, C++20 module/import, or ObjC @import adaptation may be required.
     needs_prelex = (
-        (is_metal and "[[" in src)
+        (is_metal and any(k in src for k in ("[[", "mesh", "object", "visible", "stitchable")))
         or (not is_metal and "@import" in src)
         or rel_path.lower().endswith((".cppm", ".ixx", ".ccm"))
         or bool(MODULE_LINE_HINT_RE.search(src))
@@ -133,7 +150,8 @@ def parse_single_cpp(
     adapted: bytes | None = None
     raw_meta: dict[str, Any] | None = None
     if needs_prelex:
-        lex_args = ["-x", "objective-c++" if dialect == "objcpp" else "c++", "-std=c++20", "-nostdinc", "-nostdinc++", "-ferror-limit=0", "-Wno-everything"]
+        base_lang = ["-x", "objective-c++", "-std=c++20"] if (dialect == "objcpp" and not rel_path.lower().endswith(".m")) else clang_lang_args_for_path(rel_path)
+        lex_args = [*base_lang, "-nostdinc", "-nostdinc++", "-ferror-limit=0", "-Wno-everything"]
         lex_tu = api.parse_tu(idx, main_abs, lex_args, unsaved=(main_abs, raw_bytes), options=TU_LEX_ONLY)
         tokens = api.tokenize_file(lex_tu, main_abs, len(raw_bytes)) if lex_tu is not None else []
         if lex_tu is not None:
@@ -142,7 +160,8 @@ def parse_single_cpp(
         has_mods = bool(raw_meta["moduleExports"] or raw_meta["moduleImports"])
         adapted = adapt_source_for_libclang(src, tokens, is_metal, has_mods)
 
-    unsaved = (main_abs, adapted) if adapted is not None else (None if os.path.exists(abs_path) else (main_abs, raw_bytes))
+    # Pass an unsaved buffer whenever disk bytes differ (BOM/CRLF) so Clang token byte offsets always align with `src`.
+    unsaved = (main_abs, adapted) if adapted is not None else ((main_abs, raw_bytes) if (force_unsaved or not os.path.exists(abs_path)) else None)
     args = build_compile_args(dialect, rel_path, abs_path, src, cc_args_by_file, repo_include_dirs, common_defines, sdk_path, metal_inc_dir)
 
     tu = api.parse_tu(idx, main_abs, args, unsaved=unsaved)
@@ -158,6 +177,8 @@ def parse_single_cpp(
         collector = DeclCollector(api, tu, rel_path, main_abs, dialect, src, caps, coupled, swallow_spans, raw_meta)
         res = collector.run()
         res["dialect"] = dialect
+        if repo_root_real:
+            res["includedHeaders"] = api.included_repo_headers(tu, main_abs, repo_root_real)
         if keep_stripped:
             res["stripped"] = stripped
         return res
@@ -178,12 +199,15 @@ def _run_batch_chunk(job: tuple[str, list[str], list[str], bool, list[str], list
             if not ((abs_p == root_real or root_real in abs_p.parents) and abs_p.is_file()):
                 continue
             try:
-                src = abs_p.read_text(encoding="utf-8-sig", errors="replace")
+                src, disk_differs = _read_normalized_source(abs_p)
             except OSError as exc:
                 part[rel] = _empty_error_payload(detect_dialect(rel, ""), f"ReadError: {exc}")
                 continue
             want_strip = keep_all or (rel in strip_set)
-            part[rel] = parse_single_cpp(api, idx, src, rel, str(abs_p), want_strip, cc_args, repo_inc_dirs, common_defines, sdk_path, metal_inc)
+            part[rel] = parse_single_cpp(
+                api, idx, src, rel, str(abs_p), want_strip, cc_args, repo_inc_dirs, common_defines, sdk_path, metal_inc,
+                force_unsaved=disk_differs, repo_root_real=root_str,
+            )
     finally:
         api.dispose_index(idx)
     return part
@@ -228,7 +252,7 @@ def _run_strip_chunk(job: tuple[str, list[str]]) -> dict[str, str]:
             if not ((abs_p == root_real or root_real in abs_p.parents) and abs_p.is_file()):
                 continue
             try:
-                src = abs_p.read_text(encoding="utf-8-sig", errors="replace")
+                src, _ = _read_normalized_source(abs_p)
                 out[rel] = strip_with_clang(api, idx, src, str(abs_p))
             except OSError:
                 out[rel] = ""  # allow-swallow unreadable file reported during batch extraction

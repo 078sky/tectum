@@ -34,10 +34,12 @@ from _clang_ffi import (
     CK_UNION_DECL,
     CK_VAR_DECL,
     TOK_COMMENT,
+    TOK_LITERAL,
     CXCursor,
     LibClangAPI,
 )
 from _clang_hygiene import RESOURCE_SPECS, qualified_parent_chain
+from _clang_strip import decode_c_string_literal, is_string_literal_token
 
 CLEANUP_METHOD_NAMES = frozenset({"dealloc", "close", "dispose", "destroy", "shutdown", "release", "cleanup", "endEncoding", "invalidate"})
 CLOSERS_BY_LABEL: dict[str, set[str]] = {}
@@ -123,6 +125,7 @@ def _flatten_anon_fields(
     """Flatten inline anonymous struct/union leaf fields (with Clang-evaluated array bounds) directly onto owner_name."""
     added = 0
     anon_map: dict[int, CXCursor] = {}
+    consumed: set[int] = set()
     for ch in api.children(rec):
         if ch.kind in (CK_STRUCT_DECL, CK_UNION_DECL) and _is_anon_spelling(api.cursor_spelling(ch)):
             anon_map[ch.data[0]] = ch
@@ -138,6 +141,7 @@ def _flatten_anon_fields(
                 if sub is None and anon_map:
                     sub = list(anon_map.values())[-1]
                 if sub is not None:
+                    consumed.add(sub.data[0])
                     added += _flatten_anon_fields(api, tu, sub, full_fname, owner_name, owner_line, in_record, out_props)
                     continue
             is_const = bool(api.lib.clang_isConstQualifiedType(api.lib.clang_getCursorType(ch)))
@@ -147,6 +151,9 @@ def _flatten_anon_fields(
                 "static": False, "fileScope": False, "inLocalType": in_record, "untypedDictField": False, "line": fsl,
             })
             added += 1
+    for key, anon_sub in anon_map.items():
+        if key not in consumed:
+            added += _flatten_anon_fields(api, tu, anon_sub, prefix, owner_name, owner_line, in_record, out_props)
     return added
 
 
@@ -175,6 +182,7 @@ def extract_record(collector: Any, cur: CXCursor, in_anon_ns: bool, in_record: b
     acquired_res: list[str] = []
     class_closers: set[str] = set()
     anon_records: dict[int, CXCursor] = {}
+    consumed_anons: set[int] = set()
 
     for ch in api.children(cur):
         ck = ch.kind
@@ -193,12 +201,26 @@ def extract_record(collector: Any, cur: CXCursor, in_anon_ns: bool, in_record: b
             if not fname:
                 continue
             fsl, _ = api.cursor_range_lines(ch)
+            if not collector.is_test:
+                str_run: list[str] = []
+                run_line = fsl
+                for tk, tx, tln, *_ in api.tokenize_range(collector.tu, api.lib.clang_getCursorExtent(ch)):
+                    if tk == TOK_LITERAL and is_string_literal_token(tx):
+                        if not str_run:
+                            run_line = tln
+                        str_run.append(decode_c_string_literal(tx))
+                    elif tk != TOK_COMMENT and str_run:
+                        collector._check_hardcoded_path("".join(str_run), run_line)
+                        str_run.clear()
+                if str_run:
+                    collector._check_hardcoded_path("".join(str_run), run_line)
             ftype = format_clang_type(api, collector.tu, ch)
             if "(unnamed " in ftype or "(anonymous " in ftype:
                 sub = next((c for c in api.children(ch) if c.kind in (CK_STRUCT_DECL, CK_UNION_DECL)), None)
                 if sub is None and anon_records:
                     sub = list(anon_records.values())[-1]
                 if sub is not None:
+                    consumed_anons.add(sub.data[0])
                     added = _flatten_anon_fields(api, collector.tu, sub, fname, full_name, sl, in_record, collector.stored_props)
                     non_static_fields += added
                     all_const_fields = False
@@ -227,6 +249,14 @@ def extract_record(collector: Any, cur: CXCursor, in_anon_ns: bool, in_record: b
             for r in acq:
                 if r not in acquired_res:
                     acquired_res.append(r)
+
+    # Flatten unnamed inline anonymous struct/union members (C11/C++ `union { int a; float b; };`).
+    for key, anon_sub in anon_records.items():
+        if key not in consumed_anons:
+            added = _flatten_anon_fields(api, collector.tu, anon_sub, "", full_name, sl, in_record, collector.stored_props)
+            non_static_fields += added
+            if added > 0:
+                all_const_fields = False
 
     unmanaged = [r for r in acquired_res if not (CLOSERS_BY_LABEL.get(r, set()) & class_closers)]
     if unmanaged and not has_cleanup:

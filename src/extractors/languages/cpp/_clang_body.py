@@ -14,6 +14,7 @@ from _clang_ffi import (
     CK_COMPOUND_ASSIGN_OP,
     CK_COMPOUND_STMT,
     CK_CONTINUE_STMT,
+    CK_CXX_BASE_SPECIFIER,
     CK_CXX_CATCH_STMT,
     CK_CXX_DEFAULT_ARG_EXPR,
     CK_CXX_FOR_RANGE_STMT,
@@ -23,6 +24,7 @@ from _clang_ffi import (
     CK_DECL_REF_EXPR,
     CK_DECL_STMT,
     CK_DO_STMT,
+    CK_FIELD_DECL,
     CK_FOR_STMT,
     CK_FUNCTION_DECL,
     CK_FUNCTION_TEMPLATE,
@@ -46,11 +48,14 @@ from _clang_ffi import (
     CK_SWITCH_STMT,
     CK_TRANSLATION_UNIT,
     CK_UNARY_OPERATOR,
+    CK_UNEXPOSED_DECL,
     CK_UNEXPOSED_EXPR,
     CK_UNION_DECL,
     CK_VAR_DECL,
     CK_WHILE_STMT,
+    CXTYPE_LVALUEREF,
     CXTYPE_POINTER,
+    CXTYPE_RVALUEREF,
     TOK_COMMENT,
     TOK_KEYWORD,
     TOK_LITERAL,
@@ -92,7 +97,8 @@ RMW_ATOMIC_METHODS = frozenset({
     "fetch_add", "fetch_sub", "fetch_or", "fetch_and", "fetch_xor",
     "exchange", "compare_exchange_weak", "compare_exchange_strong",
 })
-ELEMENT_ACCESS_OPERATORS = frozenset({"operator[]", "operator*", "operator->"})
+CONTAINER_INDEX_OPERATORS = frozenset({"operator[]"})
+PTR_DEREF_OPERATORS = frozenset({"operator*", "operator->"})
 SERIALIZER_CALLS = frozenset({
     "memcpy", "memmove", "memcmp", "setBytes", "write", "pwrite", "fwrite",
     "send", "sendto", "to_json", "serialize", "bit_cast",
@@ -137,7 +143,7 @@ def _extract_call_details(
     target_owner: str | None = None
     if ref.kind != 0:
         in_sys = api.is_in_system_header(ref)
-        target_usr = api.cursor_usr(ref)
+        target_usr = api.scoped_usr(ref)
         target_file, _, _, _ = api.expansion_loc(api.lib.clang_getCursorLocation(ref))
         target_owner, target_name = qualified_parent_chain(api, ref)
 
@@ -309,7 +315,7 @@ class _BodyWalker:
 
         if leaf in RESOURCE_SPECS:
             sl, _ = self.api.cursor_range_lines(node)
-            if sl not in self.flows["smart_wrapped_lines"]:
+            if sl not in self.flows["transferred_open_lines"] and not any(s <= sl <= e for s, e in self.flows["smart_wrapped_spans"]):
                 self.resource_opens.append((leaf, sl, assign_var, in_ret, lhs_mem))
 
         if leaf in ("newFunctionWithName", "newFunction"):
@@ -331,8 +337,9 @@ class _BodyWalker:
         ref_m = self.api.lib.clang_getCursorReferenced(node)
         is_mut_op = leaf in MUT_OPERATORS
         is_rmw = leaf in RMW_ATOMIC_METHODS or is_mut_op
-        is_elem_access = leaf in ELEMENT_ACCESS_OPERATORS
-        if is_elem_access:
+        is_container_idx = leaf in CONTAINER_INDEX_OPERATORS
+        is_ptr_deref = leaf in PTR_DEREF_OPERATORS
+        if is_container_idx or is_ptr_deref:
             method_mutates = False
         elif ref_m.kind == CK_CXX_METHOD:
             method_mutates = not bool(self.api.lib.clang_CXXMethod_isConst(ref_m))
@@ -340,7 +347,10 @@ class _BodyWalker:
             method_mutates = leaf in MUT_METHODS_FALLBACK
         kids = self.api.children(node)
         for idx_k, ch in enumerate(kids):
-            if idx_k == 0 and is_elem_access:
+            if is_ptr_deref:
+                # Dereferencing a smart pointer/iterator (`*(h.uptr) = v`, `h.uptr->x = v`) reads the pointer field itself.
+                ctx = "read"
+            elif idx_k == 0 and is_container_idx:
                 ctx = write_ctx
             elif idx_k == 0 and (is_rmw or method_mutates):
                 ctx = "rmw" if is_rmw else "assign"
@@ -358,6 +368,28 @@ class _BodyWalker:
                     self.type_refs.add(clean.split("::")[-1])
         for ch in self.api.children(node):
             self._record_serialized_arg_types(ch)
+
+    def _record_structured_binding_fields(self, cur: CXCursor) -> None:
+        """Record all fields (including inherited base-class fields) of a record unpacked by C++17/20 structured bindings."""
+        ty = self.api.lib.clang_getCanonicalType(self.api.lib.clang_getCursorType(cur))
+        if ty.kind in (CXTYPE_LVALUEREF, CXTYPE_RVALUEREF):
+            ty = self.api.lib.clang_getCanonicalType(self.api.lib.clang_getPointeeType(ty))
+        visited: set[int] = set()
+
+        def walk_record(decl: CXCursor) -> None:
+            if decl.kind not in (CK_STRUCT_DECL, CK_CLASS_DECL) or decl.data[0] in visited:
+                return
+            visited.add(decl.data[0])
+            for fch in self.api.children(decl):
+                if fch.kind == CK_FIELD_DECL:
+                    fnm = self.api.cursor_spelling(fch)
+                    if fnm:
+                        self.member_refs.add(fnm)
+                elif fch.kind == CK_CXX_BASE_SPECIFIER:
+                    bdecl = self.api.lib.clang_getTypeDeclaration(self.api.lib.clang_getCanonicalType(self.api.lib.clang_getCursorType(fch)))
+                    walk_record(bdecl)
+
+        walk_record(self.api.lib.clang_getTypeDeclaration(ty))
 
     def _handle_decl_stmt(self, node: CXCursor, next_nest: int, next_loop: int) -> None:
         dkids = self.api.children(node)
@@ -379,7 +411,7 @@ class _BodyWalker:
                             if SHADER_IDENT_RE.match(sv):
                                 self.shader_refs.append({"fromFn": self.fn_name, "shaderFn": sv, "line": dsl, "inLoop": next_loop > 0})
                 for tx in dtexts:
-                    if tx in RESOURCE_SPECS and dsl not in self.flows["smart_wrapped_lines"]:
+                    if tx in RESOURCE_SPECS and dsl not in self.flows["transferred_open_lines"] and not any(s <= dsl <= e for s, e in self.flows["smart_wrapped_spans"]):
                         self.resource_opens.append((tx, dsl, vname, False, False))
         for ch in dkids:
             self.walk(ch, node, next_nest, next_loop, False, False, None, "read")
@@ -387,7 +419,7 @@ class _BodyWalker:
     def _handle_decl_ref(self, node: CXCursor, next_loop: int, write_ctx: str, in_callee: bool) -> None:
         ref = self.api.lib.clang_getCursorReferenced(node)
         if ref.kind == CK_VAR_DECL:
-            r_usr = self.api.cursor_usr(ref)
+            r_usr = self.api.scoped_usr(ref)
             sl, _ = self.api.cursor_range_lines(node)
             modes = ("read", "write") if write_ctx == "rmw" else (("write",) if write_ctx == "assign" else ("read",))
             if r_usr and r_usr in self.flows["local_static_usrs"]:
@@ -407,7 +439,7 @@ class _BodyWalker:
             self.raw_calls.append({
                 "fromFn": self.fn_name, "fromOwner": self.owner_type, "callKind": "member" if t_owner else "free",
                 "callee": t_name or leaf, "leaf": leaf, "receiver": "", "receiverType": "",
-                "targetUsr": self.api.cursor_usr(ref), "targetFile": "", "targetOwner": t_owner, "targetName": t_name,
+                "targetUsr": self.api.scoped_usr(ref), "targetFile": "", "targetOwner": t_owner, "targetName": t_name,
                 "inSystemHeader": False, "argCount": 0, "line": sl, "inLoop": next_loop > 0, "isAsync": False, "effects": [], "isRef": True,
             })
             if t_owner and leaf:
@@ -443,14 +475,22 @@ class _BodyWalker:
             sc = detect_silent_catch(self.api, self.tu, node, self.swallow_spans)
             if sc is not None:
                 self.silent_excepts.append(sc)
+        elif k == CK_UNEXPOSED_DECL:
+            csp = self.api.cursor_spelling(node)
+            if csp.startswith("[") and csp.endswith("]"):
+                self._record_structured_binding_fields(node)
         elif k in (CK_STRING_LITERAL, CK_OBJC_STRING_LITERAL) and not self.is_test:
             sl, _ = self.api.cursor_range_lines(node)
-            for tk, tx, *_ in self.api.tokenize_range(self.tu, self.api.lib.clang_getCursorExtent(node)):
-                if tk == TOK_LITERAL and is_string_literal_token(tx):
-                    m = PERSONAL_PATH_RE.search(decode_c_string_literal(tx))
-                    if m and f"{sl}:{m.group(0)}" not in self.seen_paths:
-                        self.seen_paths.add(f"{sl}:{m.group(0)}")
-                        self.hardcoded_paths.append({"line": sl, "sample": m.group(0)[:80]})
+            parts = [
+                decode_c_string_literal(tx)
+                for tk, tx, *_ in self.api.tokenize_range(self.tu, self.api.lib.clang_getCursorExtent(node))
+                if tk == TOK_LITERAL and is_string_literal_token(tx)
+            ]
+            if parts:
+                m = PERSONAL_PATH_RE.search("".join(parts))
+                if m and f"{sl}:{m.group(0)}" not in self.seen_paths:
+                    self.seen_paths.add(f"{sl}:{m.group(0)}")
+                    self.hardcoded_paths.append({"line": sl, "sample": m.group(0)[:80]})
         elif k == CK_DECL_STMT:
             self._handle_decl_stmt(node, next_nest, next_loop)
             return
@@ -561,8 +601,9 @@ def analyze_function_body(
     const_strings: dict[str, str],
     dead_lines: set[int],
     raw_includes: list[dict[str, Any]],
+    ctor_inits: list[tuple[str, CXCursor]] | None = None,
 ) -> dict[str, Any]:
-    """Analyze a function/method CompoundStmt strictly via libclang AST + clang_tokenize."""
+    """Analyze a function/method CompoundStmt (plus constructor member initializers) via libclang AST + clang_tokenize."""
     bsl, bel = api.cursor_range_lines(body_cur)
     body_toks = api.tokenize_range(tu, api.lib.clang_getCursorExtent(body_cur))
     body_line_first: dict[int, list[str]] = {}
@@ -581,8 +622,14 @@ def analyze_function_body(
         if pn and pn not in param_idx:
             param_idx[pn] = i
 
-    flows = prescan_body_flows(api, tu, body_cur, param_idx, const_strings, is_metal)
+    init_exprs = [e for _, e in (ctor_inits or ())]
+    flows = prescan_body_flows(api, tu, body_cur, param_idx, const_strings, is_metal, extra_roots=init_exprs)
+    for mode, init_expr in ctor_inits or ():
+        if mode == "smart_mem":
+            flows["smart_wrapped_spans"].append(api.cursor_range_lines(init_expr))
     walker = _BodyWalker(api, tu, fn_name, owner_type, is_test_file, swallow_spans, const_strings, param_idx, flows)
+    for mode, init_expr in ctor_inits or ():
+        walker.walk(init_expr, None, 0, 0, mode == "base", mode == "mem", None, "read")
     walker.walk(body_cur, None, 0, 0, False, False, None, "read")
 
     unclosed: list[dict[str, Any]] = []

@@ -12,8 +12,8 @@ _METAL_STDLIB_HEADER = """#pragma once
 #define kernel __attribute__((annotate("tectum:metal:kernel")))
 #define vertex __attribute__((annotate("tectum:metal:vertex")))
 #define fragment __attribute__((annotate("tectum:metal:fragment")))
-#define mesh __attribute__((annotate("tectum:metal:mesh")))
-#define object __attribute__((annotate("tectum:metal:object")))
+#define __tectum_metal_mesh __attribute__((annotate("tectum:metal:mesh")))
+#define __tectum_metal_object __attribute__((annotate("tectum:metal:object")))
 #define device
 #define constant
 #define thread
@@ -21,8 +21,6 @@ _METAL_STDLIB_HEADER = """#pragma once
 #define threadgroup_imageblock
 #define ray_data
 #define object_data
-#define visible
-#define stitchable
 #define coherent(x)
 using int8_t = signed char;
 using int16_t = short;

@@ -26,6 +26,7 @@ from _clang_ffi import (
     CK_INCLUSION_DIRECTIVE,
     CK_LINKAGE_SPEC,
     CK_MACRO_DEFINITION,
+    CK_MEMBER_REF,
     CK_MEMBER_REF_EXPR,
     CK_MODULE_IMPORT,
     CK_NAMESPACE,
@@ -41,6 +42,7 @@ from _clang_ffi import (
     CK_STRUCT_DECL,
     CK_TYPE_ALIAS_DECL,
     CK_TYPE_ALIAS_TEMPLATE,
+    CK_TYPE_REF,
     CK_TYPEDEF_DECL,
     CK_UNION_DECL,
     CK_VAR_DECL,
@@ -51,7 +53,7 @@ from _clang_ffi import (
     CXCursor,
     LibClangAPI,
 )
-from _clang_hygiene import member_ref_name, qualified_parent_chain
+from _clang_hygiene import SMART_PTR_TYPES, member_ref_name, qualified_parent_chain
 from _clang_strip import PERSONAL_PATH_RE, decode_c_string_literal, is_string_literal_token
 from _clang_types import (
     access_from_cx,
@@ -69,7 +71,7 @@ NUM_SUFFIX_RE = re.compile(r"\b(0[xXbB][0-9a-fA-F']+|\d[\d']*(?:\.[\d']*)?(?:[eE
 NUM_VAL_RE = re.compile(r"^[+-]?(?:0[xXbB][0-9a-fA-F']+|[\d']+(?:\.[\d']+)?(?:[eE][+-]?\d+)?[uUlLfF]*|true|false)$")
 TEST_PATH_RE = re.compile(
     r"(?:^|/)(?:__tests__|tests|test|__mocks__|__fixtures__)/|(?:^|/)test_|"
-    r"(?:_tests?|\.test|Tests?)\.(?:cpp|cc|cxx|mm|m)$"
+    r"(?:_tests?|\.test|Tests?)\.(?:c|cpp|cc|cxx|mm|m)$"
 )
 HEADER_EXTS = (".h", ".hpp", ".hh", ".hxx", ".inl", ".ipp", ".metalh")
 
@@ -195,6 +197,8 @@ class DeclCollector:
         self.serializer_scopes: list[str] = []
         self.const_strings: dict[str, str] = {}
         self.seen_shader_names: set[str] = set()
+        self.seen_paths: set[tuple[int, str]] = set()
+        self.seen_state_ids: set[str] = set()
 
         for hs in raw_meta.get("hostNameShaders", ()):
             self._register_shader(hs["name"], hs["stage"], hs["line"])
@@ -220,14 +224,21 @@ class DeclCollector:
             "asname": "", "names": [], "aliases": [], "level": 0, "typeOnly": False, "local": False, "line": line,
         })
 
-    def _add_constant(self, name: str, raw_val: str, line: int, is_str: bool, is_pub: bool) -> None:
-        val = decode_c_string_literal(raw_val) if is_str else raw_val.strip()
+    def _check_hardcoded_path(self, val: str, line: int) -> None:
+        if self.is_test:
+            return
+        m = PERSONAL_PATH_RE.search(val)
+        if m:
+            sample = m.group(0)[:80]
+            if (line, sample) not in self.seen_paths:
+                self.seen_paths.add((line, sample))
+                self.hardcoded_paths.append({"line": line, "sample": sample})
+
+    def _add_constant(self, name: str, raw_val: str, line: int, is_str: bool, is_pub: bool, already_decoded: bool = False) -> None:
+        val = raw_val if (is_str and already_decoded) else (decode_c_string_literal(raw_val) if is_str else raw_val.strip())
         if is_str:
             self.const_strings[name] = val
-            if not self.is_test:
-                m = PERSONAL_PATH_RE.search(val)
-                if m:
-                    self.hardcoded_paths.append({"line": line, "sample": m.group(0)[:80]})
+            self._check_hardcoded_path(val, line)
         if not CONST_NAME_RE.match(name):
             return
         norm = normalize_const_val(val, is_str)
@@ -304,8 +315,8 @@ class DeclCollector:
         sl, _ = self.api.cursor_range_lines(cur)
         rhs_toks = toks[1:]
         is_pub = (not self.is_metal) or is_header_rel(self.rel_path)
-        if len(rhs_toks) == 1 and rhs_toks[0][0] == TOK_LITERAL and is_string_literal_token(rhs_toks[0][1]):
-            self._add_constant(name, rhs_toks[0][1], sl, True, is_pub)
+        if rhs_toks and all(t[0] == TOK_LITERAL and is_string_literal_token(t[1]) for t in rhs_toks):
+            self._add_constant(name, "".join(decode_c_string_literal(t[1]) for t in rhs_toks), sl, True, is_pub, already_decoded=True)
         else:
             rhs = " ".join(t[1] for t in rhs_toks).strip()
             if NUM_VAL_RE.match(rhs):
@@ -387,7 +398,7 @@ class DeclCollector:
                     self.raw_calls.append({
                         "fromFn": "<module>", "fromOwner": None, "callKind": "member" if t_owner else "free",
                         "callee": t_name or leaf, "leaf": leaf, "receiver": "", "receiverType": "",
-                        "targetUsr": self.api.cursor_usr(ref), "targetFile": "", "targetOwner": t_owner, "targetName": t_name,
+                        "targetUsr": self.api.scoped_usr(ref), "targetFile": "", "targetOwner": t_owner, "targetName": t_name,
                         "inSystemHeader": False, "argCount": 0, "line": sl, "inLoop": False, "isAsync": False, "effects": [], "isRef": True,
                     })
                     if t_owner and leaf:
@@ -419,36 +430,75 @@ class DeclCollector:
                 self.extern_states.add(name)
             return
         self._collect_var_init_refs(cur)
+        # Scan all file-scope variable initializers (const char*, std::string, concatenated literals) for personal paths.
+        if not self.is_test:
+            str_run: list[str] = []
+            run_line = sl
+            for tk, tx, tln, *_ in self.api.tokenize_range(self.tu, self.api.lib.clang_getCursorExtent(cur)):
+                if tk == TOK_LITERAL and is_string_literal_token(tx):
+                    if not str_run:
+                        run_line = tln
+                    str_run.append(decode_c_string_literal(tx))
+                elif tk != TOK_COMMENT and str_run:
+                    self._check_hardcoded_path("".join(str_run), run_line)
+                    str_run.clear()
+            if str_run:
+                self._check_hardcoded_path("".join(str_run), run_line)
         if is_const:
+            rhs_toks: list[str] = []
             if "=" in toks:
                 rhs_toks = toks[toks.index("=") + 1:]
                 if rhs_toks and rhs_toks[-1] == ";":
                     rhs_toks = rhs_toks[:-1]
+            elif name in toks:
+                after = toks[toks.index(name) + 1:]
+                if after and after[-1] == ";":
+                    after = after[:-1]
+                if len(after) >= 3 and after[0] == "{" and after[-1] == "}":
+                    rhs_toks = after[1:-1]
+                elif len(after) >= 2 and after[0] == "(":
+                    # libclang omits the outer `)` for paren-init VarDecls (`T k(func(1));`); strip trailing `)` only if balanced.
+                    rhs_toks = after[1:-1] if (after[-1] == ")" and after.count("(") == after.count(")")) else after[1:]
+            if rhs_toks:
                 is_pub = not in_anon_ns and ((not self.is_metal) or is_header_rel(self.rel_path))
-                if len(rhs_toks) == 1 and is_string_literal_token(rhs_toks[0]):
-                    self._add_constant(name, rhs_toks[0], sl, True, is_pub)
-                elif rhs_toks:
+                if all(is_string_literal_token(t) for t in rhs_toks):
+                    self._add_constant(name, "".join(decode_c_string_literal(t) for t in rhs_toks), sl, True, is_pub, already_decoded=True)
+                else:
                     self._add_constant(name, " ".join(rhs_toks), sl, False, is_pub)
             return
         if self.is_metal:
             return
-        sem_owner, _ = qualified_parent_chain(self.api, cur)
+        sem_owner, qual_var = qualified_parent_chain(self.api, cur)
         eff_owner = owner_type or sem_owner
         is_def = bool(self.api.lib.clang_isCursorDefinition(cur))
         if not (is_def or eff_owner is None):
             return
         short_name = f"{eff_owner.split('::')[-1]}::{name}" if eff_owner else name
+        state_id = f"{self.rel_path}:{short_name}"
+        if state_id in self.seen_state_ids:
+            # Disambiguate same-file states sharing a leaf across namespaces (`ns1::S::c` vs `ns2::S::c` or `::g` vs `inner::g`).
+            full_label = f"{eff_owner}::{name}" if eff_owner else (qual_var or short_name)
+            short_name = full_label if f"{self.rel_path}:{full_label}" not in self.seen_state_ids else f"{full_label}@L{sl}"
+            state_id = f"{self.rel_path}:{short_name}"
+        self.seen_state_ids.add(state_id)
+        # Header-defined `static`/anon-ns vars are included into consumer TUs and must stay cross-file readable; only source-TU internal vars are file-private.
+        is_internal = (not is_header_rel(self.rel_path)) and (
+            in_anon_ns or (eff_owner is None and sc == SC_STATIC) or self.api.is_internal_linkage(cur)
+        )
         self.stored_props.append({
             "name": name, "mut": "var", "type": ty_str, "optional": "optional<" in ty_str,
             "ownerType": eff_owner, "ownerLine": sl if eff_owner else None,
             "static": sc == SC_STATIC or eff_owner is not None or "thread_local" in toks[:6],
             "fileScope": eff_owner is None, "inLocalType": False, "untypedDictField": False, "line": sl,
         })
-        self.local_states.append({
-            "id": f"{self.rel_path}:{short_name}", "name": short_name, "usr": self.api.cursor_usr(cur),
+        st_rec: dict[str, Any] = {
+            "id": state_id, "name": short_name, "usr": self.api.scoped_usr(cur),
             "file": self.rel_path, "line": sl, "kind": classify_state_kind(name, ty_str),
             "type": ty_str, "readers": [], "writers": [],
-        })
+        }
+        if is_internal:
+            st_rec["internal"] = True
+        self.local_states.append(st_rec)
 
     def handle_function(
         self,
@@ -466,11 +516,14 @@ class DeclCollector:
         owner = enclosing_owner or sem_owner
         is_method = owner is not None or cur.kind in (CK_CXX_METHOD, CK_CXX_CONSTRUCTOR, CK_CXX_DESTRUCTOR, CK_CXX_CONVERSION, CK_OBJC_INSTANCE_METHOD_DECL, CK_OBJC_CLASS_METHOD_DECL)
         fn_key_name = f"{owner}.{name}" if owner else qual_full
-        usr = self.api.cursor_usr(cur)
+        usr = self.api.scoped_usr(cur)
 
         params: list[tuple[str, str]] = []
         bool_false_params: list[dict[str, Any]] = []
         body_cur: CXCursor | None = None
+        ctor_inits: list[tuple[str, CXCursor]] = []
+        pending_init_mode = "base"
+        is_ctor = cur.kind == CK_CXX_CONSTRUCTOR
         for ch in self.api.children(cur):
             if ch.kind == CK_PARM_DECL:
                 pname = self.api.cursor_spelling(ch)
@@ -483,6 +536,17 @@ class DeclCollector:
                         bool_false_params.append({"name": pname, "posIndex": pidx})
             elif ch.kind == CK_COMPOUND_STMT:
                 body_cur = ch
+            elif is_ctor and body_cur is None:
+                if ch.kind == CK_MEMBER_REF:
+                    fref = self.api.lib.clang_getCursorReferenced(ch)
+                    fty = self.api.cursor_type_str(fref)
+                    fcanon = self.api.cursor_canonical_type_str(fref)
+                    pending_init_mode = "smart_mem" if any(sp in fty or sp in fcanon for sp in SMART_PTR_TYPES) else "mem"
+                elif ch.kind == CK_TYPE_REF:
+                    pending_init_mode = "base"
+                elif 100 <= ch.kind < 200:
+                    ctor_inits.append((pending_init_mode, ch))
+                    pending_init_mode = "base"
 
         ret_ty = "" if cur.kind in (CK_CXX_CONSTRUCTOR, CK_CXX_DESTRUCTOR) else re.sub(r"\s+([*&]+)", r"\1", self.api.cursor_result_type_str(cur).strip())
         if not ret_ty and cur.kind not in (CK_CXX_CONSTRUCTOR, CK_CXX_DESTRUCTOR):
@@ -516,11 +580,13 @@ class DeclCollector:
                 self.fn_sigs[name] = self.fn_sigs[fn_key_name]
         if body_cur is None:
             self.declared_symbols.add(fn_key_name)
-            self.declared_symbols.add(name)
+            if is_method or fn_key_name == name:
+                self.declared_symbols.add(name)
             return [], []
 
         self.defined_symbols.add(fn_key_name)
-        self.defined_symbols.add(name)
+        if is_method or fn_key_name == name:
+            self.defined_symbols.add(name)
         if not owner and qual_full != name:
             self.fn_qual_names[f"{name}@{sl}"] = qual_full
         if usr:
@@ -532,6 +598,7 @@ class DeclCollector:
         body = analyze_function_body(
             self.api, self.tu, body_cur, fn_key_name, owner, params,
             self.is_test, self.is_metal, self.swallow_spans, self.const_strings, self.dead_lines, self.raw_includes,
+            ctor_inits=ctor_inits or None,
         )
         self.raw_calls.extend(body["rawCalls"])
         self.shader_refs.extend(body["shaderRefs"])
@@ -550,7 +617,7 @@ class DeclCollector:
         for ls in body["localStatics"]:
             scoped = f"{fn_key_name}::{ls['name']}"
             self.stored_props.append({"name": ls["name"], "mut": "var", "type": ls["type"], "optional": "optional<" in ls["type"], "ownerType": None, "ownerLine": None, "static": True, "fileScope": True, "inLocalType": False, "untypedDictField": False, "line": ls["line"]})
-            self.local_states.append({"id": f"{self.rel_path}:{scoped}", "name": scoped, "usr": ls["usr"], "file": self.rel_path, "line": ls["line"], "kind": classify_state_kind(ls["name"], ls["type"]), "type": ls["type"], "readers": [], "writers": []})
+            self.local_states.append({"id": f"{self.rel_path}:{scoped}", "name": scoped, "usr": ls["usr"], "internal": True, "file": self.rel_path, "line": ls["line"], "kind": classify_state_kind(ls["name"], ls["type"]), "type": ls["type"], "readers": [], "writers": []})
             self.state_refs.append({"fn": fn_key_name, "name": scoped, "usr": ls["usr"], "line": ls["line"], "mode": "write"})
 
         fn_kind = "constructor" if cur.kind == CK_CXX_CONSTRUCTOR else ("destructor" if cur.kind == CK_CXX_DESTRUCTOR else ("method" if is_method else "function"))

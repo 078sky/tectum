@@ -37,7 +37,7 @@ const BRIDGE_SCRIPT =
   BRIDGE_CANDIDATES[0]!;
 
 const BRIDGE_HASH = computeBridgeDirHash(BRIDGE_SCRIPT);
-const CPP_CACHE_DIR = ".tectum/.cache/cpp_ast_v3";
+const CPP_CACHE_DIR = ".tectum/.cache/cpp_ast_v4";
 const CPP_BATCH_CHUNK = 500;
 
 let cachedPyBin: string | null = null;
@@ -102,11 +102,12 @@ function toParsedFile(relPath: string, raw: Record<string, unknown>): ClangParse
   const modPkg = moduleAndPackageCpp(relPath);
   const explicitMod = typeof raw.explicitModule === "string" ? raw.explicitModule : null;
   const rawStates = Array.isArray(raw.localStates) ? (raw.localStates as ClangStateNode[]) : [];
-  const stateUsrs: Record<string, string> = {};
+  const stateMeta: { readonly usr: string; readonly internal: boolean }[] = [];
   const cleanStates = rawStates.map((st) => {
-    if (st.usr) stateUsrs[st.name] = st.usr;
+    stateMeta.push({ usr: st.usr ?? "", internal: Boolean(st.internal) });
     const copy = { ...st };
     delete (copy as { usr?: string }).usr;
+    delete (copy as { internal?: boolean }).internal;
     return copy;
   });
 
@@ -153,7 +154,8 @@ function toParsedFile(relPath: string, raw: Record<string, unknown>): ClangParse
     fileStringLiterals: (raw.fileStringLiterals as ClangParsedFile["fileStringLiterals"]) ?? [],
     definedShaders: (raw.definedShaders as ClangParsedFile["definedShaders"]) ?? [],
     stateRefs: (raw.stateRefs as ClangParsedFile["stateRefs"]) ?? [],
-    stateUsrs,
+    stateMeta,
+    includedHeaders: Array.isArray(raw.includedHeaders) ? (raw.includedHeaders as string[]) : [],
     externStates: (raw.externStates as ClangParsedFile["externStates"]) ?? [],
     declaredSymbols: (raw.declaredSymbols as ClangParsedFile["declaredSymbols"]) ?? [],
     definedSymbols: (raw.definedSymbols as ClangParsedFile["definedSymbols"]) ?? [],
@@ -165,13 +167,32 @@ function toParsedFile(relPath: string, raw: Record<string, unknown>): ClangParse
 interface CachedCppEntry {
   readonly hash: string;
   readonly parsed: ClangParsedFile;
+  readonly depHeaders?: Readonly<Record<string, string>>;
 }
 
-function computeEnvHash(repoRoot: string, relFiles: readonly string[], configFiles: readonly string[]): string {
+function computeEnvHash(
+  repoRoot: string,
+  relFiles: readonly string[],
+  configFiles: readonly string[],
+  includeDirsAbs: readonly string[],
+  commonDefines: readonly string[],
+): string {
   const h = crypto.createHash("sha256");
   h.update(BRIDGE_HASH);
   h.update("\0");
   h.update(getClangVersion());
+  h.update("\0sdk:");
+  h.update(process.env.SDKROOT ?? "");
+  h.update("\0lib:");
+  h.update(process.env.TECTUM_LIBCLANG ?? "");
+  for (const dir of includeDirsAbs) {
+    h.update("\0inc:");
+    h.update(dir);
+  }
+  for (const def of commonDefines) {
+    h.update("\0def:");
+    h.update(def);
+  }
   for (const cf of configFiles) {
     h.update("\0cfg:");
     h.update(cf);
@@ -186,6 +207,42 @@ function computeEnvHash(repoRoot: string, relFiles: readonly string[], configFil
     h.update(hashFileBytesSha256(path.join(repoRoot, rel)) ?? "");
   }
   return h.digest("hex").slice(0, 16);
+}
+
+/** Verify transitive repo headers outside `scan_roots` have not changed since this TU was cached. */
+function depHeadersMatch(depHeaders: Readonly<Record<string, string>> | undefined, memo: Map<string, string | null>): boolean {
+  if (!depHeaders) return true;
+  for (const [hdrAbs, prevHash] of Object.entries(depHeaders)) {
+    let cur = memo.get(hdrAbs);
+    if (cur === undefined) {
+      cur = hashFileBytesSha256(hdrAbs);
+      memo.set(hdrAbs, cur);
+    }
+    if (cur !== prevHash) return false;
+  }
+  return true;
+}
+
+function snapshotExternalDepHeaders(
+  parsed: ClangParsedFile,
+  scannedAbsHeaders: ReadonlySet<string>,
+  memo: Map<string, string | null>,
+): Record<string, string> | undefined {
+  const out: Record<string, string> = {};
+  let count = 0;
+  for (const hdrAbs of parsed.includedHeaders) {
+    if (scannedAbsHeaders.has(hdrAbs)) continue;
+    let cur = memo.get(hdrAbs);
+    if (cur === undefined) {
+      cur = hashFileBytesSha256(hdrAbs);
+      memo.set(hdrAbs, cur);
+    }
+    if (cur) {
+      out[hdrAbs] = cur;
+      count += 1;
+    }
+  }
+  return count > 0 ? out : undefined;
 }
 
 function extractCppBatch(
@@ -205,7 +262,9 @@ function extractCppBatch(
   const useCache = Boolean(opts?.useCache);
   const targetStripLayers = keepStripped ? strippedLayersForContract(contract) : null;
 
-  const envHash = useCache ? computeEnvHash(resolvedRoot, safeRelFiles, compileCtx.configFiles) : "";
+  const envHash = useCache
+    ? computeEnvHash(resolvedRoot, safeRelFiles, compileCtx.configFiles, compileCtx.includeDirsAbs, compileCtx.commonDefines)
+    : "";
   const prevCache = useCache
     ? loadShardedFileCache<CachedCppEntry>(
         resolvedRoot,
@@ -217,6 +276,13 @@ function extractCppBatch(
 
   const nextCache = new Map<string, CachedCppEntry>();
   const fileHashes = new Map<string, string>();
+  const depHashMemo = new Map<string, string | null>();
+  const scannedAbsHeaders = new Set<string>(
+    safeRelFiles.filter(isHeaderExt).map((r) => {
+      const p = path.join(resolvedRoot, r);
+      try { return fs.realpathSync(p); } catch { /* allow-swallow fallback to lexical path */ return p; }
+    }),
+  );
   const parsedByRel = new Map<string, ClangParsedFile>();
   const toParse: string[] = [];
 
@@ -226,7 +292,7 @@ function extractCppBatch(
       if (fh) {
         fileHashes.set(rel, fh);
         const hit = prevCache.get(rel);
-        if (hit && hit.hash === fh) {
+        if (hit && hit.hash === fh && depHeadersMatch(hit.depHeaders, depHashMemo)) {
           parsedByRel.set(rel, hit.parsed);
           nextCache.set(rel, hit);
           continue;
@@ -265,7 +331,8 @@ function extractCppBatch(
       if (useCache && fh) {
         const cleanInfo: FileInfo = { ...parsed.info };
         delete (cleanInfo as { stripped?: string }).stripped;
-        nextCache.set(rel, { hash: fh, parsed: { ...parsed, info: cleanInfo } });
+        const depHeaders = snapshotExternalDepHeaders(parsed, scannedAbsHeaders, depHashMemo);
+        nextCache.set(rel, { hash: fh, parsed: { ...parsed, info: cleanInfo }, ...(depHeaders ? { depHeaders } : {}) });
         dirtyShards.add(shardForRel(rel));
       }
     }

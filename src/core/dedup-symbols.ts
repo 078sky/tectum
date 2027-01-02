@@ -137,13 +137,22 @@ export function detectDuplicateFunctionNames(
     const layer = info.layer ?? "UNASSIGNED";
     const seenInFile = new Set<string>();
     const isCppLang = info.language === "cpp" || info.language === "objcpp";
-    const qualByLine = isCppLang
-      ? new Map(info.publicDecls.filter((d) => d.kind === "function").map((d) => [d.line, d.name]))
-      : null;
+    // Queue qualified names per (line, leaf) so same-line functions sharing a leaf across namespaces keep exact order.
+    const qualQueues = isCppLang ? new Map<string, string[]>() : null;
+    if (qualQueues) {
+      for (const d of info.publicDecls) {
+        if (d.kind !== "function") continue;
+        const col = d.name.lastIndexOf("::");
+        const leaf = col >= 0 ? d.name.slice(col + 2) : d.name;
+        const qk = `${d.line}\0${leaf}`;
+        (qualQueues.get(qk) ?? qualQueues.set(qk, []).get(qk)!).push(d.name);
+      }
+    }
     for (const fn of info.functions) {
       if (!fn.topLevel || fn.access !== "public" || fn.owner !== null) continue;
       if (!fn.name || fn.name === "main" || fn.name === "default" || (fn.name.startsWith("__") && fn.name.endsWith("__"))) continue;
-      const effName = qualByLine?.get(fn.line) ?? fn.name;
+      const q = qualQueues?.get(`${fn.line}\0${fn.name}`);
+      const effName = q && q.length > 0 ? q.shift()! : fn.name;
       if (allowed.has(fn.name) || allowed.has(effName) || seenInFile.has(effName)) continue;
       seenInFile.add(effName);
       const gk = `${info.language}\0${effName}`;

@@ -69,6 +69,11 @@ CK_COMPOUND_ASSIGN_OP = 115
 CK_CONDITIONAL_OPERATOR = 116
 CK_CSTYLE_CAST_EXPR = 117
 CK_INIT_LIST_EXPR = 119
+CK_CXX_STATIC_CAST_EXPR = 124
+CK_CXX_DYNAMIC_CAST_EXPR = 125
+CK_CXX_REINTERPRET_CAST_EXPR = 126
+CK_CXX_CONST_CAST_EXPR = 127
+CK_CXX_FUNCTIONAL_CAST_EXPR = 128
 CK_CXX_BOOL_LITERAL = 130
 CK_CXX_THIS_EXPR = 132
 CK_CXX_NEW_EXPR = 134
@@ -105,8 +110,16 @@ CK_TYPE_ALIAS_TEMPLATE = 601
 CK_CONCEPT_DECL = 604
 CK_TRANSLATION_UNIT = 350
 
-# Official LLVM CXTypeKind values needed for pointer/array access semantics.
+# Official LLVM CXTypeKind values needed for pointer/array/reference access semantics.
 CXTYPE_POINTER = 101
+CXTYPE_LVALUEREF = 103
+CXTYPE_RVALUEREF = 104
+
+# Official LLVM CXLinkageKind values for distinguishing TU-private internal linkage from external linkage.
+LINKAGE_NO_LINKAGE = 1
+LINKAGE_INTERNAL = 2
+LINKAGE_UNIQUE_EXTERNAL = 3
+LINKAGE_EXTERNAL = 4
 
 # CXTokenKind
 TOK_PUNCT = 0
@@ -172,6 +185,7 @@ class CXToken(ctypes.Structure):
 
 
 VISITOR_CB = ctypes.CFUNCTYPE(ctypes.c_int, CXCursor, CXCursor, ctypes.py_object)
+INCLUSION_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.POINTER(CXSourceLocation), ctypes.c_uint, ctypes.py_object)
 
 
 def find_libclang_path() -> str | None:
@@ -240,6 +254,7 @@ def _bind_symbols(lib: ctypes.CDLL) -> None:
         ("clang_getTypeSpelling", [CXType], CXString),
         ("clang_getCanonicalType", [CXType], CXType),
         ("clang_getPointeeType", [CXType], CXType),
+        ("clang_getTypeDeclaration", [CXType], CXCursor),
         ("clang_isConstQualifiedType", [CXType], c_u),
         ("clang_getCursorResultType", [CXCursor], CXType),
         ("clang_getCursorReferenced", [CXCursor], CXCursor),
@@ -260,6 +275,7 @@ def _bind_symbols(lib: ctypes.CDLL) -> None:
         ("clang_Location_isFromMainFile", [CXSourceLocation], c_i),
         ("clang_Location_isInSystemHeader", [CXSourceLocation], c_i),
         ("clang_getIncludedFile", [CXCursor], c_vp),
+        ("clang_getInclusions", [c_vp, INCLUSION_CB, ctypes.py_object], None),
         ("clang_getNumDiagnostics", [c_vp], c_u),
         ("clang_getDiagnostic", [c_vp, c_u], c_vp),
         ("clang_disposeDiagnostic", [c_vp], None),
@@ -301,6 +317,8 @@ def _bind_symbols(lib: ctypes.CDLL) -> None:
         ("clang_CXXMethod_isDeleted", [CXCursor], c_u),
         ("clang_Cursor_isAnonymousRecordDecl", [CXCursor], c_u),
         ("clang_Cursor_getBinaryOpcode", [CXCursor], c_i),
+        ("clang_getCursorUnaryOperatorKind", [CXCursor], c_i),
+        ("clang_getUnaryOperatorKindSpelling", [c_i], CXString),
     ]:
         fn = getattr(lib, opt_name, None)
         if fn is not None:
@@ -317,6 +335,7 @@ class LibClangAPI:
         self.version = self.cx_str(lib.clang_getClangVersion())
         self.has_is_deleted = hasattr(lib, "clang_CXXMethod_isDeleted")
         self.has_anon_record = hasattr(lib, "clang_Cursor_isAnonymousRecordDecl")
+        self.has_unary_op_kind = hasattr(lib, "clang_getCursorUnaryOperatorKind") and hasattr(lib, "clang_getUnaryOperatorKindSpelling")
         self._realpath_cache: dict[str, str] = {}
 
     def realpath_cached(self, p: str) -> str:
@@ -389,8 +408,47 @@ class LibClangAPI:
     def cursor_usr(self, cur: CXCursor) -> str:
         return self.cx_str(self.lib.clang_getCursorUSR(cur))
 
+    def is_internal_linkage(self, cur: CXCursor) -> bool:
+        """Return True iff cursor has TU-local linkage (no linkage, internal static, or anon-namespace)."""
+        return int(self.lib.clang_getCursorLinkage(cur)) in (LINKAGE_NO_LINKAGE, LINKAGE_INTERNAL, LINKAGE_UNIQUE_EXTERNAL)
+
+    def scoped_usr(self, cur: CXCursor, fallback_file: str = "") -> str:
+        """Return USR disambiguated by canonical file path for TU-local symbols (avoids basename collisions)."""
+        usr = self.cursor_usr(cur)
+        if not usr:
+            return ""
+        if self.is_internal_linkage(cur):
+            fname, _, _, _ = self.expansion_loc(self.lib.clang_getCursorLocation(cur))
+            scope = (self.realpath_cached(fname) if fname else "") or fallback_file
+            return f"tu:{scope}:{usr}"
+        return usr
+
+    def included_repo_headers(self, tu: ctypes.c_void_p, main_abs: str, repo_root_real: str) -> list[str]:
+        """Collect all non-system transitive headers inside repo_root_real for accurate incremental cache invalidation."""
+        if not repo_root_real or not hasattr(self.lib, "clang_getInclusions"):
+            return []
+        prefix = repo_root_real.rstrip(os.sep) + os.sep
+        found: set[str] = set()
+        lib = self.lib
+
+        def _inc_cb(included_file: ctypes.c_void_p, _stack: Any, include_len: int, _data: Any) -> None:
+            if include_len == 0 or not included_file:
+                return
+            fname = self.cx_str(lib.clang_getFileName(included_file))
+            if not fname:
+                return
+            rp = self.realpath_cached(fname)
+            if rp and rp != main_abs and rp.startswith(prefix):
+                found.add(rp)
+
+        lib.clang_getInclusions(tu, INCLUSION_CB(_inc_cb), None)
+        return sorted(found)
+
     def cursor_type_str(self, cur: CXCursor) -> str:
         return self.cx_str(self.lib.clang_getTypeSpelling(self.lib.clang_getCursorType(cur)))
+
+    def cursor_canonical_type_str(self, cur: CXCursor) -> str:
+        return self.cx_str(self.lib.clang_getTypeSpelling(self.lib.clang_getCanonicalType(self.lib.clang_getCursorType(cur))))
 
     def cursor_result_type_str(self, cur: CXCursor) -> str:
         return self.cx_str(self.lib.clang_getTypeSpelling(self.lib.clang_getCursorResultType(cur)))

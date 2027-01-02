@@ -117,3 +117,17 @@ jobs:
         run: npm run build
       - name: Node 20 CLI smoke test
         run: node dist/src/cli.js --version && node dist/src/cli.js check --no-cache
+
+  verify-macos:
+    name: Build, Dogfood Gate & Tests (macOS Apple Clang)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+      - name: Install dependencies
+        run: npm ci
+      - name: Full verification suite (Apple Clang libclang + Metal/ObjC++)
+        run: npm run check

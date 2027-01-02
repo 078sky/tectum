@@ -46,6 +46,8 @@ export interface BatchExtractionResult {
   readonly doors: DoorNode[];
   readonly callEdges: CallEdge[];
   readonly states: StateNode[];
+  /** Optional repo-local files outside `scan_roots` (e.g. included C/C++ headers) whose content affects extraction output. */
+  readonly externalDeps?: readonly string[];
 }
 
 export interface LanguageExtractor {

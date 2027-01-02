@@ -93,7 +93,15 @@ function defaultContractForLanguages(
     const colocatedGlobs = [
       ...(hasPy ? ["**/tests/**", "**/test/**", "**/test_*.py", "**/*_test.py"] : []),
       ...(hasTs ? ["**/tests/**", "**/test/**", "**/__tests__/**", "**/*.test.*", "**/*.spec.*", "**/*-test.*"] : []),
-      ...(hasCpp ? ["**/tests/**", "**/test/**", "**/test_*.cpp", "**/test_*.mm", "**/*_test.cpp", "**/*_test.mm", "**/*Test.cpp", "**/*Tests.mm"] : []),
+      ...(hasCpp
+        ? [
+            "**/tests/**", "**/test/**",
+            "**/test_*.c", "**/test_*.cpp", "**/test_*.cc", "**/test_*.cxx", "**/test_*.mm", "**/test_*.m",
+            "**/*_test.c", "**/*_test.cpp", "**/*_test.cc", "**/*_test.cxx", "**/*_test.mm", "**/*_test.m",
+            "**/*_tests.c", "**/*_tests.cpp", "**/*_tests.cc", "**/*_tests.mm",
+            "**/*.test.c", "**/*.test.cpp", "**/*.test.mm", "**/*Test.c", "**/*Test.cpp", "**/*Tests.cpp", "**/*Test.mm", "**/*Tests.mm",
+          ]
+        : []),
     ];
     const testLayer: JsonObject = {
       id: "L_Tests",

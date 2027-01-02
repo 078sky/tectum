@@ -9,7 +9,7 @@ import type { JsonObject } from "./ir.ts";
 export const DEFAULT_SCAN_ROOTS: readonly string[] = ["src"];
 export const DEFAULT_SCAN_EXTENSIONS: readonly string[] = [".ts", ".tsx", ".py"];
 export const CPP_DEFAULT_SCAN_EXTENSIONS: readonly string[] = [
-  ".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx", ".h", ".inl", ".ipp", ".ixx", ".cppm", ".ccm", ".mm", ".m", ".metal", ".metalh",
+  ".c", ".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx", ".h", ".inl", ".ipp", ".ixx", ".cppm", ".ccm", ".mm", ".m", ".metal", ".metalh",
 ];
 export const CANON_LANG_ALIASES: Readonly<Record<string, string>> = {
   ts: "typescript", tsx: "typescript", js: "typescript", jsx: "typescript", javascript: "typescript", typescript: "typescript",

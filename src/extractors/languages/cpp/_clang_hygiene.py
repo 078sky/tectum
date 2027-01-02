@@ -9,12 +9,21 @@ from typing import Any
 from _clang_ffi import (
     CK_CALL_EXPR,
     CK_CLASS_DECL,
+    CK_CLASS_TEMPLATE,
     CK_COMPOUND_STMT,
     CK_CONDITIONAL_OPERATOR,
+    CK_CSTYLE_CAST_EXPR,
+    CK_CXX_CONST_CAST_EXPR,
+    CK_CXX_CONSTRUCTOR,
+    CK_CXX_DYNAMIC_CAST_EXPR,
     CK_CXX_FOR_RANGE_STMT,
+    CK_CXX_FUNCTIONAL_CAST_EXPR,
+    CK_CXX_REINTERPRET_CAST_EXPR,
+    CK_CXX_STATIC_CAST_EXPR,
     CK_CXX_THIS_EXPR,
     CK_DECL_REF_EXPR,
     CK_FIELD_DECL,
+    CK_INIT_LIST_EXPR,
     CK_LAMBDA_EXPR,
     CK_MEMBER_REF_EXPR,
     CK_NAMESPACE,
@@ -25,10 +34,12 @@ from _clang_ffi import (
     CK_OBJC_MESSAGE_EXPR,
     CK_OBJC_SELF_EXPR,
     CK_OBJC_STRING_LITERAL,
+    CK_PAREN_EXPR,
     CK_PARM_DECL,
     CK_RETURN_STMT,
     CK_STRING_LITERAL,
     CK_STRUCT_DECL,
+    CK_UNEXPOSED_EXPR,
     CK_UNION_DECL,
     CK_VAR_DECL,
     SC_STATIC,
@@ -84,6 +95,16 @@ MUT_METHODS_FALLBACK = frozenset({
 MUT_OPERATORS = frozenset({"operator++", "operator--", "operator=", "operator+=", "operator-=", "operator*=", "operator/=", "operator%=", "operator&=", "operator|=", "operator^=", "operator<<=", "operator>>="})
 ASYNC_NAMES = frozenset({"dispatch_async", "addCompletedHandler", "completionHandler"})
 SMART_PTR_TYPES = ("unique_ptr", "shared_ptr", "scoped_refptr", "CFAutoRelease")
+TRANSFER_CALL_NAMES = frozenset({
+    "move", "reset", "emplace_back", "push_back", "emplace", "insert",
+    "adopt", "take", "transfer", "attach", "setObject", "addObject",
+    "make_unique", "make_shared", "unique_ptr", "shared_ptr", "scoped_refptr", "CFAutoRelease",
+})
+_CAST_WRAP_KINDS = frozenset({
+    CK_RETURN_STMT, CK_UNEXPOSED_EXPR, CK_PAREN_EXPR, CK_CSTYLE_CAST_EXPR, CK_INIT_LIST_EXPR,
+    CK_CXX_STATIC_CAST_EXPR, CK_CXX_DYNAMIC_CAST_EXPR, CK_CXX_REINTERPRET_CAST_EXPR,
+    CK_CXX_CONST_CAST_EXPR, CK_CXX_FUNCTIONAL_CAST_EXPR,
+})
 FSTREAM_RE = re.compile(r"\b(?:basic_)?fstream\b")
 IFSTREAM_RE = re.compile(r"\b(?:basic_)?ifstream\b")
 OFSTREAM_RE = re.compile(r"\b(?:basic_)?ofstream\b")
@@ -251,8 +272,20 @@ def binary_op_token(api: LibClangAPI, tu: ctypes.c_void_p, cur: CXCursor) -> str
 
 
 def unary_op_is_mut(api: LibClangAPI, tu: ctypes.c_void_p, cur: CXCursor) -> bool:
-    for k, tx, *_ in api.tokenize_range(tu, api.lib.clang_getCursorExtent(cur)):
-        if k != TOK_COMMENT and tx in ("++", "--"):
+    """Return True iff the UnaryOperator itself is `++` or `--` (macro-safe via libclang AST opcode when available)."""
+    if api.has_unary_op_kind:
+        op = api.cx_str(api.lib.clang_getUnaryOperatorKindSpelling(api.lib.clang_getCursorUnaryOperatorKind(cur)))
+        if op:
+            return op in ("++", "--")
+    cur_rng = api.lib.clang_getCursorExtent(cur)
+    kids = api.children(cur)
+    if not kids:
+        return any(k != TOK_COMMENT and tx in ("++", "--") for k, tx, *_ in api.tokenize_range(tu, cur_rng))
+    child_rng = api.lib.clang_getCursorExtent(kids[0])
+    _, _, _, c_so = api.spelling_loc(api.lib.clang_getRangeStart(child_rng))
+    _, _, _, c_eo = api.spelling_loc(api.lib.clang_getRangeEnd(child_rng))
+    for k, tx, _sl, _el, so, eo in api.tokenize_range(tu, cur_rng):
+        if k != TOK_COMMENT and tx in ("++", "--") and (eo <= c_so or so >= c_eo):
             return True
     return False
 
@@ -461,6 +494,46 @@ def is_lhs_member_assign(api: LibClangAPI, cur: CXCursor) -> bool:
     return any(is_lhs_member_assign(api, ch) for ch in api.children(cur))
 
 
+def _is_ownership_transfer_call(api: LibClangAPI, call_cur: CXCursor) -> bool:
+    """Return True only for explicit ownership transfers (std::move, container insertion, smart-ptr/RAII constructors)."""
+    sp = api.cursor_spelling(call_cur)
+    if not sp or sp in RESOURCE_SPECS:
+        return False
+    if sp in TRANSFER_CALL_NAMES:
+        return True
+    # Only treat uppercase calls as RAII/wrapper constructors when Clang resolves them to a constructor or record type (never PascalCase functions like `ReadHeader(f)`).
+    ref = api.lib.clang_getCursorReferenced(call_cur)
+    return ref.kind in (CK_CXX_CONSTRUCTOR, CK_CLASS_DECL, CK_STRUCT_DECL, CK_CLASS_TEMPLATE)
+
+
+def _collect_transferred_return(api: LibClangAPI, node: CXCursor, out: set[str], out_open_lines: set[int]) -> None:
+    """Collect variables and inline resource opens directly transferred by `return` or transfer calls (avoiding FNs like `fgetc(f)` or `ReadHeader(f)`)."""
+    k = node.kind
+    if k == CK_DECL_REF_EXPR:
+        nm = api.cursor_spelling(node)
+        if nm:
+            out.add(nm)
+        return
+    if k in _CAST_WRAP_KINDS:
+        for ch in api.children(node):
+            _collect_transferred_return(api, ch, out, out_open_lines)
+        return
+    if k == CK_CONDITIONAL_OPERATOR:
+        for ch in api.children(node)[1:]:
+            _collect_transferred_return(api, ch, out, out_open_lines)
+        return
+    if k == CK_CALL_EXPR:
+        sp = api.cursor_spelling(node)
+        if sp in RESOURCE_SPECS:
+            sl, _ = api.cursor_range_lines(node)
+            out_open_lines.add(sl)
+        elif _is_ownership_transfer_call(api, node):
+            nargs = api.lib.clang_Cursor_getNumArguments(node)
+            args = [api.lib.clang_Cursor_getArgument(node, i) for i in range(nargs)] if nargs > 0 else api.children(node)[1:]
+            for a in args:
+                _collect_transferred_return(api, a, out, out_open_lines)
+
+
 def prescan_body_flows(
     api: LibClangAPI,
     tu: ctypes.c_void_p,
@@ -468,6 +541,7 @@ def prescan_body_flows(
     param_idx_by_name: dict[str, int],
     const_strings: dict[str, str],
     is_metal: bool,
+    extra_roots: list[CXCursor] | None = None,
 ) -> dict[str, Any]:
     local_statics: list[dict[str, Any]] = []
     local_static_usrs: set[str] = set()
@@ -475,7 +549,8 @@ def prescan_body_flows(
     local_lambda_loaders: dict[str, int] = {}
     returned_vars: set[str] = set()
     passed_out_vars: set[str] = set()
-    smart_wrapped_lines: set[int] = set()
+    transferred_open_lines: set[int] = set()
+    smart_wrapped_spans: list[tuple[int, int]] = []
 
     def walk(node: CXCursor) -> None:
         k = node.kind
@@ -492,15 +567,16 @@ def prescan_body_flows(
         elif k == CK_VAR_DECL:
             vname = api.cursor_spelling(node)
             vtype = api.cursor_type_str(node)
-            vsl, _ = api.cursor_range_lines(node)
-            if any(sp in vtype for sp in SMART_PTR_TYPES):
-                smart_wrapped_lines.add(vsl)
+            vcanon = api.cursor_canonical_type_str(node)
+            vsl, vel = api.cursor_range_lines(node)
+            if any(sp in vtype or sp in vcanon for sp in SMART_PTR_TYPES):
+                smart_wrapped_spans.append((vsl, vel))
             toks = [tx for tk, tx, *_ in api.tokenize_range(tu, api.lib.clang_getCursorExtent(node)) if tk != TOK_COMMENT]
             prefix = toks[:toks.index(vname)] if vname in toks else toks[:6]
             is_static = api.lib.clang_Cursor_getStorageClass(node) == SC_STATIC or "static" in prefix or "thread_local" in prefix
             is_const = bool(api.lib.clang_isConstQualifiedType(api.lib.clang_getCursorType(node))) or "constexpr" in prefix or "consteval" in prefix
             if is_static and not is_const and not is_metal and vname and not vname.startswith("__"):
-                usr = api.cursor_usr(node)
+                usr = api.scoped_usr(node)
                 if usr:
                     local_static_usrs.add(usr)
                 local_statics.append({"name": vname, "type": vtype, "line": vsl, "usr": usr})
@@ -521,15 +597,17 @@ def prescan_body_flows(
                         if pidx != -1:
                             param_idx_by_name[vname] = pidx
         elif k == CK_RETURN_STMT:
-            collect_var_refs(api, node, returned_vars)
-        elif k == CK_CALL_EXPR and api.cursor_spelling(node) not in RESOURCE_SPECS:
+            _collect_transferred_return(api, node, returned_vars, transferred_open_lines)
+        elif k == CK_CALL_EXPR and _is_ownership_transfer_call(api, node):
             nargs = api.lib.clang_Cursor_getNumArguments(node)
             for ai in range(max(0, nargs)):
-                collect_var_refs(api, api.lib.clang_Cursor_getArgument(node, ai), passed_out_vars)
+                _collect_transferred_return(api, api.lib.clang_Cursor_getArgument(node, ai), passed_out_vars, transferred_open_lines)
         for ch in api.children(node):
             if ch.kind not in (CK_STRUCT_DECL, CK_CLASS_DECL, CK_UNION_DECL):
                 walk(ch)
 
+    for root in extra_roots or ():
+        walk(root)
     walk(body_cur)
     return {
         "local_statics": local_statics,
@@ -538,5 +616,6 @@ def prescan_body_flows(
         "local_lambda_loaders": local_lambda_loaders,
         "returned_vars": returned_vars,
         "passed_out_vars": passed_out_vars,
-        "smart_wrapped_lines": smart_wrapped_lines,
+        "transferred_open_lines": transferred_open_lines,
+        "smart_wrapped_spans": smart_wrapped_spans,
     }

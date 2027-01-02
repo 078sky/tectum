@@ -37,26 +37,84 @@ function tokenizeShellFlags(cmd: string): string[] {
   return out;
 }
 
-function cleanClangFlags(rawArgs: readonly string[], entryFile: string, entryDir: string): string[] {
+const ALLOW_PAIR_PATH_FLAGS = new Set(["-I", "-isystem", "-iquote", "-F", "-iframework", "-isysroot", "--sysroot"]);
+const ALLOW_PAIR_REPO_INC_FLAGS = new Set(["-include", "-imacros"]);
+const ALLOW_PAIR_VAL_FLAGS = new Set(["-D", "-U", "-x", "-target", "-arch"]);
+const SKIP_PAIR_FLAGS = new Set([
+  "-Xclang", "-Xpreprocessor", "-Xanalyzer", "-mllvm",
+  "-o", "-MF", "-MT", "-MQ", "-MJ", "-index-store-path",
+  "-serialize-diagnostics", "-dependency-file", "-resource-dir",
+]);
+const ALLOW_EXACT_FLAGS = new Set([
+  "-fobjc-arc", "-fno-objc-arc", "-fobjc-exceptions", "-fobjc-weak",
+  "-fexceptions", "-fno-exceptions", "-frtti", "-fno-rtti",
+  "-fblocks", "-fcoroutines", "-fms-extensions", "-fms-compatibility",
+  "-pthread", "-nostdinc", "-nostdinc++", "-m32", "-m64",
+]);
+const ALLOW_MACHINE_FLAG_RE = /^-m(?:arch|cpu|tune|avx|sse|fma|neon|sve|simd|macosx-version-min|ios-version-min|iphoneos-version-min)/;
+
+/**
+ * Filter raw compile_commands.json arguments through an explicit allowlist of AST-relevant Clang flags.
+ * Skips unallowlisted 2-token driver wrappers (`-Xclang <arg>`, `-o <out>`, etc.) so their arguments cannot
+ * poison subsequent flags, rejects response files (`@rsp`) and `-Werror`, and resolves relative paths against `entryDir`.
+ */
+function cleanClangFlags(rawArgs: readonly string[], entryDir: string, repoReal: string): string[] {
   const out: string[] = [];
-  let skipNext = false;
+  const resolveDir = (raw: string): string => (path.isAbsolute(raw) ? raw : path.resolve(entryDir, raw));
+  const isInsideRepo = (absPath: string): boolean => {
+    try {
+      const rel = path.relative(repoReal, realpathClosest(absPath)).replaceAll("\\", "/");
+      return rel !== ".." && !rel.startsWith("../") && !path.isAbsolute(rel);
+    } catch {
+      // allow-swallow unreadable path rejected by repo-boundary check
+      return false;
+    }
+  };
   for (let i = 1; i < rawArgs.length; i++) {
     const tok = rawArgs[i]!;
-    if (skipNext) { skipNext = false; continue; }
-    if (tok === "-o" || tok === "-MF" || tok === "-MT" || tok === "-MQ" || tok === "-MJ" || tok === "-index-store-path") { skipNext = true; continue; }
-    if (tok === "-c" || tok === "-MD" || tok === "-MMD" || tok === "-MP" || tok === entryFile) continue;
-    if (tok.startsWith("-fsanitize") || tok.startsWith("-O") || tok.startsWith("-g")) continue;
-    if ((tok === "-I" || tok === "-isystem" || tok === "-iquote" || tok === "-F") && rawArgs[i + 1]) {
-      const rawDir = rawArgs[++i]!;
-      out.push(tok, path.isAbsolute(rawDir) ? rawDir : path.resolve(entryDir, rawDir));
+    if (!tok.startsWith("-")) continue;
+    if (SKIP_PAIR_FLAGS.has(tok)) { i += 1; continue; }
+    if (ALLOW_PAIR_PATH_FLAGS.has(tok) && rawArgs[i + 1]) {
+      out.push(tok, resolveDir(rawArgs[++i]!));
       continue;
     }
-    if (tok.startsWith("-I") && tok.length > 2) {
-      const rawDir = tok.slice(2);
-      out.push("-I", path.isAbsolute(rawDir) ? rawDir : path.resolve(entryDir, rawDir));
+    if (ALLOW_PAIR_REPO_INC_FLAGS.has(tok) && rawArgs[i + 1]) {
+      const absInc = resolveDir(rawArgs[++i]!);
+      if (isInsideRepo(absInc)) out.push(tok, absInc);
       continue;
     }
-    out.push(tok);
+    if (ALLOW_PAIR_VAL_FLAGS.has(tok) && rawArgs[i + 1]) {
+      out.push(tok, rawArgs[++i]!);
+      continue;
+    }
+    if (tok.startsWith("-I") && tok.length > 2) { out.push("-I", resolveDir(tok.slice(2))); continue; }
+    if (tok.startsWith("-isystem") && tok.length > 8) { out.push("-isystem", resolveDir(tok.slice(8))); continue; }
+    if (tok.startsWith("-iquote") && tok.length > 7) { out.push("-iquote", resolveDir(tok.slice(7))); continue; }
+    if (tok.startsWith("-F") && tok.length > 2) { out.push("-F", resolveDir(tok.slice(2))); continue; }
+    if (tok.startsWith("-iframework") && tok.length > 11) { out.push("-iframework", resolveDir(tok.slice(11))); continue; }
+    if (tok.startsWith("-isysroot") && tok.length > 9) { out.push("-isysroot", resolveDir(tok.slice(9))); continue; }
+    if (tok.startsWith("--sysroot=") && tok.length > 10) { out.push(`--sysroot=${resolveDir(tok.slice(10))}`); continue; }
+    if (tok.startsWith("-include") && tok.length > 8 && !tok.startsWith("-include-")) {
+      const absInc = resolveDir(tok.slice(8));
+      if (isInsideRepo(absInc)) out.push("-include", absInc);
+      continue;
+    }
+    if (tok.startsWith("-imacros") && tok.length > 8) {
+      const absInc = resolveDir(tok.slice(8));
+      if (isInsideRepo(absInc)) out.push("-imacros", absInc);
+      continue;
+    }
+    if (tok.startsWith("-x") && tok.length > 2) { out.push("-x", tok.slice(2)); continue; }
+    if ((tok.startsWith("-D") || tok.startsWith("-U")) && tok.length > 2) { out.push(tok); continue; }
+    if (
+      tok.startsWith("-std=") ||
+      tok.startsWith("-stdlib=") ||
+      tok.startsWith("--target=") ||
+      ALLOW_EXACT_FLAGS.has(tok) ||
+      ALLOW_MACHINE_FLAG_RE.test(tok)
+    ) {
+      out.push(tok);
+    }
   }
   return out;
 }
@@ -70,7 +128,8 @@ export function collectCompileDbContext(repoRoot: string, scanRoots: readonly st
   const dirsRel = new Set<string>(["", "include", "src", "Sources", "shaders", "metal"]);
   const dirsAbs = new Set<string>([repoReal]);
   const compileArgsByFile: Record<string, string[]> = {};
-  const defineVals = new Map<string, Set<string>>();
+  const defineStats = new Map<string, { readonly vals: Set<string>; count: number }>();
+  let prodEntryCount = 0;
   const configFiles: string[] = [];
 
   const addDir = (baseDir: string, rawDir: string): void => {
@@ -123,23 +182,42 @@ export function collectCompileDbContext(repoRoot: string, scanRoots: readonly st
           ? entry.arguments.filter((x): x is string => typeof x === "string")
           : typeof entry.command === "string" ? tokenizeShellFlags(entry.command) : [];
         const entryFile = typeof entry.file === "string" ? entry.file : "";
+        let isProdEntry = false;
         if (entryFile && rawArgs.length > 1) {
           const absF = path.isAbsolute(entryFile) ? entryFile : path.resolve(dir, entryFile);
-          compileArgsByFile[absF] = cleanClangFlags(rawArgs, entryFile, dir);
+          compileArgsByFile[absF] = cleanClangFlags(rawArgs, dir, repoReal);
+          const relEntry = path.relative(repoReal, realpathClosest(absF)).replaceAll("\\", "/");
+          isProdEntry = relEntry !== ".." && !relEntry.startsWith("../") && !isTestFilePath(relEntry);
+          if (isProdEntry) prodEntryCount += 1;
         }
+        // Track effective per-TU macro state in CLI order so later `-D` overrides and `-U` undefines win.
+        const entryDefs = new Map<string, string | null>();
+        const setDef = (flag: string): void => {
+          if (!isProdEntry) return;
+          const body = flag.slice(2);
+          const dk = body.split("=")[0] ?? body;
+          if (dk) entryDefs.set(dk, flag);
+        };
+        const unsetDef = (name: string): void => {
+          if (isProdEntry && name) entryDefs.set(name, null);
+        };
         for (let i = 0; i < rawArgs.length; i++) {
           const a = rawArgs[i]!;
+          if (SKIP_PAIR_FLAGS.has(a)) { i += 1; continue; }
           if ((a === "-I" || a === "-isystem" || a === "-iquote" || a === "-F") && rawArgs[i + 1]) addDir(dir, rawArgs[++i]!);
           else if (a.startsWith("-I") && a.length > 2) addDir(dir, a.slice(2));
           else if (a.startsWith("-isystem") && a.length > 8) addDir(dir, a.slice(8));
-          else if (a === "-D" && rawArgs[i + 1]) {
-            const def = rawArgs[++i]!;
-            const dk = def.split("=")[0] ?? def;
-            (defineVals.get(dk) ?? defineVals.set(dk, new Set()).get(dk)!).add(`-D${def}`);
-          } else if (a.startsWith("-D") && a.length > 2) {
-            const dk = a.slice(2).split("=")[0] ?? a.slice(2);
-            (defineVals.get(dk) ?? defineVals.set(dk, new Set()).get(dk)!).add(a);
-          }
+          else if (a.startsWith("-iquote") && a.length > 7) addDir(dir, a.slice(7));
+          else if (a === "-D" && rawArgs[i + 1]) setDef(`-D${rawArgs[++i]!}`);
+          else if (a.startsWith("-D") && a.length > 2) setDef(a);
+          else if (a === "-U" && rawArgs[i + 1]) unsetDef(rawArgs[++i]!);
+          else if (a.startsWith("-U") && a.length > 2) unsetDef(a.slice(2));
+        }
+        for (const [dk, flag] of entryDefs) {
+          if (!flag) continue;
+          const rec = defineStats.get(dk) ?? defineStats.set(dk, { vals: new Set(), count: 0 }).get(dk)!;
+          rec.vals.add(flag);
+          rec.count += 1;
         }
       }
     } catch {
@@ -180,8 +258,11 @@ export function collectCompileDbContext(repoRoot: string, scanRoots: readonly st
     if (fs.existsSync(cand)) dirsAbs.add(cand);
   }
   const commonDefines: string[] = [];
-  for (const vals of defineVals.values()) {
-    if (vals.size === 1) commonDefines.push([...vals][0]!);
+  if (prodEntryCount > 0) {
+    for (const rec of defineStats.values()) {
+      // Only promote macros shared identically across every production TU so test/single-TU defines never leak.
+      if (rec.vals.size === 1 && rec.count === prodEntryCount) commonDefines.push([...rec.vals][0]!);
+    }
   }
   return {
     includeDirsAbs: [...dirsAbs].sort(cmpStr),
@@ -247,13 +328,22 @@ export function resolveIncludeTarget(
 
 export function detectPrivateHeaderImport(srcRel: string, dstRel: string, line: number): PrivateImportFact | null {
   if (isTestFilePath(srcRel)) return null;
+  const normSrc = srcRel.replaceAll("\\", "/");
   const normDst = dstRel.replaceAll("\\", "/");
   const base = path.posix.basename(normDst);
-  const segs = normDst.split("/");
+  // Only companion `include/` <-> `src/`/`Sources/` trees map to the same package owner; `app/` vs `lib/` or `src/` remain separate.
+  const stripCompanionRoot = (p: string): string => p.replace(/^(?:src|include|sources|Sources)\//, "");
+  const srcNorm = stripCompanionRoot(normSrc);
+  const dstNorm = stripCompanionRoot(normDst);
+  const segs = dstNorm.split("/");
   const privIdx = segs.findIndex((s) => s === "detail" || s === "internal" || s === "_internal");
-  if (privIdx > 0 && !srcRel.startsWith(`${segs.slice(0, privIdx).join("/")}/`)) return { line, module: dstRel, name: base };
-  if (privIdx === 0 && !srcRel.startsWith(`${segs[0]!}/`)) return { line, module: dstRel, name: base };
-  if (/(?:_internal|_private)\.[^.]+$/i.test(base) && path.posix.dirname(srcRel) !== path.posix.dirname(normDst)) {
+  if (privIdx > 0 && !srcNorm.startsWith(`${segs.slice(0, privIdx).join("/")}/`)) return { line, module: dstRel, name: base };
+  if (privIdx === 0 && !srcNorm.startsWith(`${segs[0]!}/`)) return { line, module: dstRel, name: base };
+  const normDir = (p: string): string => {
+    const d = path.posix.dirname(p);
+    return d === "." ? "" : d;
+  };
+  if (/(?:_internal|_private)\.[^.]+$/i.test(base) && normDir(srcNorm) !== normDir(dstNorm)) {
     return { line, module: dstRel, name: base };
   }
   return null;

@@ -5,7 +5,7 @@ import path from "node:path";
 export type CppDialect = "cpp" | "objcpp" | "metal";
 
 const CPP_HEADER_EXTENSIONS = [".h", ".hpp", ".hh", ".hxx", ".inl", ".ipp", ".metalh"] as const;
-const CPP_IMPL_EXTENSIONS = [".cpp", ".cc", ".cxx", ".mm", ".m"] as const;
+const CPP_IMPL_EXTENSIONS = [".c", ".cpp", ".cc", ".cxx", ".mm", ".m"] as const;
 const CPP_MODULE_EXTENSIONS = [".ixx", ".cppm", ".ccm"] as const;
 const CPP_METAL_EXTENSIONS = [".metal"] as const;
 

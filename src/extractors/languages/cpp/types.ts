@@ -73,6 +73,7 @@ interface ClangFileStringLiteral {
 
 export interface ClangStateNode extends StateNode {
   readonly usr?: string;
+  readonly internal?: boolean;
 }
 
 export interface ClangParsedFile {
@@ -88,7 +89,8 @@ export interface ClangParsedFile {
   readonly fileStringLiterals: readonly ClangFileStringLiteral[];
   readonly definedShaders: readonly ClangDefinedShader[];
   readonly stateRefs: readonly RawStateRef[];
-  readonly stateUsrs: Readonly<Record<string, string>>;
+  readonly stateMeta: readonly { readonly usr: string; readonly internal: boolean }[];
+  readonly includedHeaders: readonly string[];
   readonly externStates: readonly string[];
   readonly declaredSymbols: readonly string[];
   readonly definedSymbols: readonly string[];

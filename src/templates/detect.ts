@@ -29,7 +29,7 @@ const TS_ONLY_EXTS = new Set([".ts", ".tsx", ".mts", ".cts"]);
 const JS_ONLY_EXTS = new Set([".js", ".jsx", ".mjs", ".cjs"]);
 export const TS_JS_ALL_EXTS = new Set([...TS_ONLY_EXTS, ...JS_ONLY_EXTS]);
 export const PY_EXTS = new Set([".py"]);
-export const CPP_ALL_EXTS = new Set([".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx", ".h", ".inl", ".ipp", ".ixx", ".cppm", ".ccm", ".mm", ".m", ".metal", ".metalh"]);
+export const CPP_ALL_EXTS = new Set([".c", ".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx", ".h", ".inl", ".ipp", ".ixx", ".cppm", ".ccm", ".mm", ".m", ".metal", ".metalh"]);
 const SKIP_BUILD_DIR_RE = /^(?:build|cmake-build)[-_]/i;
 
 function dirHasExt(
@@ -275,7 +275,7 @@ export function detectCppScanExtensions(repoRoot: string, scanRoots: readonly st
     withCompanionHeaders.add(".hpp");
     withCompanionHeaders.add(".h");
   }
-  if (withCompanionHeaders.has(".mm") || withCompanionHeaders.has(".m") || withCompanionHeaders.has(".metal")) {
+  if (withCompanionHeaders.has(".c") || withCompanionHeaders.has(".mm") || withCompanionHeaders.has(".m") || withCompanionHeaders.has(".metal")) {
     withCompanionHeaders.add(".h");
   }
   if (withCompanionHeaders.has(".metal")) {
