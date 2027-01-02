@@ -434,7 +434,7 @@ export function readTectumVersion(): string {
       // allow-swallow probe next candidate path
     }
   }
-  return "0.1.2";
+  return "0.2.0";
 }
 
 function stripNonCommentStrings(src: string): string {
