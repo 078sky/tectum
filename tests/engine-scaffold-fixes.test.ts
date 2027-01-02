@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { gunzipSync, gzipSync } from "node:zlib";
 
 import { loadContract } from "../src/core/contract.ts";
 import { emptyFileInfo, type GraphIR, type JsonObject, type Violation } from "../src/core/ir.ts";
@@ -138,8 +139,8 @@ test("graph cache: corrupted wrong-schema graph_ir.json cache with matching fing
     // Warm valid cache first
     const warm = buildRepoGraph(tmp, contract, { useCache: true });
     assert.equal(Object.keys(warm.files).length, 1);
-    const cachePath = path.join(tmp, ".tectum/.cache/graph_ir.json");
-    const validRaw = JSON.parse(fs.readFileSync(cachePath, "utf-8")) as { version: number; fingerprint: string };
+    const cachePath = path.join(tmp, ".tectum/.cache/graph_ir.json.gz");
+    const validRaw = JSON.parse(gunzipSync(fs.readFileSync(cachePath)).toString("utf-8")) as { version: number; fingerprint: string };
 
     const corruptGraphs: unknown[] = [
       {},
@@ -178,7 +179,7 @@ test("graph cache: corrupted wrong-schema graph_ir.json cache with matching fing
     for (const badGraph of corruptGraphs) {
       fs.writeFileSync(
         cachePath,
-        JSON.stringify({ version: validRaw.version, fingerprint: validRaw.fingerprint, graph: badGraph }),
+        gzipSync(Buffer.from(JSON.stringify({ version: validRaw.version, fingerprint: validRaw.fingerprint, graph: badGraph }), "utf-8")),
       );
       const res = evaluateContract(tmp, contract, { useCache: true });
       assert.equal(res.ok, true, `failed to recover from ${JSON.stringify(badGraph)}: ${JSON.stringify(res.violations)}`);
@@ -195,7 +196,7 @@ test("graph cache: corrupted wrong-schema graph_ir.json cache with matching fing
     ]) {
       fs.writeFileSync(
         cachePath,
-        JSON.stringify({ version: validRaw.version, fingerprint: validRaw.fingerprint, graph: { schemaVersion: 2, files: {} } }),
+        gzipSync(Buffer.from(JSON.stringify({ version: validRaw.version, fingerprint: validRaw.fingerprint, graph: { schemaVersion: 2, files: {} } }), "utf-8")),
       );
       const cp = runCliProc(cmdArgs);
       assert.equal(cp.status, 0, `${cmdArgs.join(" ")} failed: ${cp.stderr}`);

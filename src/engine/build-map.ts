@@ -29,7 +29,7 @@ import type {
   JsonObject,
   StateNode,
 } from "../core/ir.ts";
-import { hashFileBytesSha256, type LanguageExtractor } from "../extractors/protocol.ts";
+import { hashFileBytesSha256, type LanguageExtractor, readCachedJsonFile, writeGzipJsonAtomic } from "../extractors/protocol.ts";
 import { extractorByExtension, extractorsForContract } from "../extractors/registry.ts";
 import { isValidCachedGraph } from "./cache-schema.ts";
 
@@ -295,16 +295,17 @@ function mergeDedupSorted(dst: Record<string, string[]>, src: Readonly<Record<st
 }
 
 function tryLoadCachedGraph(
-  cacheFile: string,
+  cacheGzFile: string,
+  legacyCacheFile: string,
   fp: string,
   rootAbs: string,
   contract: JsonObject,
   keepStripped: boolean,
   extMap: ReadonlyMap<string, LanguageExtractor>,
 ): GraphIR | null {
-  if (!fs.existsSync(cacheFile)) return null;
   try {
-    const cached: unknown = JSON.parse(fs.readFileSync(cacheFile, "utf-8"));
+    const { found, value: cached } = readCachedJsonFile(cacheGzFile, legacyCacheFile);
+    if (!found) return null;
     if (!isPlainObject(cached) || cached.version !== CACHE_VERSION || cached.fingerprint !== fp || !isValidCachedGraph(cached.graph)) {
       return null;
     }
@@ -363,11 +364,12 @@ export function buildRepoGraph(
   const keepStripped = opts.keepStripped ?? false;
   const activeExtractors = opts.extractors ? [...opts.extractors] : extractorsForContract(contract);
   const extMap = extractorByExtension(activeExtractors);
-  const cacheFile = path.join(rootAbs, ".tectum/.cache/graph_ir.json");
+  const cacheGzFile = path.join(rootAbs, ".tectum/.cache/graph_ir.json.gz");
+  const legacyCacheFile = path.join(rootAbs, ".tectum/.cache/graph_ir.json");
   const fp = useCache ? computeCacheFingerprint(rootAbs, relFiles, contract, activeExtractors) : "";
 
   if (useCache) {
-    const cachedGraph = tryLoadCachedGraph(cacheFile, fp, rootAbs, contract, keepStripped, extMap);
+    const cachedGraph = tryLoadCachedGraph(cacheGzFile, legacyCacheFile, fp, rootAbs, contract, keepStripped, extMap);
     if (cachedGraph) return cachedGraph;
   }
 
@@ -454,22 +456,11 @@ export function buildRepoGraph(
       const h = hashFileBytesSha256(dep);
       if (h) setOwn(externalDepHashes, dep, h);
     }
-    let tmpFile = "";
-    try {
-      fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
-      tmpFile = `${cacheFile}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}`;
-      const cachePayload =
-        Object.keys(externalDepHashes).length > 0
-          ? { version: CACHE_VERSION, fingerprint: fp, externalDepHashes, graph: baseGraph }
-          : { version: CACHE_VERSION, fingerprint: fp, graph: baseGraph };
-      fs.writeFileSync(tmpFile, JSON.stringify(cachePayload), "utf-8");
-      fs.renameSync(tmpFile, cacheFile);
-    } catch {
-      // allow-swallow read-only filesystem skips disk cache write safely
-      if (tmpFile) {
-        try { fs.rmSync(tmpFile, { force: true }); } catch { /* allow-swallow cleanup best-effort */ }
-      }
-    }
+    const cachePayload =
+      Object.keys(externalDepHashes).length > 0
+        ? { version: CACHE_VERSION, fingerprint: fp, externalDepHashes, graph: baseGraph }
+        : { version: CACHE_VERSION, fingerprint: fp, graph: baseGraph };
+    writeGzipJsonAtomic(cacheGzFile, cachePayload, legacyCacheFile);
   }
   return keepStripped ? { ...baseGraph, stripped: strippedMap } : baseGraph;
 }

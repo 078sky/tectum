@@ -1351,6 +1351,7 @@ test("Python Wave 7 precision: open() mode & POSIX os.pread/os.fsync effects, ge
     const gNo = buildRepoGraph(tmp, contract, { useCache: false, keepStripped: true });
     const gCold = buildRepoGraph(tmp, contract, { useCache: true, keepStripped: true });
     const gWarm = buildRepoGraph(tmp, contract, { useCache: true, keepStripped: true });
+    fs.rmSync(path.join(tmp, ".tectum/.cache/graph_ir.json.gz"), { force: true });
     fs.rmSync(path.join(tmp, ".tectum/.cache/graph_ir.json"), { force: true });
     const gWarmShards = buildRepoGraph(tmp, contract, { useCache: true, keepStripped: true });
     assert.equal(JSON.stringify(gNo), JSON.stringify(gCold), "noCache !== cold");

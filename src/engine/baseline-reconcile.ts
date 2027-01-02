@@ -4,8 +4,15 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
-import type { GraphIR, TruncatedScc, Violation } from "../core/ir.ts";
-import { DEFAULT_BASELINE_REL, parseBaselineJson, remapViolationDetailPaths, UNBASELINABLE_RULES, violationFingerprint } from "../core/ratchet.ts";
+import type { CheckAdvisory, GraphIR, TruncatedScc, Violation } from "../core/ir.ts";
+import {
+  advisoryFingerprint,
+  DEFAULT_BASELINE_REL,
+  parseBaselineJson,
+  remapViolationDetailPaths,
+  UNBASELINABLE_RULES,
+  violationFingerprint,
+} from "../core/ratchet.ts";
 import { reconcileTruncatedSccs } from "./gate-checks.ts";
 
 const EXT_SWAP_PAIRS: Readonly<Record<string, readonly string[]>> = {
@@ -103,20 +110,28 @@ export function applyBaselineReconciliation(
   violations: Violation[],
   truncatedSccs: readonly TruncatedScc[],
   addV: (rule: string, detail: string) => void,
-): { readonly finalViolations: Violation[]; readonly baselinedCount: number; readonly applied: boolean } {
+  advisories: readonly CheckAdvisory[] = [],
+): {
+  readonly finalViolations: Violation[];
+  readonly finalAdvisories: CheckAdvisory[];
+  readonly baselinedCount: number;
+  readonly applied: boolean;
+} {
   const baselinePath = path.join(path.resolve(repoRoot), DEFAULT_BASELINE_REL);
-  if (!fs.existsSync(baselinePath)) return { finalViolations: violations, baselinedCount: 0, applied: false };
+  if (!fs.existsSync(baselinePath)) {
+    return { finalViolations: violations, finalAdvisories: [...advisories], baselinedCount: 0, applied: false };
+  }
   let rawBaseline = "";
   try {
     rawBaseline = fs.readFileSync(baselinePath, "utf-8");
   } catch (exc) {
     addV("baseline_schema", `${DEFAULT_BASELINE_REL}: failed to read (fail-closed): ${exc instanceof Error ? exc.message : String(exc)}`);
-    return { finalViolations: violations, baselinedCount: 0, applied: false };
+    return { finalViolations: violations, finalAdvisories: [...advisories], baselinedCount: 0, applied: false };
   }
   const parsed = parseBaselineJson(rawBaseline, DEFAULT_BASELINE_REL);
   if (parsed.error || !parsed.counts) {
     addV("baseline_schema", parsed.error ?? `${DEFAULT_BASELINE_REL}: invalid baseline (fail-closed)`);
-    return { finalViolations: violations, baselinedCount: 0, applied: false };
+    return { finalViolations: violations, finalAdvisories: [...advisories], baselinedCount: 0, applied: false };
   }
   const renameNewToOld = collectBaselineRenames(repoRoot, graph.files);
   const remaining: Record<string, number> = Object.assign(Object.create(null), parsed.counts);
@@ -154,5 +169,16 @@ export function applyBaselineReconciliation(
     },
     renameNewToOld,
   );
-  return { finalViolations: active, baselinedCount, applied: true };
+  const baselinedAdvs = new Set(parsed.advisories ?? []);
+  const finalAdvisories = baselinedAdvs.size === 0
+    ? [...advisories]
+    : advisories.filter((a) => {
+        if (baselinedAdvs.has(advisoryFingerprint(a.kind, a.detail))) return false;
+        if (renameNewToOld.size > 0) {
+          const remapped = remapViolationDetailPaths(a.detail, renameNewToOld);
+          if (remapped !== a.detail && baselinedAdvs.has(advisoryFingerprint(a.kind, remapped))) return false;
+        }
+        return true;
+      });
+  return { finalViolations: active, finalAdvisories, baselinedCount, applied: true };
 }

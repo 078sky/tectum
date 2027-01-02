@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { gunzipSync, gzipSync } from "node:zlib";
 
 import { checkContractRatchet } from "../src/core/ratchet.ts";
 import { buildRepoGraph } from "../src/engine/build-map.ts";
@@ -128,13 +129,13 @@ test("graph cache: recovers cleanly from shallowly corrupted states:[{}] and edg
       layers: [{ id: "L0_App", rank: 0, globs: ["src/**"], allow: [] }],
     };
     buildRepoGraph(dir, contract, { useCache: true });
-    const cacheFile = path.join(dir, ".tectum/.cache/graph_ir.json");
+    const cacheFile = path.join(dir, ".tectum/.cache/graph_ir.json.gz");
     assert.ok(fs.existsSync(cacheFile));
 
     for (const field of ["states", "edges", "doors", "callEdges"] as const) {
-      const parsed = JSON.parse(fs.readFileSync(cacheFile, "utf-8")) as { version: number; fingerprint: string; graph: Record<string, unknown> };
+      const parsed = JSON.parse(gunzipSync(fs.readFileSync(cacheFile)).toString("utf-8")) as { version: number; fingerprint: string; graph: Record<string, unknown> };
       parsed.graph[field] = [{}];
-      fs.writeFileSync(cacheFile, JSON.stringify(parsed), "utf-8");
+      fs.writeFileSync(cacheFile, gzipSync(Buffer.from(JSON.stringify(parsed), "utf-8")));
 
       const rebuilt = buildRepoGraph(dir, contract, { useCache: true });
       const compact = renderCompact(rebuilt, contract);

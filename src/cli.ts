@@ -344,7 +344,7 @@ function runInitCli(rest: readonly string[]): number {
       const nonSccViolations = gate.truncatedSccs?.length
         ? gate.violations.filter((vv) => !(vv.rule === "cycle" && vv.detail.includes("exceeded max_cycles_per_scc=")))
         : gate.violations;
-      const payload = buildBaselinePayload(nonSccViolations, gate.truncatedSccs);
+      const payload = buildBaselinePayload(nonSccViolations, gate.truncatedSccs, gate.advisories);
       const total = Object.values(payload.violations).reduce((a, b) => a + b, 0) + Object.keys(payload.sccs ?? {}).length;
       const bPath = path.join(repoRoot, DEFAULT_BASELINE_REL);
       if (total > 0) {

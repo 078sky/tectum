@@ -7,17 +7,43 @@ import type { CheckAdvisory, GraphIR, JsonObject } from "../../core/ir.ts";
 import { matchImportTargetFiles } from "../broken-calls.ts";
 import { getEntryDoorGlobs, isBarrelFile } from "../gateway-checks.ts";
 
-const STDLIB_IGNORE = new Set([
-  "typing", "typing_extensions", "dataclasses", "pathlib", "os", "sys", "re", "json", "math",
-  "collections", "functools", "itertools", "datetime", "time", "logging", "enum", "abc", "copy",
-  "hashlib", "uuid", "warnings", "contextlib", "argparse", "io", "shutil", "tempfile", "traceback",
-  "inspect", "types", "builtins", "__future__", "statistics", "decimal", "fractions", "string",
-  "textwrap", "csv", "glob", "fnmatch", "struct", "base64", "operator", "bisect", "heapq",
-  "weakref", "threading", "concurrent", "asyncio",
-  "node:path", "node:fs", "node:os", "node:crypto", "node:url", "node:util", "node:events",
-  "node:stream", "node:buffer", "node:timers", "node:assert", "node:test",
-  "path", "fs", "os", "crypto", "url", "util", "events", "stream", "buffer", "react", "zod",
+const PY_STDLIB_IGNORE = new Set([
+  "__future__", "abc", "annotationlib", "antigravity", "argparse", "array", "ast", "asyncio",
+  "atexit", "base64", "bdb", "binascii", "bisect", "builtins", "bz2", "cProfile", "calendar",
+  "cmath", "cmd", "code", "codecs", "codeop", "collections", "colorsys", "compileall",
+  "compression", "concurrent", "configparser", "contextlib", "contextvars", "copy", "copyreg",
+  "csv", "ctypes", "curses", "dataclasses", "datetime", "dbm", "decimal", "difflib", "dis",
+  "doctest", "email", "encodings", "ensurepip", "enum", "errno", "faulthandler", "fcntl",
+  "filecmp", "fileinput", "fnmatch", "fractions", "ftplib", "functools", "gc", "genericpath",
+  "getopt", "getpass", "gettext", "glob", "graphlib", "grp", "gzip", "hashlib", "heapq", "hmac",
+  "html", "http", "idlelib", "imaplib", "importlib", "inspect", "io", "ipaddress", "itertools",
+  "json", "keyword", "linecache", "locale", "logging", "lzma", "mailbox", "marshal", "math",
+  "mimetypes", "mmap", "modulefinder", "msvcrt", "multiprocessing", "netrc", "nt", "ntpath",
+  "nturl2path", "numbers", "opcode", "operator", "optparse", "os", "pathlib", "pdb", "pickle",
+  "pickletools", "pkgutil", "platform", "plistlib", "poplib", "posix", "posixpath", "pprint",
+  "profile", "profiling", "pstats", "pty", "pwd", "py_compile", "pyclbr", "pydoc", "pydoc_data",
+  "pyexpat", "queue", "quopri", "random", "re", "readline", "reprlib", "resource", "rlcompleter",
+  "runpy", "sched", "secrets", "select", "selectors", "shelve", "shlex", "shutil", "signal",
+  "site", "smtplib", "socket", "socketserver", "sqlite3", "ssl", "stat", "statistics", "string",
+  "stringprep", "struct", "subprocess", "symtable", "sys", "sysconfig", "syslog", "tabnanny",
+  "tarfile", "tempfile", "termios", "textwrap", "this", "threading", "time", "timeit", "tkinter",
+  "token", "tokenize", "tomllib", "trace", "traceback", "tracemalloc", "tty", "turtle",
+  "turtledemo", "types", "typing", "typing_extensions", "unicodedata", "unittest", "urllib",
+  "uuid", "venv", "warnings", "wave", "weakref", "webbrowser", "winreg", "winsound", "wsgiref",
+  "xml", "xmlrpc", "zipapp", "zipfile", "zipimport", "zlib", "zoneinfo",
 ]);
+
+const NODE_TS_STDLIB_IGNORE = new Set([
+  "assert", "async_hooks", "buffer", "child_process", "cluster", "console", "constants", "crypto",
+  "dgram", "diagnostics_channel", "dns", "domain", "events", "fs", "http", "http2", "https",
+  "inspector", "module", "net", "os", "path", "perf_hooks", "process", "punycode", "querystring",
+  "readline", "repl", "stream", "string_decoder", "sys", "timers", "tls", "trace_events", "tty",
+  "url", "util", "v8", "vm", "wasi", "worker_threads", "zlib",
+  "react", "zod",
+]);
+
+const NON_PROD_SCRIPT_PATH_RE = /(?:^|\/)(?:benchmarks?|examples?|demos?|samples?|docs?|fixtures?|__fixtures__|__mocks__)\//i;
+const BENCH_FILE_RE = /(?:^|\/)(?:bench_[^/]+|[^/]+_bench\.[^/.]+)$/i;
 
 const CPP_STDLIB_IGNORE = new Set([
   // ISO C / C++20 Standard Library
@@ -96,6 +122,7 @@ function detectCompetingEntrypoints(
   const candidates: string[] = [];
   for (const rel of prodFiles) {
     if (isBarrelFile(rel) || rel.endsWith(".d.ts")) continue;
+    if (!isExplicitDoor(rel) && (NON_PROD_SCRIPT_PATH_RE.test(rel) || BENCH_FILE_RE.test(rel))) continue;
     if ((prodImporters.get(rel)?.size ?? 0) > 0) continue;
     const info = ownGet(graph.files, rel)!;
     const hasTopMain = info.functions.some((f) => f.topLevel && f.owner === null && f.name === "main");
@@ -184,7 +211,12 @@ function detectScatteredExternalImports(
       const modKey = info.language === "python"
         ? (imp.topModule || spec.split(".")[0] || "")
         : (spec.startsWith("@") ? spec.split("/").slice(0, 2).join("/") : (imp.topModule || spec.split("/")[0] || ""));
-      if (!modKey || STDLIB_IGNORE.has(modKey) || STDLIB_IGNORE.has(spec)) continue;
+      if (!modKey) continue;
+      if (info.language === "python" && (PY_STDLIB_IGNORE.has(modKey) || PY_STDLIB_IGNORE.has(spec))) continue;
+      if (
+        info.language === "typescript" &&
+        (spec.startsWith("node:") || NODE_TS_STDLIB_IGNORE.has(modKey) || NODE_TS_STDLIB_IGNORE.has(spec))
+      ) continue;
       if ((info.language === "cpp" || info.language === "objcpp" || info.language === "metal") && (CPP_STDLIB_IGNORE.has(modKey) || CPP_STDLIB_IGNORE.has(spec))) continue;
       if (info.language === "python" && repoPyTops.has(modKey)) continue;
       if (repoPkgNames.has(modKey)) continue;
@@ -268,7 +300,7 @@ function detectDivergingRegexConstants(
 function isTestLayerGlob(raw: string): boolean {
   const g = raw.trim().replaceAll("\\", "/").replace(/^(?:\.\/)+/, "");
   if (!g) return false;
-  if (/^(?:tests?|__tests__)(?:\/|$)|^test_/i.test(g)) return true;
+  if (/^(?:tests?|__tests__|t)(?:\/|$)|^test_/i.test(g)) return true;
   if (/(?:^|\/)(?:tests?|__tests__)\//i.test(g)) return true;
   const sample = g.replace(/\.\*$/, ".ts").replaceAll("**", "pkg").replaceAll("*", "sample");
   return isTestFilePath(sample) || isTestFilePath(`${sample}.ts`) || isTestFilePath(`${sample}.py`);

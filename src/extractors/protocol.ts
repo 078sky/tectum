@@ -4,6 +4,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { gunzipSync, gzipSync } from "node:zlib";
 
 import { isPlainObject } from "../core/contract.ts";
 import { cmpStr } from "../core/graph.ts";
@@ -101,6 +102,34 @@ export function hashFileBytesSha256(absPath: string): string | null {
   }
 }
 
+export function readCachedJsonFile(gzPath: string, legacyJsonPath?: string): { readonly found: boolean; readonly value: unknown } {
+  const target = fs.existsSync(gzPath) ? gzPath : (legacyJsonPath && fs.existsSync(legacyJsonPath) ? legacyJsonPath : null);
+  if (!target) return { found: false, value: undefined };
+  const raw = fs.readFileSync(target);
+  const text = raw.length >= 2 && raw[0] === 0x1f && raw[1] === 0x8b
+    ? gunzipSync(raw).toString("utf-8")
+    : raw.toString("utf-8");
+  return { found: true, value: JSON.parse(text) as unknown };
+}
+
+export function writeGzipJsonAtomic(gzPath: string, payload: unknown, legacyJsonPath?: string): void {
+  let tmp = "";
+  try {
+    fs.mkdirSync(path.dirname(gzPath), { recursive: true });
+    tmp = `${gzPath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}`;
+    fs.writeFileSync(tmp, gzipSync(Buffer.from(JSON.stringify(payload), "utf-8"), { level: 1 }));
+    fs.renameSync(tmp, gzPath);
+    if (legacyJsonPath && legacyJsonPath !== gzPath && fs.existsSync(legacyJsonPath)) {
+      try { fs.rmSync(legacyJsonPath, { force: true }); } catch { /* allow-swallow stale legacy cleanup best-effort */ }
+    }
+  } catch {
+    // allow-swallow read-only filesystem skips disk cache write safely
+    if (tmp) {
+      try { fs.rmSync(tmp, { force: true }); } catch { /* allow-swallow cleanup best-effort */ }
+    }
+  }
+}
+
 export function loadShardedFileCache<T>(
   repoRoot: string,
   cacheRelDir: string,
@@ -112,11 +141,11 @@ export function loadShardedFileCache<T>(
   const dir = path.join(repoRoot, cacheRelDir);
   if (!fs.existsSync(dir)) return out;
   for (let s = 0; s < shards; s++) {
-    const p = path.join(dir, `s${s}.json`);
-    if (!fs.existsSync(p)) continue;
+    const gzPath = path.join(dir, `s${s}.json.gz`);
+    const legacyPath = path.join(dir, `s${s}.json`);
     try {
-      const parsed: unknown = JSON.parse(fs.readFileSync(p, "utf-8"));
-      if (!isPlainObject(parsed) || !headerMatches(parsed) || !isPlainObject(parsed.files)) continue;
+      const { found, value: parsed } = readCachedJsonFile(gzPath, legacyPath);
+      if (!found || !isPlainObject(parsed) || !headerMatches(parsed) || !isPlainObject(parsed.files)) continue;
       for (const [rel, val] of Object.entries(parsed.files)) {
         if (isPlainObject(val) && isEntry(val)) out.set(rel, val as unknown as T);
       }
@@ -143,23 +172,7 @@ export function saveShardedFileCache<T>(
     const b = buckets.get(shardForRel(k, shards));
     if (b) b[k] = v;
   }
-  try {
-    fs.mkdirSync(dir, { recursive: true });
-    for (const [s, filesObj] of buckets) {
-      const cachePath = path.join(dir, `s${s}.json`);
-      let tmp = "";
-      try {
-        tmp = `${cachePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}`;
-        fs.writeFileSync(tmp, JSON.stringify({ ...header, files: filesObj }), "utf-8");
-        fs.renameSync(tmp, cachePath);
-      } catch {
-        // allow-swallow read-only filesystem skips disk cache write safely
-        if (tmp) {
-          try { fs.rmSync(tmp, { force: true }); } catch { /* allow-swallow cleanup best-effort */ }
-        }
-      }
-    }
-  } catch {
-    // allow-swallow read-only filesystem skips disk cache write safely
+  for (const [s, filesObj] of buckets) {
+    writeGzipJsonAtomic(path.join(dir, `s${s}.json.gz`), { ...header, files: filesObj }, path.join(dir, `s${s}.json`));
   }
 }

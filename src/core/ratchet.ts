@@ -449,6 +449,18 @@ export function violationFingerprint(rule: string, detail: string): string {
   return `${rule}::${norm}`;
 }
 
+export function advisoryFingerprint(kind: string, detail: string): string {
+  const core = detail.replace(/\s*\|\s*ACTION:.*$/, "").trim();
+  const norm = core
+    .replace(/([A-Za-z0-9_./@-]+):\d+\b/g, "$1")
+    .replace(/\bin \d+ files\b/g, "in N files")
+    .replace(/\bshare \d+ downstream module\(s\)/g, "share N downstream module(s)")
+    .replace(/\(\+\d+\)/g, "(+N)")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+  return `${kind}::${norm}`;
+}
+
 /** Rewrite renamed file paths inside a violation detail back to their pre-rename paths for baseline matching (`#107`). */
 export function remapViolationDetailPaths(detail: string, renameNewToOld: ReadonlyMap<string, string>): string {
   if (renameNewToOld.size === 0) return detail;
@@ -463,7 +475,13 @@ export function remapViolationDetailPaths(detail: string, renameNewToOld: Readon
 export function buildBaselinePayload(
   violations: readonly { readonly rule: string; readonly detail: string }[],
   truncatedSccs?: readonly TruncatedScc[],
-): { readonly schema_version: 1; readonly violations: Record<string, number>; readonly sccs?: Record<string, string[]> } {
+  advisories?: readonly { readonly kind: string; readonly detail: string }[],
+): {
+  readonly schema_version: 1;
+  readonly violations: Record<string, number>;
+  readonly sccs?: Record<string, string[]>;
+  readonly advisories?: string[];
+} {
   const counts = new Map<string, number>();
   for (const v of violations) {
     if (UNBASELINABLE_RULES.has(v.rule)) continue;
@@ -472,21 +490,36 @@ export function buildBaselinePayload(
   }
   const sorted: Record<string, number> = {};
   for (const k of [...counts.keys()].sort(cmpStr)) sorted[k] = counts.get(k)!;
-  if (!truncatedSccs || truncatedSccs.length === 0) return { schema_version: 1, violations: sorted };
-  const sccs: Record<string, string[]> = {};
-  const ordered = [...truncatedSccs].sort(
-    (a, b) => cmpStr(a.kind, b.kind) || cmpStr(a.members[0] ?? "", b.members[0] ?? "") || a.members.length - b.members.length,
-  );
-  ordered.forEach((s, idx) => {
-    sccs[`${s.kind}:${idx}`] = [...new Set(s.members)].sort(cmpStr);
-  });
-  return { schema_version: 1, violations: sorted, sccs };
+  let sccs: Record<string, string[]> | undefined;
+  if (truncatedSccs && truncatedSccs.length > 0) {
+    sccs = {};
+    const ordered = [...truncatedSccs].sort(
+      (a, b) => cmpStr(a.kind, b.kind) || cmpStr(a.members[0] ?? "", b.members[0] ?? "") || a.members.length - b.members.length,
+    );
+    ordered.forEach((s, idx) => {
+      sccs![`${s.kind}:${idx}`] = [...new Set(s.members)].sort(cmpStr);
+    });
+  }
+  const advList = advisories && advisories.length > 0
+    ? [...new Set(advisories.map((a) => advisoryFingerprint(a.kind, a.detail)))].sort(cmpStr)
+    : undefined;
+  return {
+    schema_version: 1,
+    violations: sorted,
+    ...(sccs ? { sccs } : {}),
+    ...(advList ? { advisories: advList } : {}),
+  };
 }
 
 export function parseBaselineJson(
   rawText: string,
   label = DEFAULT_BASELINE_REL,
-): { readonly counts: Record<string, number> | null; readonly sccs?: Record<string, string[]>; readonly error: string | null } {
+): {
+  readonly counts: Record<string, number> | null;
+  readonly sccs?: Record<string, string[]>;
+  readonly advisories?: readonly string[];
+  readonly error: string | null;
+} {
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawText.replace(/^\uFEFF/, ""));
@@ -519,7 +552,19 @@ export function parseBaselineJson(
       sccsOut[k] = [...new Set(v as string[])].sort(cmpStr);
     }
   }
-  return sccsOut ? { counts: out, sccs: sccsOut, error: null } : { counts: out, error: null };
+  let advOut: string[] | undefined;
+  if ("advisories" in parsed && parsed.advisories !== undefined) {
+    if (!Array.isArray(parsed.advisories) || parsed.advisories.some((x) => typeof x !== "string" || !x.trim() || isForbiddenIdentifier(x))) {
+      return { counts: null, error: `${label}: advisories must be a JSON array of non-empty strings (fail-closed)` };
+    }
+    advOut = [...new Set(parsed.advisories as string[])].sort(cmpStr);
+  }
+  return {
+    counts: out,
+    ...(sccsOut ? { sccs: sccsOut } : {}),
+    ...(advOut ? { advisories: advOut } : {}),
+    error: null,
+  };
 }
 
 export function checkBaselineRatchet(
@@ -562,6 +607,14 @@ export function checkBaselineRatchet(
       const covered = pools.some((pool) => ms.every((f) => pool.has(f)));
       if (!covered) {
         errs.push(`${filePath}: sccs['${k}'] added or expanded beyond previous baseline (baseline is ratchet-only)`);
+      }
+    }
+  }
+  if (next.advisories) {
+    const prevAdvs = new Set(prev.advisories ?? []);
+    for (const afp of next.advisories) {
+      if (!prevAdvs.has(afp)) {
+        errs.push(`${filePath}: new baselined advisory '${afp}' added (baseline is ratchet-only)`);
       }
     }
   }

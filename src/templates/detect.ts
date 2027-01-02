@@ -197,7 +197,11 @@ export function detectTestRoots(repoRoot: string, languages: readonly TectumLang
     ...(languages.includes("python") ? PY_EXTS : []),
     ...(languages.includes("cpp") ? CPP_ALL_EXTS : []),
   ]);
-  return CANDIDATE_TEST_ROOTS.filter((d) => dirHasExt(path.join(repoRoot, d), exts));
+  const roots: string[] = CANDIDATE_TEST_ROOTS.filter((d) => dirHasExt(path.join(repoRoot, d), exts));
+  if (languages.includes("python") && dirHasTestFile(path.join(repoRoot, "t"), "t", PY_EXTS)) {
+    roots.push("t");
+  }
+  return roots;
 }
 
 export function detectScanRootsForLang(repoRoot: string, lang: TectumLang): string[] {

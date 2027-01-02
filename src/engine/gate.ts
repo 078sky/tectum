@@ -427,12 +427,15 @@ export function evaluateContract(
   }
   const debtCounts = finalizeExceptionsAndDebt(ex, allowedCycles, addV);
 
+  const rawAdvisories = computeAdvisories(graph, contract, isTestOnlyFile);
   let finalViolations = violations;
+  let advisories = rawAdvisories;
   let baselinedCount = 0;
   let baselineApplied = false;
   if (opts.useBaseline !== false) {
-    const res = applyBaselineReconciliation(repoRoot, graph, violations, truncatedSccs, addV);
+    const res = applyBaselineReconciliation(repoRoot, graph, violations, truncatedSccs, addV, rawAdvisories);
     finalViolations = res.finalViolations;
+    advisories = res.finalAdvisories;
     baselinedCount = res.baselinedCount;
     baselineApplied = res.applied;
   }
@@ -440,7 +443,6 @@ export function evaluateContract(
     reconcileTruncatedSccs(graph, truncatedSccs, undefined, (rule, detail) => violations.push({ rule, detail }));
   }
 
-  const advisories = computeAdvisories(graph, contract, isTestOnlyFile);
   return {
     ok: finalViolations.length === 0,
     filesChecked: fileCount,

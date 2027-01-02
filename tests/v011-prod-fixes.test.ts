@@ -167,7 +167,7 @@ test("v0.1.1 P0 (#72, #81): incremental 16-shard TS cache consistency/invalidati
     // 1. Cold build populates .tectum/.cache/ts_ast_v1 shards AND lightweight test parser captures [test] callEdges (#81)
     const gCold = buildRepoGraph(dir, contract, { useCache: true });
     const shardDir = path.join(dir, ".tectum/.cache/ts_ast_v1");
-    assert.ok(fs.existsSync(shardDir) && fs.readdirSync(shardDir).some((f) => /^s\d+\.json$/.test(f)), "expected ts_ast_v1 shard files");
+    assert.ok(fs.existsSync(shardDir) && fs.readdirSync(shardDir).some((f) => /^s\d+\.json\.gz$/.test(f)), "expected ts_ast_v1 shard files");
     assert.ok(
       gCold.callEdges.some((e) => e.fromFile === "src/worker.test.ts" && e.toFile === "src/worker.ts" && e.toFn === "runWork"),
       `lightweight test parser must extract [test] callEdge: ${JSON.stringify(gCold.callEdges)}`,

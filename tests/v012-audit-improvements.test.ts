@@ -59,7 +59,10 @@ test("Improvement #1: Python sharded cache stays active with keepStripped=true a
     const passRes = evaluateContract(dir, contractWithPattern, { useCache: true });
     assert.equal(passRes.ok, true, JSON.stringify(passRes.violations));
     const cacheDir = path.join(dir, ".tectum/.cache/py_ast_v2");
-    assert.ok(fs.existsSync(cacheDir) && fs.readdirSync(cacheDir).some((f) => f.endsWith(".json")), "expected py_ast_v2 cache shards even with keepStripped=true");
+    assert.ok(
+      fs.existsSync(cacheDir) && fs.readdirSync(cacheDir).some((f) => f.endsWith(".json.gz")),
+      "expected gzipped py_ast_v2 cache shards even with keepStripped=true",
+    );
 
     // Test file stays lightweight (callSites skipped) while preserving test imports & callers
     const g = buildRepoGraph(dir, contractWithPattern, { useCache: true });
