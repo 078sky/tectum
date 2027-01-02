@@ -27,7 +27,8 @@ FN_UNCLOSED_NAMES = frozenset({
 NT_PUBLIC_ATTRS = frozenset({"_fields", "_field_defaults", "_replace", "_asdict", "_make"})
 SYS_PATH_MUT_METHODS = frozenset({"insert", "append", "extend", "pop", "remove", "clear"})
 BROAD_EXC_NAMES = frozenset({"Exception", "BaseException"})
-CLEANUP_METHODS = frozenset({"__enter__", "__exit__", "__aenter__", "__aexit__", "close", "aclose", "shutdown", "dispose"})
+CLEANUP_METHODS = frozenset({"__enter__", "__exit__", "__aenter__", "__aexit__", "close", "aclose", "shutdown", "dispose", "cleanup"})
+_CONTAINER_STORE_METHODS = frozenset({"append", "add", "extend", "insert", "setdefault", "update"})
 
 
 def max_nesting(node: ast.AST, depth: int = 0) -> int:
@@ -39,6 +40,20 @@ def max_nesting(node: ast.AST, depth: int = 0) -> int:
         nd = depth if is_elif else (depth + 1 if isinstance(ch, NEST_NODES) else depth)
         best = max(best, max_nesting(ch, nd))
     return best
+
+
+def fn_body_span(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[int, int]:
+    """Return `(body_start_line, body_loc)` excluding multi-line `def` signatures and leading docstrings."""
+    el = getattr(fn, "end_lineno", fn.lineno) or fn.lineno
+    stmts = fn.body
+    if stmts and isinstance(stmts[0], ast.Expr) and isinstance(stmts[0].value, ast.Constant) and isinstance(stmts[0].value.value, str):
+        stmts = stmts[1:]
+    if not stmts:
+        return el + 1, 1
+    first = stmts[0]
+    decs = getattr(first, "decorator_list", None) or ()
+    bstart = min([first.lineno, *(d.lineno for d in decs)])
+    return bstart, max(1, el - bstart + 1)
 
 
 def body_stmts(stmts: list[ast.stmt]) -> int:
@@ -91,6 +106,31 @@ def is_broad_handler(h: ast.ExceptHandler) -> str | None:
     return None
 
 
+def _open_mode_effects(call: ast.Call, is_method: bool) -> tuple[bool, bool]:
+    """Return `(is_read, is_write)` for `open(path, mode)` or `path.open(mode)` calls."""
+    mode_arg: ast.AST | None = None
+    pos_idx = 0 if is_method else 1
+    if len(call.args) > pos_idx:
+        mode_arg = call.args[pos_idx]
+    else:
+        mode_arg = next((kw.value for kw in call.keywords if kw.arg == "mode"), None)
+    if isinstance(mode_arg, ast.Constant) and isinstance(mode_arg.value, str):
+        mode = mode_arg.value
+        has_plus = "+" in mode
+        has_write = any(ch in mode for ch in ("w", "a", "x"))
+        return (not has_write or has_plus), (has_write or has_plus)
+    return True, False
+
+
+def _os_open_flag_effects(call: ast.Call) -> tuple[bool, bool]:
+    """Return `(is_read, is_write)` for `os.open(path, flags)` calls."""
+    flag_arg = call.args[1] if len(call.args) > 1 else next((kw.value for kw in call.keywords if kw.arg == "flags"), None)
+    txt = unparse_node(flag_arg) if flag_arg is not None else ""
+    is_write = any(tok in txt for tok in ("O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "O_APPEND"))
+    is_read = ("O_WRONLY" not in txt) or ("O_RDWR" in txt)
+    return is_read, is_write
+
+
 def detect_fn_effects(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[list[str], list[str]]:
     calls: list[str] = []
     seen_calls: set[str] = set()
@@ -109,9 +149,21 @@ def detect_fn_effects(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[list[
                 effects.add("db_write")
             if any(low.startswith(p) for p in ("requests.", "httpx.", "urllib.request.", "aiohttp.")):
                 effects.add("http")
-            if last in ("open", "read_text", "read_bytes", "listdir", "scandir", "glob", "rglob"):
+            if low == "os.open":
+                is_r, is_w = _os_open_flag_effects(n)
+                if is_r:
+                    effects.add("fs_read")
+                if is_w:
+                    effects.add("fs_write")
+            elif last == "open":
+                is_r, is_w = _open_mode_effects(n, isinstance(n.func, ast.Attribute))
+                if is_r:
+                    effects.add("fs_read")
+                if is_w:
+                    effects.add("fs_write")
+            elif last in ("read_text", "read_bytes", "listdir", "scandir", "glob", "rglob") or low in ("os.pread", "os.preadv", "os.read"):
                 effects.add("fs_read")
-            if last in ("write_text", "write_bytes", "mkdir", "unlink", "rmdir") or low.startswith((
+            if last in ("write_text", "write_bytes", "mkdir", "unlink", "rmdir") or low in ("os.pwrite", "os.pwritev", "os.write", "os.fsync", "os.fdatasync") or low.startswith((
                 "shutil.copy", "shutil.move", "shutil.rmtree", "shutil.make_archive",
                 "os.remove", "os.unlink", "os.makedirs", "os.mkdir", "os.rmdir", "os.rename", "os.replace",
             )):
@@ -127,10 +179,35 @@ def detect_fn_effects(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[list[
     return calls[:40], sorted(effects)
 
 
+def _collect_transferred_return(expr: ast.AST | None, returned_vars: set[str], safe_calls: set[int]) -> None:
+    if expr is None:
+        return
+    if isinstance(expr, ast.Name):
+        returned_vars.add(expr.id)
+    elif isinstance(expr, ast.Call):
+        if _is_unclosed_open_call(expr) is not None:
+            safe_calls.add(id(expr))
+        elif (isinstance(expr.func, ast.Name) and expr.func.id[:1].isupper()) or (
+            isinstance(expr.func, ast.Attribute) and expr.func.attr[:1].isupper()
+        ):
+            for arg in (*expr.args, *(kw.value for kw in expr.keywords)):
+                _collect_transferred_return(arg, returned_vars, safe_calls)
+    elif isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
+        for elt in expr.elts:
+            _collect_transferred_return(elt, returned_vars, safe_calls)
+    elif isinstance(expr, ast.Dict):
+        for v in expr.values:
+            _collect_transferred_return(v, returned_vars, safe_calls)
+    elif isinstance(expr, ast.IfExp):
+        _collect_transferred_return(expr.body, returned_vars, safe_calls)
+        _collect_transferred_return(expr.orelse, returned_vars, safe_calls)
+
+
 def _collect_safe_resource_calls(nodes: list[ast.AST], class_has_cleanup: bool, allow_returned: bool) -> set[int]:
     safe_calls: set[int] = set()
     closed_vars: set[str] = set()
     returned_vars: set[str] = set()
+    self_owned_vars: set[str] = set()
     for n in nodes:
         if isinstance(n, (ast.With, ast.AsyncWith)):
             for item in n.items:
@@ -138,7 +215,7 @@ def _collect_safe_resource_calls(nodes: list[ast.AST], class_has_cleanup: bool, 
                     if isinstance(sub, ast.Call):
                         safe_calls.add(id(sub))
         elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute):
-            if n.func.attr in ("close", "aclose", "shutdown", "dispose"):
+            if n.func.attr in ("close", "aclose", "shutdown", "dispose", "cleanup"):
                 if isinstance(n.func.value, ast.Name):
                     closed_vars.add(n.func.value.id)
                 elif isinstance(n.func.value, ast.Attribute):
@@ -148,17 +225,44 @@ def _collect_safe_resource_calls(nodes: list[ast.AST], class_has_cleanup: bool, 
                     for sub in ast.walk(arg):
                         if isinstance(sub, ast.Call):
                             safe_calls.add(id(sub))
+            elif (
+                class_has_cleanup
+                and n.func.attr in _CONTAINER_STORE_METHODS
+                and isinstance(n.func.value, ast.Attribute)
+                and isinstance(n.func.value.value, ast.Name)
+                and n.func.value.value.id == "self"
+            ):
+                for arg in (*n.args, *(kw.value for kw in n.keywords)):
+                    for sub in ast.walk(arg):
+                        if isinstance(sub, ast.Name):
+                            self_owned_vars.add(sub.id)
+                        elif isinstance(sub, ast.Call):
+                            safe_calls.add(id(sub))
         elif allow_returned and isinstance(n, ast.Return) and n.value is not None:
-            for sub in ast.walk(n.value):
-                if isinstance(sub, ast.Name):
-                    returned_vars.add(sub.id)
-                elif isinstance(sub, ast.Call):
-                    safe_calls.add(id(sub))
+            _collect_transferred_return(n.value, returned_vars, safe_calls)
+        elif class_has_cleanup and isinstance(n, (ast.Assign, ast.AnnAssign)) and n.value is not None:
+            tgts = n.targets if isinstance(n, ast.Assign) else [n.target]
+            for t in tgts:
+                if (
+                    isinstance(t, ast.Subscript)
+                    and isinstance(t.value, ast.Attribute)
+                    and isinstance(t.value.value, ast.Name)
+                    and t.value.value.id == "self"
+                ):
+                    for sub in ast.walk(n.value):
+                        if isinstance(sub, ast.Name):
+                            self_owned_vars.add(sub.id)
+                        elif isinstance(sub, ast.Call):
+                            safe_calls.add(id(sub))
     for n in nodes:
         if isinstance(n, (ast.Assign, ast.AnnAssign)) and isinstance(n.value, ast.Call):
             tgts = n.targets if isinstance(n, ast.Assign) else [n.target]
             for t in tgts:
-                if isinstance(t, ast.Name) and (t.id in closed_vars or (allow_returned and t.id in returned_vars)):
+                if isinstance(t, ast.Name) and (
+                    t.id in closed_vars
+                    or (allow_returned and t.id in returned_vars)
+                    or (class_has_cleanup and t.id in self_owned_vars)
+                ):
                     safe_calls.add(id(n.value))
                 elif isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == "self":
                     if class_has_cleanup or dotted_name(t) in closed_vars:
@@ -322,3 +426,42 @@ def extract_dynamic_imports(
         if cur_fn is not None and not type_only:
             inline_imps.append({"line": n.lineno, "function": cur_fn, "module": spec})
     return imps, inline_imps
+
+
+_HTTP_DECS = frozenset({"get", "post", "put", "patch", "delete", "route", "api_route", "websocket"})
+_RPC_DECS = frozenset({"tool", "resource", "prompt"})
+_CLI_DECS = frozenset({"command", "group"})
+
+
+def collect_fn_doors(fn: ast.FunctionDef | ast.AsyncFunctionDef, rel_path: str, doors: list[dict[str, Any]]) -> None:
+    """Append API/RPC/CLI decorator entry doors from a Python function definition."""
+    el = getattr(fn, "end_lineno", fn.lineno) or fn.lineno
+    by_id: dict[str, dict[str, Any]] = {d["id"]: d for d in doors}
+    for d in fn.decorator_list:
+        dc = d.func if isinstance(d, ast.Call) else d
+        dname = dotted_name(dc).split(".")[-1]
+        route = d.args[0].value if isinstance(d, ast.Call) and d.args and isinstance(d.args[0], ast.Constant) and isinstance(d.args[0].value, str) else None
+        kind: str | None = None
+        rc: str | None = None
+        if dname in _HTTP_DECS:
+            kind = "api"
+            rc = f"{dname.upper()} {route}" if route else None
+        elif dname in _RPC_DECS:
+            kind = "rpc"
+            rc = route or f"{dname}:{fn.name}"
+        elif dname in _CLI_DECS:
+            kind = "cli"
+            rc = route
+        if kind is None:
+            continue
+        did = f"{kind}:{rel_path}:{fn.name}:{fn.lineno}"
+        prev = by_id.get(did)
+        if prev is not None:
+            if rc and rc not in str(prev.get("routeOrCommand") or ""):
+                prev["routeOrCommand"] = f"{prev['routeOrCommand']}, {rc}" if prev.get("routeOrCommand") else rc
+            continue
+        door: dict[str, Any] = {"id": did, "kind": kind, "file": rel_path, "symbol": fn.name, "line": fn.lineno, "endLine": el}
+        if rc:
+            door["routeOrCommand"] = rc
+        doors.append(door)
+        by_id[did] = door

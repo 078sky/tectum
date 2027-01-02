@@ -82,6 +82,7 @@ export {
   renderCompact,
   renderFlow,
 } from "./engine/views.ts";
+export { createCppExtractor } from "./extractors/languages/cpp/index.ts";
 export { createPythonExtractor } from "./extractors/languages/python/index.ts";
 export { createTypeScriptExtractor } from "./extractors/languages/typescript/index.ts";
 export {

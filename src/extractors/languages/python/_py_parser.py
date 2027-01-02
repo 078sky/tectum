@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import ast
 import re
+import sys
 from typing import Any
 
 from _py_calls import SAFE_SIG_DECS, collect_fn_sigs_and_calls
 from _py_dataflow import collect_py_dataflow
-from _py_hygiene import body_stmts, collect_hygiene, detect_fn_effects, extract_dynamic_imports, is_broad_handler, max_nesting, silent_body_label
+from _py_hygiene import body_stmts, collect_fn_doors, collect_hygiene, detect_fn_effects, extract_dynamic_imports, fn_body_span, is_broad_handler, max_nesting, silent_body_label
 from _py_local_state import collect_local_states
 from _py_scopes import collect_module_defined_names, collect_undefined_names, compute_exact_body_hash
 from _py_strip import compute_shingles, count_loc, strip_bom, strip_py
@@ -22,9 +23,6 @@ from _py_types import (
 
 CAP_RE = re.compile(r"@capability:\s*([A-Za-z0-9._-]+)")
 COUPLED_RE = re.compile(r"COUPLED:\s*(\S[^\n]*)")
-HTTP_DECS = frozenset({"get", "post", "put", "patch", "delete", "route", "api_route", "websocket"})
-RPC_DECS = frozenset({"tool", "resource", "prompt"})
-CLI_DECS = frozenset({"command", "group"})
 GPU_JIT_DECS = frozenset({"jit", "njit", "autotune", "heuristics", "kernel"})
 
 
@@ -59,6 +57,8 @@ class _FileParser:
         self.typing_aliases: set[str] = set()
         self.mod_state_names: dict[str, tuple[int, str, bool]] = {}
         self.mod_pub_var_idx: dict[str, int] = {}
+        self._const_vals: dict[str, set[str]] = {}
+        self._const_cond: set[str] = set()
         self.has_static_all, self.all_is_dynamic, self.all_exports = extract_static_all(tree)
         self.rebound_tc = self._find_rebound_tc()
 
@@ -194,38 +194,6 @@ class _FileParser:
             else:
                 self._scan_dynamic_imports(st, cur_fn, type_only, top_scope)
 
-    def _collect_fn_doors(self, fn: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-        el = getattr(fn, "end_lineno", fn.lineno) or fn.lineno
-        by_id: dict[str, dict[str, Any]] = {d["id"]: d for d in self.doors}
-        for d in fn.decorator_list:
-            dc = d.func if isinstance(d, ast.Call) else d
-            dname = dotted_name(dc).split(".")[-1]
-            route = d.args[0].value if isinstance(d, ast.Call) and d.args and isinstance(d.args[0], ast.Constant) and isinstance(d.args[0].value, str) else None
-            kind: str | None = None
-            rc: str | None = None
-            if dname in HTTP_DECS:
-                kind = "api"
-                rc = f"{dname.upper()} {route}" if route else None
-            elif dname in RPC_DECS:
-                kind = "rpc"
-                rc = route or f"{dname}:{fn.name}"
-            elif dname in CLI_DECS:
-                kind = "cli"
-                rc = route
-            if kind is None:
-                continue
-            did = f"{kind}:{self.rel_path}:{fn.name}:{fn.lineno}"
-            prev = by_id.get(did)
-            if prev is not None:
-                if rc and rc not in str(prev.get("routeOrCommand") or ""):
-                    prev["routeOrCommand"] = f"{prev['routeOrCommand']}, {rc}" if prev.get("routeOrCommand") else rc
-                continue
-            door: dict[str, Any] = {"id": did, "kind": kind, "file": self.rel_path, "symbol": fn.name, "line": fn.lineno, "endLine": el}
-            if rc:
-                door["routeOrCommand"] = rc
-            self.doors.append(door)
-            by_id[did] = door
-
     def _record_fn(self, fn: ast.FunctionDef | ast.AsyncFunctionDef, owner: str | None, owner_pub: bool, top_level: bool) -> None:
         self._scan_fn_header_imports(fn, None, False)
         fn_scope = f"{owner}.{fn.name}" if owner else fn.name
@@ -240,12 +208,13 @@ class _FileParser:
             all_args = all_args[1:]
         el = getattr(fn, "end_lineno", fn.lineno) or fn.lineno
         floc = max(1, el - fn.lineno + 1)
+        bstart, bloc = fn_body_span(fn)
         if self.is_test:
             self.funcs.append({
                 "name": fn.name, "owner": owner, "ownerPublic": owner_pub, "topLevel": top_level, "access": access,
                 "kind": "method" if owner else "function", "sig": "()", "paramTypes": [], "returnType": "unknown",
                 "doc": "", "line": fn.lineno, "endLine": el, "loc": floc, "effectiveLoc": floc,
-                "bodyLoc": max(1, floc - 1), "bodyStmts": 0, "paramCount": len(all_args),
+                "bodyLoc": bloc, "bodyStmts": 0, "paramCount": len(all_args),
                 "maxNesting": 0, "gpuJit": False, "untypedDictSlots": [],
                 "tokenShingles": [], "calls": [], "effects": [],
             })
@@ -267,20 +236,20 @@ class _FileParser:
         full_sig = f"{tp}({', '.join(pstrs)}) -> {ret}"
         short_sig = full_sig[:257] + "..." if len(full_sig) > 260 else full_sig
         dec_names = {dotted_name(d.func if isinstance(d, ast.Call) else d).split(".")[-1] for d in fn.decorator_list}
-        self._collect_fn_doors(fn)
+        collect_fn_doors(fn, self.rel_path, self.doors)
         for sub in ast.walk(fn):
             if sub is not fn and isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)) and sub.decorator_list:
-                self._collect_fn_doors(sub)
+                collect_fn_doors(sub, self.rel_path, self.doors)
         calls, effects = detect_fn_effects(fn)
         mnest = max_nesting(fn)
         bstmts = body_stmts(fn.body)
-        shingles = [] if bstmts < 3 else compute_shingles(self.norm_toks, fn.lineno, el, tok_lines=self.tok_lines)
+        shingles = [] if bstmts < 3 else compute_shingles(self.norm_toks, bstart, el, tok_lines=self.tok_lines, skip_def_header=(bstart == fn.lineno))
         exact_hash = compute_exact_body_hash(fn) if (floc >= 6 and bstmts >= 3) else None
         fn_rec: dict[str, Any] = {
             "name": fn.name, "owner": owner, "ownerPublic": owner_pub, "topLevel": top_level, "access": access,
             "kind": "method" if owner else "function", "sig": short_sig, "paramTypes": ptypes, "returnType": ret,
             "doc": doc_summary(fn), "line": fn.lineno, "endLine": el, "loc": floc, "effectiveLoc": floc,
-            "bodyLoc": max(1, floc - 1), "bodyStmts": bstmts, "paramCount": len(all_args),
+            "bodyLoc": bloc, "bodyStmts": bstmts, "paramCount": len(all_args),
             "maxNesting": mnest, "gpuJit": bool(dec_names & GPU_JIT_DECS), "untypedDictSlots": untyped,
             "tokenShingles": shingles, "calls": calls, "effects": effects,
         }
@@ -372,7 +341,7 @@ class _FileParser:
         if is_pub:
             self.pub_decls.append({"kind": "type", "name": tnm, "sig": f"type {tnm}{tp} = {rhs}", "access": "public", "enclosingNonPublic": False, "line": st.lineno})
 
-    def _record_assign(self, st: ast.Assign | ast.AnnAssign) -> None:
+    def _record_assign(self, st: ast.Assign | ast.AnnAssign, conditional: bool = False) -> None:
         tgts = st.targets if isinstance(st, ast.Assign) else [st.target]
         ann = st.annotation if isinstance(st, ast.AnnAssign) else None
         val = st.value
@@ -398,6 +367,9 @@ class _FileParser:
                     self.regex_consts.append({"name": vnm, "value": raw_rx, "valueHash": raw_rx, "line": st.lineno})
                 if UPPER_RE.match(vnm) and is_literal_const(val):
                     raw_v = unparse_node(val)
+                    self._const_vals.setdefault(vnm, set()).add(raw_v)
+                    if conditional:
+                        self._const_cond.add(vnm)
                     if is_pub:
                         self.pub_consts.append({"name": vnm, "value": raw_v, "valueHash": raw_v, "line": st.lineno})
                     if isinstance(val, ast.Constant) and isinstance(val.value, str) and len(val.value) >= 16:
@@ -405,9 +377,17 @@ class _FileParser:
                     if vnm != "__all__":
                         self.mod_state_names[vnm] = (st.lineno, ann_s or "<inferred>", False)
                 elif is_mutable_expr(val) and vnm != "__all__":
+                    if UPPER_RE.match(vnm):
+                        self._const_vals.setdefault(vnm, set()).add("<dynamic>")
+                        if conditional:
+                            self._const_cond.add(vnm)
                     self.props.append({"name": vnm, "mut": "var", "type": ann_s or "<inferred>", "optional": False, "ownerType": None, "ownerLine": None, "static": False, "fileScope": True, "inLocalType": False, "untypedDictField": is_untyped_dict(ann), "line": st.lineno})
                     self.mod_state_names[vnm] = (st.lineno, ann_s or "<inferred>", True)
                 elif vnm != "__all__":
+                    if UPPER_RE.match(vnm):
+                        self._const_vals.setdefault(vnm, set()).add("<dynamic>")
+                        if conditional:
+                            self._const_cond.add(vnm)
                     self.mod_state_names[vnm] = (st.lineno, ann_s or "<inferred>", False)
                 if is_pub and vnm != "__all__":
                     decl_kind = "const" if (UPPER_RE.match(vnm) and is_literal_const(val)) else "var"
@@ -429,7 +409,7 @@ class _FileParser:
             elif TYPE_ALIAS_CLS is not None and isinstance(st, TYPE_ALIAS_CLS):
                 self._record_type_alias(st)
             elif isinstance(st, (ast.Assign, ast.AnnAssign)):
-                self._record_assign(st)
+                self._record_assign(st, conditional)
             elif isinstance(st, ast.If):
                 self._scan_dynamic_imports(st.test, None, False)
                 if is_main_guard(st):
@@ -483,13 +463,18 @@ def parse_py_file(src: str, rel_path: str, keep_stripped: bool) -> dict[str, Any
     except (SyntaxError, ValueError, RecursionError) as exc:
         if isinstance(exc, SyntaxError):
             loc_suffix = f" (line {exc.lineno})" if exc.lineno is not None else ""
-            base["parseError"] = f"SyntaxError: {exc.msg}{loc_suffix}"
+            py_hint = f" (running Python {sys.version_info[0]}.{sys.version_info[1]}; set TECTUM_PYTHON to Python 3.10+ for modern syntax)" if sys.version_info < (3, 10) else ""
+            base["parseError"] = f"SyntaxError: {exc.msg}{loc_suffix}{py_hint}"
         else:
             base["parseError"] = f"{type(exc).__name__}: {exc}"
         return base
 
     parser = _FileParser(tree, rel_path, norm_toks, swallow_lines)
     parser.walk_top_stmts(tree.body, False)
+    dyn_consts = {nm for nm in parser._const_cond if len(parser._const_vals.get(nm, ())) > 1}
+    if dyn_consts:
+        parser.pub_consts = [c for c in parser.pub_consts if c["name"] not in dyn_consts]
+        parser.hi_consts = [c for c in parser.hi_consts if c["name"] not in dyn_consts]
 
     if parser.has_static_all and not parser.all_is_dynamic and parser.all_exports:
         for imp in parser.imports:

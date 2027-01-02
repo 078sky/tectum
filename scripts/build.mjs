@@ -18,11 +18,18 @@ const DIST_DIR = path.join(ROOT, "dist");
 const DIST_SRC_DIR = path.join(DIST_DIR, "src");
 const PY_SRC_DIR = path.join(ROOT, "src/extractors/languages/python");
 const PY_DIST_DIR = path.join(DIST_SRC_DIR, "extractors/languages/python");
+const CPP_SRC_DIR = path.join(ROOT, "src/extractors/languages/cpp");
+const CPP_DIST_DIR = path.join(DIST_SRC_DIR, "extractors/languages/cpp");
 const TSC_BIN = path.join(ROOT, "node_modules/typescript/bin/tsc");
 
-function listPythonBridgeFiles() {
+const BRIDGE_DIRS = [
+  { src: PY_SRC_DIR, dist: PY_DIST_DIR },
+  { src: CPP_SRC_DIR, dist: CPP_DIST_DIR },
+];
+
+function listBridgeFiles(srcDir) {
   return fs
-    .readdirSync(PY_SRC_DIR)
+    .readdirSync(srcDir)
     .filter((name) => name.endsWith(".py"))
     .sort();
 }
@@ -32,13 +39,13 @@ function isDistComplete() {
     path.join(DIST_SRC_DIR, "cli.js"),
     path.join(DIST_SRC_DIR, "index.js"),
     path.join(DIST_SRC_DIR, "index.d.ts"),
-    ...listPythonBridgeFiles().map((name) => path.join(PY_DIST_DIR, name)),
+    ...BRIDGE_DIRS.flatMap(({ src, dist }) => listBridgeFiles(src).map((name) => path.join(dist, name))),
   ];
   return required.every((filePath) => fs.existsSync(filePath));
 }
 
 function compilePythonBridge() {
-  const pyFiles = listPythonBridgeFiles().map((name) => path.join(PY_SRC_DIR, name));
+  const pyFiles = BRIDGE_DIRS.flatMap(({ src }) => listBridgeFiles(src).map((name) => path.join(src, name)));
   if (pyFiles.length === 0) {
     throw new Error(`No Python bridge modules found in ${PY_SRC_DIR}`);
   }
@@ -91,13 +98,15 @@ function build() {
   if (tsc.error) throw new Error(`Failed to invoke tsc: ${tsc.error.message}`);
   if (tsc.status !== 0) process.exit(tsc.status ?? 1);
 
-  const pyFiles = listPythonBridgeFiles();
-  if (pyFiles.length === 0) {
-    throw new Error(`No Python bridge modules found in ${PY_SRC_DIR}`);
-  }
-  fs.mkdirSync(PY_DIST_DIR, { recursive: true });
-  for (const name of pyFiles) {
-    fs.copyFileSync(path.join(PY_SRC_DIR, name), path.join(PY_DIST_DIR, name));
+  for (const { src, dist } of BRIDGE_DIRS) {
+    const pyFiles = listBridgeFiles(src);
+    if (pyFiles.length === 0) {
+      throw new Error(`No Python bridge modules found in ${src}`);
+    }
+    fs.mkdirSync(dist, { recursive: true });
+    for (const name of pyFiles) {
+      fs.copyFileSync(path.join(src, name), path.join(dist, name));
+    }
   }
 
   try {

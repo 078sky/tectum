@@ -29,11 +29,11 @@ import type {
   JsonObject,
   StateNode,
 } from "../core/ir.ts";
-import type { LanguageExtractor } from "../extractors/protocol.ts";
+import { hashFileBytesSha256, type LanguageExtractor } from "../extractors/protocol.ts";
 import { extractorByExtension, extractorsForContract } from "../extractors/registry.ts";
 import { isValidCachedGraph } from "./cache-schema.ts";
 
-const CACHE_VERSION = 16;
+const CACHE_VERSION = 18;
 
 function ownGet<T>(rec: Readonly<Record<string, T>>, key: string): T | undefined {
   return Object.hasOwn(rec, key) ? rec[key] : undefined;
@@ -162,7 +162,12 @@ function collectConfigFilesForHash(repoRoot: string, contract?: JsonObject): str
       }
     }
   };
-  for (const nm of ["tsconfig.json", "tsconfig.base.json", "jsconfig.json", "package.json"]) {
+  for (const nm of [
+    "tsconfig.json", "tsconfig.base.json", "jsconfig.json", "package.json",
+    "compile_commands.json", "build/compile_commands.json", "out/compile_commands.json",
+    "cmake-build-debug/compile_commands.json", "cmake-build-release/compile_commands.json",
+    "CMakeLists.txt", "CMakePresets.json", "meson.build", "Package.swift", ".clangd",
+  ]) {
     addCfg(path.join(repoRoot, nm));
   }
   const wsDirs = new Set<string>();
@@ -175,7 +180,7 @@ function collectConfigFilesForHash(repoRoot: string, contract?: JsonObject): str
     for (const ent of ents) {
       if (ent.name === "node_modules" || ent.name === ".git" || ent.name === ".tectum" || ent.name === "dist" || ent.name.startsWith(".")) continue;
       const full = path.join(dir, ent.name);
-      if (ent.isFile() && (ent.name === "package.json" || /^(?:ts|js)config(?:\..+)?\.json$/i.test(ent.name))) addCfg(full);
+      if (ent.isFile() && (ent.name === "package.json" || ent.name === "CMakeLists.txt" || ent.name === "compile_commands.json" || /^(?:ts|js)config(?:\..+)?\.json$/i.test(ent.name))) addCfg(full);
       else if (ent.isDirectory()) walkNestedCfg(full, depth + 1);
     }
   };
@@ -303,6 +308,11 @@ function tryLoadCachedGraph(
     if (!isPlainObject(cached) || cached.version !== CACHE_VERSION || cached.fingerprint !== fp || !isValidCachedGraph(cached.graph)) {
       return null;
     }
+    if (isPlainObject(cached.externalDepHashes)) {
+      for (const [depPath, prevHash] of Object.entries(cached.externalDepHashes)) {
+        if (typeof prevHash !== "string" || hashFileBytesSha256(depPath) !== prevHash) return null;
+      }
+    }
     const refreshed: GraphIR = { ...cached.graph, repoRoot: rootAbs };
     if (!keepStripped) return refreshed;
     const strippedMap: Record<string, string> = {};
@@ -379,6 +389,7 @@ export function buildRepoGraph(
   const callEdges: CallEdge[] = [];
   const states: StateNode[] = [];
   const strippedMap: Record<string, string> = {};
+  const externalDepPaths = new Set<string>();
 
   const appendAll = <T>(dst: T[], src: readonly T[]): void => {
     for (const item of src) dst.push(item);
@@ -399,6 +410,7 @@ export function buildRepoGraph(
     appendAll(doors, batch.doors);
     appendAll(callEdges, batch.callEdges);
     appendAll(states, batch.states);
+    for (const dep of batch.externalDeps ?? []) externalDepPaths.add(dep);
   }
 
   const coupledMap = new Map<string, { readonly file: string; readonly line: number; readonly note: string }[]>();
@@ -437,11 +449,20 @@ export function buildRepoGraph(
   };
 
   if (useCache) {
+    const externalDepHashes: Record<string, string> = {};
+    for (const dep of [...externalDepPaths].sort(cmpStr)) {
+      const h = hashFileBytesSha256(dep);
+      if (h) setOwn(externalDepHashes, dep, h);
+    }
     let tmpFile = "";
     try {
       fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
       tmpFile = `${cacheFile}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}`;
-      fs.writeFileSync(tmpFile, JSON.stringify({ version: CACHE_VERSION, fingerprint: fp, graph: baseGraph }), "utf-8");
+      const cachePayload =
+        Object.keys(externalDepHashes).length > 0
+          ? { version: CACHE_VERSION, fingerprint: fp, externalDepHashes, graph: baseGraph }
+          : { version: CACHE_VERSION, fingerprint: fp, graph: baseGraph };
+      fs.writeFileSync(tmpFile, JSON.stringify(cachePayload), "utf-8");
       fs.renameSync(tmpFile, cacheFile);
     } catch {
       // allow-swallow read-only filesystem skips disk cache write safely

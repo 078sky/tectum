@@ -9,7 +9,7 @@
 
 AI agents feel effortless on small repos, then lose the plot past a few dozen files — burning context on blind `grep`/`find` sweeps, re-declaring models created 7 PRs ago, bloating functions past 100 branches, and shipping upward layer leaks that still pass unit tests.
 
-**Tectum** is a zero-infra CLI for TypeScript, JavaScript, and Python (`Node >= 20`, `1` runtime dependency, `0` LLM calls) for `Claude Code`, `Codex`, `Cursor`, and `Antigravity`. It gives agents a live ~3 KB architecture map instead of blind search, enforces deterministic SSOT/layer/dataflow gates in CI and git hooks, and blocks agents from weakening rules or bypassing checks.
+**Tectum** is a zero-infra CLI for TypeScript, JavaScript, Python, and C/C++20/Objective-C++/Metal (`Node >= 20`, `1` runtime dependency, `0` LLM calls) for `Claude Code`, `Codex`, `Cursor`, and `Antigravity`. It gives agents a live ~3 KB architecture map instead of blind search, enforces deterministic SSOT/layer/dataflow gates in CI and git hooks, and blocks agents from weakening rules or bypassing checks.
 
 ---
 
@@ -64,8 +64,8 @@ Works on **both greenfield and existing brownfield repos**: on existing codebase
 # 1. Install (Node >= 20; pure-Python repos can use `npm install -g @078sky/tectum` to avoid adding package.json)
 npm install -D @078sky/tectum
 
-# 2. Auto-detect TS/JS, Python, or mixed roots and scaffold .tectum/contract.json, AGENTS.md, and hook templates
-#    Optional overrides: --lang <typescript|python|both> --src-root <path> --strict
+# 2. Auto-detect TS/JS, Python, C/C++20/ObjC++/Metal, or mixed roots and scaffold .tectum/contract.json, AGENTS.md, and hook templates
+#    Optional overrides: --lang <typescript|python|cpp|both|a,b> --src-root <path> --strict
 npx tectum init
 
 # 3. Orient before editing unfamiliar or multi-file areas
@@ -175,18 +175,20 @@ Tectum's starter contract organizes codebases into strict one-way **Architectura
 ![Tectum Layered Architecture and Language Support](https://raw.githubusercontent.com/078sky/tectum/main/docs/assets/architecture-layers.svg)
 
 <details>
-<summary><strong>Detailed language support matrix (TypeScript/JS vs Python)</strong></summary>
+<summary><strong>Detailed language support matrix (TypeScript/JS vs Python vs C/C++20/ObjC++/Metal)</strong></summary>
 
-| Capability | TypeScript / JavaScript | Python (`python3` stdlib `ast`) |
-|---|---|---|
-| Dependency graph, layers, `isolated_siblings`, `parse_error` | **Full** (`tsconfig`/`jsconfig`, monorepo workspaces, CJS/ESM/AMD) | **Full** (relative imports, packages, `__init__.py`, PEP 420) |
-| Cycles (Tarjan SCC + Johnson: runtime vs type-only) | **Full** | **Full** (`if TYPE_CHECKING:`) |
-| Structural dedup (`type_duplicate`, `function_clone`, `duplicate_constant`) | **Full** (`interface`, `Readonly<{...}>`, Zod, classes) | **Full** (`dataclass`, Pydantic, `TypedDict`, classes) |
-| Hygiene (`silent_except`, resource leaks, size caps, `public_api_boundary`) | **Full** | **Full** + cross-file `broken_call` (kwargs / tuple unpack) |
-| Entry doors (`compact`, `flow`) | **Full** (HTTP/Express/Hono, tRPC, Next.js, Remix, Electron IPC, CLI) | **Full** (FastAPI/Flask, Click/Typer, `@mcp.tool`, `__main__`) |
-| **Dataflow map (`flow`: cross-file `callEdges`, `loop-I/O`, types)** | **Full** (TypeScript Compiler API + type inference) | **Full for calls & annotations** (`callEdges`, `loop-I/O`; unannotated values stay `unknown` without `mypy`/`pyright`) |
-| **Single-Writer state (`forbid_multi_writer_state` across files)** | **Full** (`Map`/`Set`, Zustand, nanostores, module globals) | **Full** (module collections, `global` singletons, cross-file mutations) |
-| Anti-weakening `ratchet` on `.tectum/contract.json` & `baseline.json` + `git-guard` | **Full** (optional local Lean 4 5-property DRT oracle) | **Full** |
+| Capability | TypeScript / JavaScript | Python (`python3` stdlib `ast`) | C / C++20 / ObjC++ / Metal (`libclang`) |
+|---|---|---|---|
+| Dependency graph, layers, `isolated_siblings`, `parse_error` | **Full** (`tsconfig`/`jsconfig`, monorepo workspaces, CJS/ESM/AMD) | **Full** (relative imports, packages, `__init__.py`, PEP 420) | **Full** (`#include`/`#import`/`@import`, C++20 modules, `compile_commands.json` + CMake include discovery) |
+| Cycles (Tarjan SCC + Johnson: runtime vs type-only) | **Full** | **Full** (`if TYPE_CHECKING:`) | **Full** (header/module/shader dependency graph) |
+| Structural dedup (`type_duplicate`, `function_clone`, `duplicate_constant`) | **Full** (`interface`, `Readonly<{...}>`, Zod, classes) | **Full** (`dataclass`, Pydantic, `TypedDict`, classes) | **Full** (`struct`/`class`/`union`, template-specialization identity, ABI padding filter, header-hoist FIX hints) |
+| Hygiene (`silent_except`, resource leaks, size caps, `public_api_boundary`, `low_cohesion_module`) | **Full** | **Full** + cross-file `broken_call` (kwargs / tuple unpack) | **Full** (`fopen`/`dlopen`/Metal encoders & command buffers, private `detail`/`internal` headers, `catch (...)`) |
+| Entry doors (`compact`, `flow`) | **Full** (HTTP/Express/Hono, tRPC, Next.js, Remix, Electron IPC, CLI) | **Full** (FastAPI/Flask, Click/Typer, `@mcp.tool`, `__main__`) | **Full** (`main()`, `extern "C"`, Metal `kernel`/`vertex`/`fragment`/`mesh`/`object` shaders) |
+| **Dataflow map (`flow`: cross-file `callEdges`, `loop-I/O`, types)** | **Full** (TypeScript Compiler API + type inference) | **Full for calls & annotations** (`callEdges`, `loop-I/O`; unannotated values stay `unknown` without `mypy`/`pyright`) | **Full** (libclang USR call resolution, host→Metal shader dispatch links, POSIX/ObjC I/O effects) |
+| **Single-Writer state (`forbid_multi_writer_state` across files)** | **Full** (`Map`/`Set`, Zustand, nanostores, module globals) | **Full** (module collections, `global` singletons, cross-file mutations) | **Full** (globals, `extern`, class statics, TU-scoped `static`, function-local `static`/`thread_local`) |
+| Anti-weakening `ratchet` on `.tectum/contract.json` & `baseline.json` + `git-guard` | **Full** (optional local Lean 4 5-property DRT oracle) | **Full** | **Full** |
+
+> **C/C++/ObjC++/Metal prerequisite:** requires system `libclang` (macOS: `xcode-select --install`; Ubuntu/Debian: `sudo apt-get install libclang-dev`; Windows: LLVM; or `TECTUM_LIBCLANG=/path/to/libclang`). Pure TS/JS/Python repos do **not** require `libclang`.
 
 </details>
 
@@ -212,18 +214,18 @@ const contract = loadContract(".");
 const result = evaluateContract(".", contract, { extractors: [goExtractor] });
 ```
 
-- **Built-in language adapter (PRs welcome):** Add an isolated adapter under `src/extractors/languages/<lang>/index.ts`, register it in `src/extractors/registry.ts`, and include RED-proof tests — see the 8-step guide in [`docs/ARCHITECTURE.md#adding-a-new-language`](https://github.com/078sky/tectum/blob/main/docs/ARCHITECTURE.md#adding-a-new-language).
+- **Built-in language adapter (PRs welcome):** Add an isolated adapter under `src/extractors/languages/<lang>/index.ts` backed by the language's official compiler or standard AST API (never a homemade lexer/regex parser), register it in `src/extractors/registry.ts`, and include RED-proof tests — see the checklist in [`docs/ARCHITECTURE.md#adding-a-new-language`](https://github.com/078sky/tectum/blob/main/docs/ARCHITECTURE.md#adding-a-new-language).
 
 ### How `tectum` Fits Your Stack
 
 `tectum` **does not replace** your compiler, linter, or dead-code detector — it enforces the architectural layer on top of them:
 
-| Responsibility | TypeScript / JavaScript | Python |
-|---|---|---|
-| Types & local unused variables | `tsc --noEmit` (`noUnusedLocals`) | `pyright` / `mypy` |
-| Lint, style & security patterns | `biome` / `eslint` | `ruff check --select F,B,S` |
-| Dead files, exports & dependencies | `knip` | `vulture` |
-| **Architecture, AI map, SSOT/dedup, dataflow & `ratchet`** | **`tectum`** | **`tectum`** |
+| Responsibility | TypeScript / JavaScript | Python | C / C++20 / ObjC++ / Metal |
+|---|---|---|---|
+| Types & local unused variables | `tsc --noEmit` (`noUnusedLocals`) | `pyright` / `mypy` | `clang++` / `xcrun metal` (`-Wall -Wextra`) |
+| Lint, style & security patterns | `biome` / `eslint` | `ruff check --select F,B,S` | `clang-tidy` / `cppcheck` |
+| Dead files, exports & dependencies | `knip` | `vulture` | linker (`-Wl,--gc-sections`) / `include-what-you-use` |
+| **Architecture, AI map, SSOT/dedup, dataflow & `ratchet`** | **`tectum`** | **`tectum`** | **`tectum`** |
 
 ---
 

@@ -7,7 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
-import { DEFAULT_CONTRACT_REL, findRepoRoot, getHooksConfig, loadContract, readTectumVersion } from "./core/contract.ts";
+import { CANON_LANG_ALIASES, DEFAULT_CONTRACT_REL, findRepoRoot, getHooksConfig, loadContract, readTectumVersion } from "./core/contract.ts";
 import { globHasTraversal } from "./core/glob.ts";
 import type { JsonObject } from "./core/ir.ts";
 import { buildBaselinePayload, DEFAULT_BASELINE_REL } from "./core/ratchet.ts";
@@ -24,14 +24,14 @@ import {
   stampWrite,
   verifyCommitRange,
 } from "./guards/git-guard.ts";
-import { initProject } from "./templates/scaffold.ts";
+import { initProject, type TectumLang } from "./templates/scaffold.ts";
 
 const CLI_HELP = [
   "Usage: tectum <command> [options]",
   "",
   "Commands:",
   "  init         Scaffold .tectum/contract.json, .githooks/*, .agents/hooks.json, AGENTS.md",
-  "               Options: --lang <typescript|python|both> --src-root <path> --no-tests --no-baseline --strict --install-hooks --force --root <dir>",
+  "               Options: --lang <typescript|python|cpp|both|a,b> --src-root <path> --no-tests --no-baseline --strict --install-hooks --force --root <dir>",
   "  compact      Render compact architecture & hub map (alias: map)",
   "  area <topic> Render focused area card (matching files, exports, callers)",
   "  flow [q]     Render dataflow map (entry doors, typed call pipelines, loop-I/O, state R/W)",
@@ -265,7 +265,7 @@ function runAgentGuardCli(rest: readonly string[]): number {
 
 function runInitCli(rest: readonly string[]): number {
   if (hasHelpFlag(rest)) {
-    console.log("Usage: tectum init [--lang <typescript|python|both>] [--src-root <path>] [--no-tests] [--no-baseline] [--strict] [--install-hooks] [--force] [--root <dir>]");
+    console.log("Usage: tectum init [--lang <typescript|python|cpp|both|a,b>] [--src-root <path>] [--no-tests] [--no-baseline] [--strict] [--install-hooks] [--force] [--root <dir>]");
     return 0;
   }
   let parsed: ReturnType<typeof parseArgs>;
@@ -291,14 +291,19 @@ function runInitCli(rest: readonly string[]): number {
   }
   const v = parsed.values;
   const repoRoot = typeof v.root === "string" ? path.resolve(v.root) : findRepoRoot();
-  let lang: "typescript" | "python" | "both" | undefined;
+  let lang: TectumLang | "both" | TectumLang[] | undefined;
   if (typeof v.lang === "string") {
     const rawLang = v.lang.trim().toLowerCase();
-    if (rawLang === "typescript" || rawLang === "python" || rawLang === "both") lang = rawLang;
-    else if (rawLang === "typescript,python" || rawLang === "python,typescript") lang = "both";
+    if (rawLang === "both") lang = "both";
     else {
-      console.error(`Unsupported --lang '${v.lang}' (expected 'typescript', 'python', or 'both')`);
-      return 2;
+      const parts = rawLang.split(",").map((s) => s.trim()).filter(Boolean);
+      const resolved = [...new Set(parts.map((p) => (Object.hasOwn(CANON_LANG_ALIASES, p) ? CANON_LANG_ALIASES[p] : undefined)))];
+      if (resolved.length === 0 || resolved.some((x) => x !== "typescript" && x !== "python" && x !== "cpp")) {
+        console.error(`Unsupported --lang '${v.lang}' (expected 'typescript', 'python', 'cpp', 'both', or comma-separated list)`);
+        return 2;
+      }
+      const typed = resolved as TectumLang[];
+      lang = typed.length === 1 ? typed[0]! : typed;
     }
   }
   let srcRoot: string | undefined;
@@ -525,16 +530,15 @@ function isInvokedAsMain(): boolean {
   const entry = process.argv[1];
   if (!entry) return false;
   const realOrAbs = (p: string): string => {
-    try {
-      return fs.realpathSync(p);
-    } catch {
-      // allow-swallow nonexistent path falls back to lexical path.resolve
-      return path.resolve(p);
-    }
+    try { return fs.realpathSync(p); } catch { /* allow-swallow nonexistent path falls back to lexical path.resolve */ return path.resolve(p); }
   };
   return realOrAbs(fileURLToPath(import.meta.url)) === realOrAbs(entry);
 }
 
 if (isInvokedAsMain()) {
+  process.stdout.on("error", (err: NodeJS.ErrnoException) => {
+    if (err.code === "EPIPE") process.exit(0);
+    throw err;
+  });
   process.exitCode = runCli(process.argv.slice(2));
 }

@@ -30,6 +30,7 @@ import {
   isNonEntryLibraryFile,
   normalizeBaseTypeName,
 } from "../gateway-checks.ts";
+import { buildCppHeaderImplMap } from "./cpp-reachability.ts";
 
 export const TRIVIAL_METHOD_BASES = new Set(["object", "ABC", "Generic", "BaseModel"]);
 export const LIFECYCLE_METHOD_NAMES = new Set([
@@ -246,6 +247,7 @@ interface ReachState {
   readonly scanRoots: readonly string[];
   readonly mainGuardSpans: ReadonlyMap<string, readonly { readonly start: number; readonly end: number }[]>;
   readonly classByFile: ReadonlyMap<string, ReadonlyMap<string, TypeFact>>;
+  readonly globalCppClasses: ReadonlyMap<string, TypeFact>;
   readonly methodsByName: ReadonlyMap<string, readonly { readonly file: string; readonly scope: string }[]>;
   readonly callEdgesByScope: ReadonlyMap<string, readonly CallEdge[]>;
   readonly liveScopes: Set<string>;
@@ -285,6 +287,7 @@ function computeReachableProdFiles(
     if (!Object.hasOwn(graph.files, e.from) || !Object.hasOwn(graph.files, e.to) || isTestOnly(e.from) || isTestOnly(e.to)) continue;
     pushMap(prodAdj, e.from, e.to);
   }
+  const cppHeaderImpls = buildCppHeaderImplMap(graph, graph.edges, isTestOnly);
   const reachable = new Set<string>();
   const q: string[] = [];
   const enqueue = (rel: string): void => {
@@ -303,6 +306,7 @@ function computeReachableProdFiles(
         dir = parent;
       }
     }
+    for (const imp of cppHeaderImpls.get(cur) ?? []) enqueue(imp);
     for (const nxt of prodAdj.get(cur) ?? []) enqueue(nxt);
   }
   return reachable;
@@ -392,11 +396,12 @@ function seedLiveScopes(
           state.markScopeLive(rel, fn.name);
         }
       } else if (!fn.topLevel && fn.owner) {
-        const cls = cmap.get(fn.owner);
+        const cls = cmap.get(fn.owner) ?? ((info.language === "cpp" || info.language === "objcpp" || info.language === "metal") ? state.globalCppClasses.get(fn.owner) : undefined);
         const hasNonTrivialBase = Boolean(cls?.bases.some((b) => { const nb = normalizeBaseTypeName(b); return nb.length > 0 && !TRIVIAL_METHOD_BASES.has(nb); }));
         const isDunder = fn.name.startsWith("__") && fn.name.endsWith("__");
         if (
           fn.hasCustomDecorator || fn.isAccessor || (isDunder && fn.name !== "__init__") ||
+          fn.kind === "constructor" || fn.kind === "destructor" || fn.name.startsWith("~") || fn.name.startsWith("operator") ||
           (LIFECYCLE_METHOD_NAMES.has(fn.name) && fn.name !== "constructor") || fn.name.startsWith("visit_") ||
           doorFnKeys.has(`${rel}\0${fn.name}`) || doorFnKeys.has(`${rel}\0${fn.owner}.${fn.name}`) || hasNonTrivialBase
         ) {
@@ -536,13 +541,20 @@ export function computeLiveSymbols(
   const mainGuardSpans = buildMainGuardSpans(graph);
 
   const classByFile = new Map<string, Map<string, TypeFact>>();
+  const globalCppClasses = new Map<string, TypeFact>();
   const methodsByName = new Map<string, { readonly file: string; readonly scope: string }[]>();
   const allFiles = Object.keys(graph.files).sort(cmpStr);
   for (const rel of allFiles) {
     if (isTestOnly(rel)) continue;
     const info = ownGet(graph.files, rel)!;
     const cmap = new Map<string, TypeFact>();
-    for (const t of info.types) if (t.kind === "class" && !t.local) cmap.set(t.name, t);
+    const isCppLang = info.language === "cpp" || info.language === "objcpp" || info.language === "metal";
+    for (const t of info.types) {
+      if ((t.kind === "class" || t.kind === "struct" || t.kind === "interface") && !t.local) {
+        cmap.set(t.name, t);
+        if (isCppLang && !globalCppClasses.has(t.name)) globalCppClasses.set(t.name, t);
+      }
+    }
     classByFile.set(rel, cmap);
     for (const fn of info.functions) {
       if (!fn.topLevel && fn.owner) pushMap(methodsByName, fn.name, { file: rel, scope: `${fn.owner}.${fn.name}` });
@@ -585,6 +597,10 @@ export function computeLiveSymbols(
     }
     const localNm = resolveLocalExportTarget(graph, file, name);
     markScopeLive(file, localNm);
+    if (localNm.includes("::")) {
+      const leaf = localNm.slice(localNm.lastIndexOf("::") + 2);
+      if (leaf) markScopeLive(file, leaf);
+    }
     if (classByFile.get(file)?.has(localNm)) { markScopeLive(file, `${localNm}.__init__`); markScopeLive(file, `${localNm}.constructor`); }
   };
   const activateAllPublic = (file: string, starOnly = false): void => {
@@ -604,7 +620,7 @@ export function computeLiveSymbols(
   };
 
   const state: ReachState = {
-    graph, scanRoots, mainGuardSpans, classByFile, methodsByName, callEdgesByScope,
+    graph, scanRoots, mainGuardSpans, classByFile, globalCppClasses, methodsByName, callEdgesByScope,
     liveScopes, liveMemberNames, queue,
     markScopeLive, markMemberLive, activateSymbol, activateAllPublic,
   };

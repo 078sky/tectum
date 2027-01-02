@@ -1,6 +1,6 @@
 {
   "name": "@078sky/tectum",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "Deterministic architecture map, dataflow IR, SSOT gate, and anti-weakening ratchet for AI-assisted codebases.",
   "license": "MIT",
   "author": "078sky",
@@ -19,6 +19,9 @@
     "ai-agents",
     "typescript",
     "python",
+    "cpp",
+    "c++",
+    "metal",
     "ratchet",
     "git-hooks"
   ],

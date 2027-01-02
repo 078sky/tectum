@@ -11,22 +11,48 @@ const REGEX_META_RE = /[.*+?^${}()|[\]\\]/g;
 const CANON_TYPE_ALIASES: Readonly<Record<string, string>> = {
   str: "str",
   string: "str",
+  string_view: "str",
+  u8string: "str",
+  wstring: "str",
+  nsstring: "str",
+  cfstringref: "str",
   substring: "str",
   int: "int",
   int8: "int",
   int16: "int",
   int32: "int",
   int64: "int",
+  int8_t: "int",
+  int16_t: "int",
+  int32_t: "int",
+  int64_t: "int",
   bigint: "int",
   uint: "int",
   uint8: "int",
   uint16: "int",
   uint32: "int",
   uint64: "int",
+  uint8_t: "int",
+  uint16_t: "int",
+  uint32_t: "int",
+  uint64_t: "int",
+  ushort: "int",
+  uchar: "int",
+  ulong: "int",
+  size_t: "int",
+  ssize_t: "int",
+  ptrdiff_t: "int",
+  intptr_t: "int",
+  uintptr_t: "int",
+  nsinteger: "int",
+  nsuinteger: "int",
   usize: "int",
   isize: "int",
   float: "float",
   double: "float",
+  half: "float",
+  bfloat: "float",
+  cgfloat: "float",
   float32: "float",
   float64: "float",
   timeinterval: "float",
@@ -36,10 +62,18 @@ const CANON_TYPE_ALIASES: Readonly<Record<string, string>> = {
   bytes: "bytes",
   bytearray: "bytes",
   data: "bytes",
+  nsdata: "bytes",
+  nsmutabledata: "bytes",
+  mtlbuffer: "bytes",
   uint8array: "bytes",
   buffer: "bytes",
   list: "list",
   array: "list",
+  vector: "list",
+  span: "list",
+  deque: "list",
+  nsarray: "list",
+  nsmutablearray: "list",
   sequence: "list",
   tuple: "list",
   readonlyarray: "list",
@@ -48,7 +82,14 @@ const CANON_TYPE_ALIASES: Readonly<Record<string, string>> = {
   mapping: "dict",
   record: "dict",
   map: "dict",
+  unordered_map: "dict",
+  flat_map: "dict",
+  nsdictionary: "dict",
+  nsmutabledictionary: "dict",
   set: "set",
+  unordered_set: "set",
+  nsset: "set",
+  nsmutableset: "set",
   frozenset: "set",
   any: "",
   object: "",
@@ -83,7 +124,40 @@ const TEST_FILE_SUFFIXES = [
   ".test.cjs",
   ".spec.cjs",
   "-test.cjs",
+  "_test.c",
+  "_tests.c",
+  ".test.c",
+  "Test.c",
+  "_test.cpp",
+  "_test.cc",
+  "_test.cxx",
+  "_test.mm",
+  "_test.m",
+  "_tests.cpp",
+  "_tests.cc",
+  "_tests.mm",
+  ".test.cpp",
+  ".test.mm",
+  "Test.cpp",
+  "Tests.cpp",
+  "Test.mm",
+  "Tests.mm",
 ] as const;
+
+const CPP_NON_INCLUDABLE_SOURCE_RE = /\.(?:cpp|cc|cxx|c|mm|m|metal)$/i;
+const CPP_ABI_PADDING_RE = /^_*(?:reserved|pad|unused)_*\d*_*$|^_*padding_*\d+_*$|^_+padding_*$/i;
+const GENERIC_ABI_PADDING_RE = /^_*(?:reserved|pad|padding|unused)_*\d+_*$|^_+(?:reserved|pad|padding|unused)_*$/i;
+
+export function isNonIncludableCppSource(relPath: string): boolean {
+  return CPP_NON_INCLUDABLE_SOURCE_RE.test(relPath);
+}
+
+export function isAbiPaddingFieldName(name: string, language: string): boolean {
+  if (language === "cpp" || language === "objcpp" || language === "metal") {
+    return CPP_ABI_PADDING_RE.test(name);
+  }
+  return GENERIC_ABI_PADDING_RE.test(name);
+}
 
 export function escapeRegex(text: string): string {
   return text.replace(REGEX_META_RE, "\\$&");
@@ -298,15 +372,36 @@ export function canonicalFieldType(rawTy: string): string {
   if (single.startsWith("[") && single.endsWith("]")) {
     return single.includes(":") ? "dict" : "list";
   }
-  const idx = single.search(/[[<]/);
-  let base = (idx === -1 ? single : single.slice(0, idx)).trim().toLowerCase();
+  const cleaned = single
+    .replace(/^(?:(?:const|volatile|mutable|device|constant|thread|threadgroup|__strong|__weak|nullable|nonnull)\s+)+/i, "")
+    .replace(/[\s*&]+$/g, "")
+    .trim();
+  const idx = cleaned.search(/[[<]/);
+  let base = (idx === -1 ? cleaned : cleaned.slice(0, idx)).trim().toLowerCase();
+  if (base.includes("::")) {
+    base = base.slice(base.lastIndexOf("::") + 2);
+  }
   if (base.includes(".")) {
     base = base.slice(base.lastIndexOf(".") + 1);
   }
-  return Object.hasOwn(CANON_TYPE_ALIASES, base) ? (CANON_TYPE_ALIASES[base] ?? base) : base;
+  const canonBase = Object.hasOwn(CANON_TYPE_ALIASES, base) ? (CANON_TYPE_ALIASES[base] ?? base) : base;
+  // Preserve C/C++/Metal fixed-size array extents (e.g. `float[32]` vs `float[64]`, `half[kM*kN]`) so distinct tile/SMEM layouts never collide.
+  if (idx !== -1 && cleaned[idx] === "[") {
+    const suffix = cleaned.slice(idx).trim();
+    if (
+      /^(?:\[[^[\]"']+\])+$/.test(suffix) &&
+      !["list", "dict", "set", "optional", "union", "callable", "iterable", "annotated", "literal", "classvar", "final", "type", "tuple", "sequence", "mapping", "record", "readonly"].includes(base) &&
+      canonBase !== "list" &&
+      canonBase !== "dict" &&
+      canonBase !== "set"
+    ) {
+      return `${canonBase}${suffix.replace(/\s+/g, "").toLowerCase()}`;
+    }
+  }
+  return canonBase;
 }
 
-// COUPLED: test.path-match keep aligned with _TEST_PATH_RE in src/extractors/languages/python/_py_parser.py
+// COUPLED: test.path-match keep aligned with _TEST_PATH_RE in src/extractors/languages/python/_py_parser.py and TEST_PATH_RE in src/extractors/languages/cpp/_clang_decls.py
 export function isTestFilePath(relPath: string): boolean {
   const parts = relPath.replaceAll("\\", "/").split("/");
   if (parts.slice(0, -1).some((d) => d === "__tests__" || d === "tests" || d === "test" || d === "__mocks__" || d === "__fixtures__")) {

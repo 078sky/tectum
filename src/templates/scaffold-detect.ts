@@ -6,8 +6,11 @@ import path from "node:path";
 import { normalizeContractRootPath } from "../core/contract.ts";
 import { isTestFilePath, matchGlob } from "../core/glob.ts";
 import { cmpStr } from "../core/graph.ts";
+import type { TectumLang } from "./detect.ts";
 
 const PY_MAIN_GUARD_RE = /if\s+__name__\s*==\s*["']__main__["']\s*:/;
+const CPP_MAIN_FN_RE = /(?:^|\n)\s*(?:int|auto)\s+main\s*\(/;
+const CMAKE_ADD_EXEC_RE = /add_executable\s*\(([^)]+)\)/gi;
 const ROOT_PY_SKIP = new Set(["setup.py", "conftest.py", "noxfile.py", "fabfile.py"]);
 const SKIP_ENTRY_DIRS = new Set([
   "dist", "build", "out", "node_modules", ".git", ".venv", "venv", "env",
@@ -16,6 +19,7 @@ const SKIP_ENTRY_DIRS = new Set([
 ]);
 const TS_ENTRY_NAMES = ["cli.ts", "cli.js", "main.ts", "main.js", "app.ts", "app.js", "server.ts", "server.js"] as const;
 const PY_ENTRY_NAMES = ["cli.py", "main.py", "__main__.py", "app.py", "server.py"] as const;
+const CPP_ENTRY_NAMES = ["main.cpp", "main.cc", "main.mm", "cli.cpp", "cli.mm", "app.cpp", "app.mm", "server.cpp", "server.mm"] as const;
 const JS_EXT_RE = /\.(?:[cm]?js|jsx)$/;
 const SRC_EXT_CANDS = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"] as const;
 const BUILD_OUT_RE = /^(?:dist|build|out|lib)\//;
@@ -154,9 +158,38 @@ function detectPackageJsonEntrypoints(ctx: DetectCtx): string[] {
   return out;
 }
 
+function detectCmakeEntrypoints(ctx: DetectCtx): string[] {
+  const cmakePaths = new Set<string>([path.join(ctx.repoRoot, "CMakeLists.txt")]);
+  for (const sr of ctx.scanRoots) {
+    const nr = normalizeContractRootPath(sr);
+    if (nr && nr !== ".") cmakePaths.add(path.join(ctx.repoRoot, nr, "CMakeLists.txt"));
+  }
+  const out: string[] = [];
+  for (const cmPath of cmakePaths) {
+    if (!fs.existsSync(cmPath)) continue;
+    let raw: string;
+    try { raw = fs.readFileSync(cmPath, "utf-8"); } catch { /* allow-swallow unreadable CMakeLists */ continue; }
+    const baseRelDir = normalizeContractRootPath(path.relative(ctx.repoRoot, path.dirname(cmPath)));
+    const pfx = baseRelDir === "." ? "" : `${baseRelDir}/`;
+    const cleaned = raw.replace(/#[^\n]*/g, "");
+    for (const m of cleaned.matchAll(CMAKE_ADD_EXEC_RE)) {
+      const toks = (m[1] ?? "").split(/\s+/).map((t) => t.replace(/^["']|["']$/g, "")).filter(Boolean);
+      const srcs = toks.slice(1).filter((t) => /\.(?:cpp|cc|cxx|mm|m|c)$/i.test(t) && !t.includes("$"));
+      for (const s of srcs) {
+        const hit = isExistingInScanRoots(ctx, `${pfx}${s}`);
+        if (!hit) continue;
+        try {
+          if (CPP_MAIN_FN_RE.test(fs.readFileSync(path.join(ctx.repoRoot, hit), "utf-8"))) out.push(hit);
+        } catch { /* allow-swallow unreadable cpp source skipped */ }
+      }
+    }
+  }
+  return out;
+}
+
 export function detectEntryDoorCandidates(
   repoRoot: string,
-  languages: readonly ("typescript" | "python")[],
+  languages: readonly TectumLang[],
   scanRoots: readonly string[],
   scanExtensions: readonly string[] = [],
   scanExcludes: readonly string[] = [],
@@ -183,12 +216,18 @@ export function detectEntryDoorCandidates(
   if (languages.includes("typescript")) {
     for (const hit of detectPackageJsonEntrypoints(ctx)) add(hit);
   }
+  if (languages.includes("cpp")) {
+    for (const hit of detectCmakeEntrypoints(ctx)) add(hit);
+  }
 
   for (const sr of scanRoots) {
     const nr = normalizeContractRootPath(sr);
     const pfx = nr === "." ? "" : `${nr}/`;
     if (languages.includes("typescript")) {
       for (const nm of TS_ENTRY_NAMES) add(isExistingInScanRoots(ctx, `${pfx}${nm}`));
+    }
+    if (languages.includes("cpp")) {
+      for (const nm of CPP_ENTRY_NAMES) add(isExistingInScanRoots(ctx, `${pfx}${nm}`));
     }
     if (languages.includes("python")) {
       for (const nm of PY_ENTRY_NAMES) add(isExistingInScanRoots(ctx, `${pfx}${nm}`));

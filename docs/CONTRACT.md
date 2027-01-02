@@ -12,10 +12,10 @@ All schema validation is **fail-closed**: invalid types, unknown exception categ
 |---|---|---|---|---|
 | `schema_version` | `number` | `2` (from `init`) | Informational | Contract format version (`2`). |
 | `description` | `string` | — | Unrestricted | Human-readable summary of the contract. |
-| `languages` | `string[]` | Inferred from `scan_extensions` | Non-shrinking | Active extractors. Aliases (`ts`, `tsx`, `js`, `jsx`, `javascript` → `"typescript"`; `py` → `"python"`) are canonicalized. |
+| `languages` | `string[]` | Inferred from `scan_extensions` | Non-shrinking | Active extractors (`"typescript"`, `"python"`, `"cpp"`). Aliases (`ts`/`tsx`/`js`/`jsx`/`javascript` → `"typescript"`; `py` → `"python"`; `c`/`c++`/`cxx`/`cc`/`objcpp`/`objc++`/`objective-c++`/`mm`/`metal`/`msl` → `"cpp"`) are canonicalized. Unsupported languages fail closed (`contract_schema`). |
 | `scan_roots` | `string[]` | Required (`["src"]` fallback in FS helper; empty fails `scan_zero_files`) | Non-shrinking, non-empty | Repo-relative directories or files to scan (no `..` or absolute paths). |
 | `test_roots` | `string[]` | `[]` | Non-growing | Optional repo-relative test directories indexed for map views (`area`/`flow`) while excluded from production-only hygiene/naming caps. |
-| `scan_extensions` | `string[]` | `[".ts", ".tsx", ".py"]` | Non-shrinking | File extensions included in graph extraction. |
+| `scan_extensions` | `string[]` | Inferred from `languages` (`[".ts", ".tsx", ".py"]` when omitted) | Non-shrinking | File extensions included in graph extraction. Extensions unhandled by active extractors fail closed (`contract_schema`). |
 | `scan_excludes` | `string[]` | `["**/.build/**", "**/DerivedData/**", "**/.venv/**", "**/__pycache__/**", "**/node_modules/**", "**/dist/**", "**/.claude/**"]` | Non-growing | POSIX globs excluded from scanning. Does not hide governance or TS/JS resolution config files from `git-guard` partial-index checks. |
 | `layers` | `Layer[]` | **Required (non-empty)** | Monotonic (partitioning allowed) | Ordered layer definitions; **first matching glob wins**. |
 | `isolated_siblings` | `string[]` | `[]` | Non-shrinking | Directory prefixes ending with `/*` whose sibling subdirectories cannot import each other. |
@@ -72,8 +72,8 @@ Array of glob prefixes ending in `/*` (for example, `["src/extractors/languages/
 
 Tectum runs iterative Tarjan SCC + Johnson elementary-cycle enumeration:
 
-- **Runtime value cycles** are always forbidden across the entire repository (`cycle`) unless explicitly listed in `allowed_cycles` or `exceptions.cycles`.
-- **Type-only cycles** (`import type` in TS/JS, `if TYPE_CHECKING:` in Python) are forbidden whenever a cycle touches a file matching `frozen` or lies within `strict_type_cycle_layers`.
+- **Runtime value cycles** (top-level eager imports) are always forbidden across the entire repository (`cycle`) unless explicitly listed in `allowed_cycles` or `exceptions.cycles` — no separate flag is needed.
+- **Type-only & lazy-import cycles** (`import type` in TS/JS, `if TYPE_CHECKING:` or function-scoped lazy `def ...: import ...` in Python) are forbidden whenever a cycle touches a file matching `frozen` or lies within `strict_type_cycle_layers` (use `hygiene.forbid_inline_imports_layers` to ban function-scoped imports directly).
 - Each entry in `allowed_cycles` (and `exceptions.cycles`) has:
   - `files` (`string[]`, `>= 2` paths)
   - `kind` (`"type"`, optional): permits only a type-only cycle; escalating to a runtime value cycle fails `cycle`.
@@ -215,6 +215,7 @@ Array of regex guardrails over arbitrary repo files:
 | `forbid_silent_except` | `boolean` | `false` | `silent_except` | Flags broad silent `catch` / `except` blocks in non-test files unless annotated with `allow-swallow`. |
 | `forbid_inline_imports_layers` | `string[]` | `[]` | `inline_import` | Layer IDs forbidding function-scoped / inline imports. |
 | `forbid_missing_context_manager` | `boolean` | `false` | `missing_context_manager`, `unclosed_resource` | Flags resource-acquiring classes without cleanup and unclosed resources in non-test files. |
+| `forbid_unclosed_resources` | `boolean` | `false` | `unclosed_resource` | Independently flags unclosed resources in non-test files (also enabled by `forbid_missing_context_manager`). |
 | `forbid_private_imports` | `boolean` | `false` | `private_import` | Flags imports of `_private` symbols in non-test files. |
 | `forbid_sys_path_mutation` | `boolean` | `false` | `sys_path_mutation` | Flags `sys.path` mutations in non-test Python files. |
 | `forbid_hardcoded_user_paths` | `boolean` | `false` (`true` in `init`) | `hardcoded_user_path` | Flags hardcoded `/Users/<name>/`, `/home/<name>/`, `C:\Users\<name>\`, or `file:///(Users\|home\|mnt\|root)/...` paths in non-test source files and non-code files matched by `coupled_extra_globs`. |
@@ -230,6 +231,9 @@ Array of regex guardrails over arbitrary repo files:
 | `forbid_dead_default_flags_layers` | `string[]` | `[]` | `dead_default_flag` | Layer IDs flagging public top-level functions with boolean default-`False`/`false` parameters (including TS options-object defaults) that are called in production (`>= 1` call site) yet never enabled across any production call site (conservatively honors `**kwargs`, `*args`/`...spread`, dynamic expressions, and callback references; ignores non-entrypoint `main()` calls when `strict_entry_doors` is true). |
 | `strict_entry_doors` | `boolean` | `false` | `hygiene` (schema) | Requires non-empty `contract.entry_doors`; disables auto-detected door and local `main()` escape hatches inside checked library layers across `orphan_module`, `unused_export`, `unused_method`, `dead_default_flag`, and `write_only_field`. |
 | `forbid_unscanned_source_dirs` | `boolean` | `false` (`true` in `init --strict`) | `unscanned_source_dir` | Fails closed (non-baselinable) when top-level source directories exist outside `scan_roots` / `test_roots` (same detector as the non-blocking notice). |
+| `forbid_low_cohesion_modules` | `boolean` | `false` | `low_cohesion_module` | Language-agnostic grab-bag detector flagging high-fan-in modules whose consumers split into disjoint symbol clusters. |
+| `min_cohesion_fan_in` | `integer > 0` | `6` | — | Minimum distinct production consumers before `forbid_low_cohesion_modules` evaluates a module (non-increasing under ratchet once enabled). |
+| `max_cohesion_components` | `integer > 0` | `2` | — | Maximum disjoint consumer clusters (`>= 2` consumers each) allowed per module before emitting `low_cohesion_module` (non-increasing under ratchet once enabled). |
 
 ---
 

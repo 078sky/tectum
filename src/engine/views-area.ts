@@ -11,10 +11,12 @@ import {
   formatListPreview,
   identHasToken,
   isEmptyPackageMarker,
+  isExactSymPath,
   isReexportOrLazyBarrel,
   isTestFile,
   matchesQueryOrTokens,
   normQuery,
+  normSymPath,
   ownGet,
   parseTargetQuery,
   queryBigrams,
@@ -22,6 +24,7 @@ import {
   renderSymbolImportersLines,
   shortQueryTokens,
   sortProdFirst,
+  splitFileSymKey,
   splitQueryTokens,
   type SubtypeRef,
 } from "./views-query.ts";
@@ -32,52 +35,53 @@ function fileMatchesQuery(f: FileInfo, nq: string): { readonly hit: boolean; rea
   const base = normQuery(path.posix.basename(f.path));
   const stem = normQuery(path.posix.basename(f.path, path.posix.extname(f.path)));
   const mod = normQuery(f.module ?? "");
-  const dotIdx = nq.indexOf(".");
-  const dotLhs = dotIdx > 0 ? nq.slice(0, nq.lastIndexOf(".")) : "";
-  const dotRhs = dotIdx > 0 ? nq.slice(nq.lastIndexOf(".") + 1) : "";
+  const nqSym = normSymPath(nq);
+  const dotIdx = nqSym.indexOf(".");
+  const dotLhs = dotIdx > 0 ? nqSym.slice(0, nqSym.lastIndexOf(".")) : "";
+  const dotRhs = dotIdx > 0 ? nqSym.slice(nqSym.lastIndexOf(".") + 1) : "";
   const dotModMatch = Boolean(dotLhs && dotRhs) && (stem === dotLhs || (mod.length > 0 && (mod === dotLhs || mod.endsWith(`.${dotLhs}`))));
   const exactDef =
     stem === nq ||
     base === nq ||
     normQuery(f.path) === nq ||
     (mod.length > 0 && (mod === nq || mod.endsWith(`.${nq}`))) ||
-    f.types.some((t) => normQuery(t.name) === nq) ||
-    f.functions.some((fn) => normQuery(fn.name) === nq || (fn.owner !== null && normQuery(`${fn.owner}.${fn.name}`) === nq)) ||
-    f.publicConstants.some((c) => normQuery(c.name) === nq) ||
-    f.highEntropyConstants.some((c) => normQuery(c.name) === nq) ||
-    f.localStates.some((s) => normQuery(s.name) === nq) ||
+    f.types.some((t) => isExactSymPath(t.name, nqSym) || normQuery(t.simpleName) === nqSym) ||
+    f.functions.some((fn) => normQuery(fn.name) === nqSym || (fn.owner !== null && isExactSymPath(`${fn.owner}.${fn.name}`, nqSym))) ||
+    f.publicConstants.some((c) => normQuery(c.name) === nqSym) ||
+    f.highEntropyConstants.some((c) => normQuery(c.name) === nqSym) ||
+    f.localStates.some((s) => isExactSymPath(s.name, nqSym)) ||
     f.publicDecls.some(
       (d) =>
         d.kind !== "property" &&
         d.kind !== "reexport" &&
-        (normQuery(d.name) === nq || (d.kind === "method" && normQuery(d.name).endsWith(`.${nq}`))),
+        (isExactSymPath(d.name, nqSym) || (d.kind === "method" && normSymPath(d.name).endsWith(`.${nqSym}`))),
     ) ||
     (dotModMatch &&
       (f.functions.some((fn) => normQuery(fn.name) === dotRhs) ||
-        f.types.some((t) => normQuery(t.name) === dotRhs) ||
+        f.types.some((t) => normQuery(t.simpleName) === dotRhs || isExactSymPath(t.name, dotRhs)) ||
         f.publicConstants.some((c) => normQuery(c.name) === dotRhs) ||
-        f.publicDecls.some((d) => d.kind !== "property" && normQuery(d.name) === dotRhs)));
+        f.publicDecls.some((d) => d.kind !== "property" && isExactSymPath(d.name, dotRhs))));
   if (exactDef) return { hit: true, rank: isEmptyPackageMarker(f) ? 3 : isReexportOrLazyBarrel(f) ? 1 : 0 };
   const defSub =
     stem.includes(nq) ||
-    f.types.some((t) => normQuery(t.name).includes(nq)) ||
-    f.functions.some((fn) => normQuery(fn.name).includes(nq) || (fn.owner !== null && normQuery(`${fn.owner}.${fn.name}`).includes(nq))) ||
-    f.publicConstants.some((c) => normQuery(c.name).includes(nq)) ||
-    f.localStates.some((s) => normQuery(s.name).includes(nq)) ||
-    f.publicDecls.some((d) => d.kind === "method" && normQuery(d.name).includes(nq));
+    f.types.some((t) => normSymPath(t.name).includes(nqSym)) ||
+    f.functions.some((fn) => normQuery(fn.name).includes(nqSym) || (fn.owner !== null && normSymPath(`${fn.owner}.${fn.name}`).includes(nqSym))) ||
+    f.publicConstants.some((c) => normQuery(c.name).includes(nqSym)) ||
+    f.localStates.some((s) => normSymPath(s.name).includes(nqSym)) ||
+    f.publicDecls.some((d) => d.kind === "method" && normSymPath(d.name).includes(nqSym));
   if (defSub) return { hit: true, rank: 1 };
   const exactField =
-    f.publicDecls.some((d) => d.kind === "property" && (normQuery(d.name) === nq || normQuery(d.name).endsWith(`.${nq}`))) ||
-    f.typeStoredProps.some((p) => !p.inLocalType && (normQuery(p.name) === nq || (p.ownerType !== null && normQuery(`${p.ownerType}.${p.name}`) === nq)));
+    f.publicDecls.some((d) => d.kind === "property" && (isExactSymPath(d.name, nqSym) || normSymPath(d.name).endsWith(`.${nqSym}`))) ||
+    f.typeStoredProps.some((p) => !p.inLocalType && (normQuery(p.name) === nqSym || (p.ownerType !== null && isExactSymPath(`${p.ownerType}.${p.name}`, nqSym))));
   if (exactField) return { hit: true, rank: 2 };
   const sub =
     normQuery(f.path).includes(nq) ||
     (mod.length > 0 && mod.includes(nq)) ||
     normQuery(f.layer ?? "").includes(nq) ||
     f.capabilities.some((c) => normQuery(c.id).includes(nq)) ||
-    f.highEntropyConstants.some((c) => normQuery(c.name).includes(nq)) ||
-    f.publicDecls.some((d) => normQuery(d.name).includes(nq)) ||
-    f.typeStoredProps.some((p) => !p.inLocalType && (normQuery(p.name).includes(nq) || (p.ownerType !== null && normQuery(`${p.ownerType}.${p.name}`).includes(nq))));
+    f.highEntropyConstants.some((c) => normQuery(c.name).includes(nqSym)) ||
+    f.publicDecls.some((d) => normSymPath(d.name).includes(nqSym)) ||
+    f.typeStoredProps.some((p) => !p.inLocalType && (normQuery(p.name).includes(nqSym) || (p.ownerType !== null && normSymPath(`${p.ownerType}.${p.name}`).includes(nqSym))));
   return { hit: sub, rank: 3 };
 }
 
@@ -143,20 +147,31 @@ function scoreMultiTokenFile(info: FileInfo, tokens: readonly string[], joined: 
   return { joinedDef, bigramDefHits, maxSymTokenHits, exactDefHits, pathHits, defHits, hits, bestRank };
 }
 
+function matchesOwnerField(p: { readonly ownerType: string | null; readonly name: string }, symQ: string): boolean {
+  const dot = symQ.lastIndexOf(".");
+  return p.ownerType !== null && dot > 0 && dot < symQ.length - 1 && normSymPath(p.ownerType).includes(symQ.slice(0, dot)) && normQuery(p.name).includes(symQ.slice(dot + 1));
+}
+
+function fileHasSymQuery(f: FileInfo, symQ: string): boolean {
+  return (
+    fileDefNames(f).slice(1).some((nm) => normSymPath(nm).includes(symQ)) ||
+    f.highEntropyConstants.some((c) => normQuery(c.name).includes(symQ)) ||
+    f.typeStoredProps.some((p) => !p.inLocalType && (normQuery(p.name).includes(symQ) || matchesOwnerField(p, symQ)))
+  );
+}
+
 export function matchAreaFiles(graph: GraphIR, topic: string): FileInfo[] {
   const { q, filePart, symPart } = parseTargetQuery(topic);
   const nq = filePart || q;
   const symMatchByFile = new Map<string, boolean>();
   if (q) {
-    const symTarget = symPart || q;
+    const symTarget = normSymPath(symPart || q);
     for (const k of Object.keys(graph.symbolUsedBy)) {
-      const sep = k.indexOf("::");
-      if (sep < 0) continue;
-      const file = k.slice(0, sep);
-      const sym = normQuery(k.slice(sep + 2));
+      if (!k.includes("::")) continue;
+      const [file, rawSym] = splitFileSymKey(k);
       if (filePart && !fileMatchesPart(graph, file, filePart)) continue;
-      if (sym === symTarget) symMatchByFile.set(file, true);
-      else if (sym.includes(symTarget) && !symMatchByFile.has(file)) symMatchByFile.set(file, false);
+      if (isExactSymPath(rawSym, symTarget)) symMatchByFile.set(file, true);
+      else if (normSymPath(rawSym).includes(symTarget) && !symMatchByFile.has(file)) symMatchByFile.set(file, false);
     }
   }
   const isIndexBarrel = (rel: string): boolean => {
@@ -164,9 +179,11 @@ export function matchAreaFiles(graph: GraphIR, topic: string): FileInfo[] {
     return base === "index" || base === "__init__";
   };
   const scored: { readonly info: FileInfo; readonly tier: number; readonly fanIn: number }[] = [];
+  const scopedSymTarget = filePart && symPart ? normSymPath(symPart) : "";
   for (const info of Object.values(graph.files)) {
-    const m = nq ? fileMatchesQuery(info, nq) : { hit: true, rank: 3 as const };
     const symExact = symMatchByFile.get(info.path);
+    if (scopedSymTarget && (!fileMatchesPart(graph, info.path, filePart) || (symExact === undefined && !fileHasSymQuery(info, scopedSymTarget)))) continue;
+    const m = nq ? fileMatchesQuery(info, nq) : { hit: true, rank: 3 as const };
     const hit = m.hit || symExact !== undefined;
     if (!hit) continue;
     const barrel = isReexportOrLazyBarrel(info) || isIndexBarrel(info.path);
@@ -201,14 +218,7 @@ export function matchAreaFiles(graph: GraphIR, topic: string): FileInfo[] {
     const sc = scoreMultiTokenFile(info, tokens, joined, bigrams, shortToks);
     const hasSpacedExactDef = spacedChunks.some((ch) => fileMatchesQuery(info, ch).rank === 0);
     // Single 3+-token identifiers (e.g. `rebuild_model_fields`) must co-occur in a symbol/path or match all tokens (#115).
-    const coOccurs =
-      hasSpaces ||
-      totalToks < 3 ||
-      sc.hits >= totalToks ||
-      sc.joinedDef ||
-      sc.bigramDefHits >= 1 ||
-      sc.maxSymTokenHits >= 2 ||
-      sc.pathHits >= 2;
+    const coOccurs = hasSpaces || totalToks < 3 || sc.hits >= totalToks || sc.joinedDef || sc.bigramDefHits >= 1 || sc.maxSymTokenHits >= 2 || sc.pathHits >= 2;
     if ((sc.hits >= minHits && coOccurs) || hasSpacedExactDef) {
       multi.push({ info, isTest: isTestFile(graph, info.path), ...sc, fanIn: (ownGet(graph.usedBy, info.path) ?? []).length });
     }
@@ -230,15 +240,10 @@ export function matchAreaFiles(graph: GraphIR, topic: string): FileInfo[] {
   if (scored.length === 0) return multi.map((s) => s.info);
   const merged: FileInfo[] = [];
   const seen = new Set<string>();
-  for (const m of multi) {
-    if (!m.isTest && !seen.has(m.info.path)) { seen.add(m.info.path); merged.push(m.info); }
-  }
-  for (const s of scored) {
-    if (!seen.has(s.info.path)) { seen.add(s.info.path); merged.push(s.info); }
-  }
-  for (const m of multi) {
-    if (!seen.has(m.info.path)) { seen.add(m.info.path); merged.push(m.info); }
-  }
+  const pushUnique = (info: FileInfo): void => { if (!seen.has(info.path)) { seen.add(info.path); merged.push(info); } };
+  for (const m of multi) if (!m.isTest) pushUnique(m.info);
+  for (const s of scored) pushUnique(s.info);
+  for (const m of multi) pushUnique(m.info);
   return merged;
 }
 
@@ -323,8 +328,8 @@ function renderAreaFileCard(
 
   const joined = tokens.length >= 2 ? tokens.join("") : "";
   const symRank = (nm: string, pub: boolean): number => {
-    const nn = normQuery(nm);
-    if ((nq && nn === nq) || (joined && nn === joined)) return 0;
+    const nn = normSymPath(nm);
+    if ((nq && isExactSymPath(nm, nq)) || (joined && nn === joined)) return 0;
     if (matchesQueryOrTokens(nm, nq, tokens)) return 1;
     return pub ? 2 : 3;
   };
@@ -350,10 +355,9 @@ function renderAreaFileCard(
           matchesQueryOrTokens(d.name, nq, tokens),
       )
     : [];
+  const nqSym = normSymPath(nq);
   const matchProps = hasFilter
-    ? info.typeStoredProps.filter(
-        (p) => !p.inLocalType && (matchesQueryOrTokens(p.name, nq, tokens) || (p.ownerType !== null && matchesQueryOrTokens(`${p.ownerType}.${p.name}`, nq, tokens))),
-      )
+    ? info.typeStoredProps.filter((p) => !p.inLocalType && (matchesQueryOrTokens(p.name, nq, tokens) || matchesOwnerField(p, nqSym)))
     : [];
 
   const fnRank = (f: (typeof info.functions)[number]): number =>
@@ -394,7 +398,7 @@ function renderAreaFileCard(
       const eff = fn.effects.length > 0 ? ` [${fn.effects.join(",")}]` : "";
       const ownerPfx = fn.owner ? `${fn.owner}.` : "";
       const cleanSig = fn.sig.replace(/ -> unknown$/, "");
-      const sigPart = cleanSig.startsWith("(") || cleanSig.startsWith("<") ? `${fn.name}${cleanSig}` : cleanSig;
+      const sigPart = cleanSig.startsWith("(") || cleanSig.startsWith("<") || cleanSig.startsWith("[") ? `${fn.name}${cleanSig}` : cleanSig;
       out.push(`    L${fn.line} ${fn.access} ${ownerPfx}${sigPart}${eff}`);
     }
     if (pubFns.length > fnsToShow.length) out.push(`    ... +${pubFns.length - fnsToShow.length} more functions`);

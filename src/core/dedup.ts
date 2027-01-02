@@ -1,7 +1,7 @@
 // @capability: core.dedup
 /** Structural deduplication: multiset shingle function clones, syntax-independent type duplicates, and duplicate constants. */
 
-import { canonicalFieldType, isTestFilePath, splitIdentifierWords } from "./glob.ts";
+import { canonicalFieldType, isAbiPaddingFieldName, isNonIncludableCppSource, isTestFilePath, splitIdentifierWords } from "./glob.ts";
 import { cmpStr } from "./graph.ts";
 import type { FileInfo, TypeFact } from "./ir.ts";
 
@@ -213,10 +213,11 @@ export function detectShingleClones(
     if (kUniq === 0) continue;
     const jacc = Math.min(kBag / (f1.total + f2.total - kBag), kUniq / (f1.bag.size + f2.bag.size - kUniq));
     const maxLoc = Math.max(f1.loc, f2.loc);
+    const maxBloc = Math.max(f1.bloc, f2.bloc);
     const effJacc =
       f1.name === "render" && f2.name === "render"
         ? Math.max(0.85, minJaccard)
-        : maxLoc < 25
+        : maxBloc < 24
           ? Math.max(0.8, minJaccard)
           : minJaccard;
     const isStd =
@@ -286,6 +287,7 @@ interface TypeEntry {
   readonly ownFields: Set<string>;
   readonly methods: Set<string>;
   readonly capabilities: readonly string[];
+  readonly templateUsr: string;
 }
 
 interface ProtoEntry {
@@ -296,7 +298,8 @@ interface ProtoEntry {
 
 function normalizeBaseName(base: string): string {
   const noGen = base.replace(/[<[].*$/, "").trim();
-  return noGen.slice(noGen.lastIndexOf(".") + 1);
+  const cut = Math.max(noGen.lastIndexOf(".") + 1, noGen.includes("::") ? noGen.lastIndexOf("::") + 2 : 0);
+  return noGen.slice(cut);
 }
 
 function isInterfaceType(t: TypeFact, hasDataFields: boolean, hasMethods: boolean): boolean {
@@ -351,6 +354,7 @@ function extractTypeEntries(files: Readonly<Record<string, FileInfo>>): {
     for (const p of info.typeStoredProps) {
       if (p.inLocalType || p.fileScope || !p.ownerType || p.ownerLine === null) continue;
       if (p.name.startsWith("__") && p.name.endsWith("__")) continue;
+      if (isAbiPaddingFieldName(p.name, info.language)) continue;
       const words = splitIdentifierWords(p.name).map((w) => w.toLowerCase());
       if (words.length === 0) continue;
       const wkey = words.join("_");
@@ -367,7 +371,7 @@ function extractTypeEntries(files: Readonly<Record<string, FileInfo>>): {
 
     const methodsByOwner = new Map<string, Set<string>>();
     for (const fn of info.functions) {
-      if (!fn.owner) continue;
+      if (!fn.owner || fn.name === "operator=") continue;
       const ms = methodsByOwner.get(fn.owner) ?? new Set<string>();
       ms.add(fn.name);
       methodsByOwner.set(fn.owner, ms);
@@ -429,7 +433,7 @@ function extractTypeEntries(files: Readonly<Record<string, FileInfo>>): {
         file: rel, layer: info.layer ?? "UNASSIGNED", access: t.access || "public", kind: t.kind, type: t.name,
         simpleName: simpleNm, line: t.line,
         bases: tbases, fields: fmap, literalTags: tmap, optFields: omap, ownFields: new Set(ownFmap.keys()),
-        methods, capabilities: caps,
+        methods, capabilities: caps, templateUsr: t.templateUsr ?? "",
       });
     }
   }
@@ -608,16 +612,16 @@ export function detectStructuralTypeDuplicates(
   }
 
   const rankOf = (layer: string): number => (Object.hasOwn(layerRank, layer) ? (layerRank[layer] ?? 999) : 999);
-  type RankTuple = readonly [number, number, number, string, number];
+  type RankTuple = readonly [number, number, number, number, string, number];
   const ranks: RankTuple[] = entries.map((e) => [
-    rankOf(e.layer), e.access === "public" ? 0 : 1, e.capabilities.length > 0 ? 0 : 1, e.file, e.line,
+    rankOf(e.layer), e.access === "public" ? 0 : 1, e.capabilities.length > 0 ? 0 : 1, isNonIncludableCppSource(e.file) ? 1 : 0, e.file, e.line,
   ]);
   const cmpRank = (a: RankTuple, b: RankTuple): number =>
-    a[0] - b[0] || a[1] - b[1] || a[2] - b[2] || cmpStr(a[3], b[3]) || a[4] - b[4];
+    a[0] - b[0] || a[1] - b[1] || a[2] - b[2] || a[3] - b[3] || cmpStr(a[4], b[4]) || a[5] - b[5];
 
   const n = entries.length;
   const ancSets = entries.map((e) => expandTransitiveBases(e.bases, basesBySimpleName));
-  const pubMethodSets = entries.map((e) => new Set([...e.methods].filter((m) => !m.startsWith("_"))));
+  const pubMethodSets = entries.map((e) => new Set([...e.methods].filter((m) => !m.startsWith("_") && m !== "operator=")));
   const dataCounts = entries.map((e) => [...e.fields.keys()].filter((k) => !k.startsWith("__method__:")).length);
   const candPairs = new Set<number>();
   addPrefixCandidatePairs(entries.map((e, i) => (dataCounts[i]! >= minFields && e.fields.size >= minFields ? [...e.fields.keys()] : [])), minSimilarity, n, candPairs);
@@ -630,6 +634,7 @@ export function detectStructuralTypeDuplicates(
     const ea = entries[i]!;
     const eb = entries[j]!;
     if (ea.file === eb.file && ea.line === eb.line) continue;
+    if (ea.templateUsr && ea.templateUsr === eb.templateUsr) continue;
     if (setsIntersect(protoSets[i]!, protoSets[j]!) || eb.bases.has(ea.simpleName) || ea.bases.has(eb.simpleName)) continue;
     const hit = compareTypePair(ea, eb, ancSets[i]!, ancSets[j]!, pubMethodSets[i]!, pubMethodSets[j]!, dataCounts[i]!, dataCounts[j]!, minFields, minSimilarity, minTypeCompat, setsIntersect(methodProtoSets[i]!, methodProtoSets[j]!), membersBySimpleName);
     if (!hit) continue;

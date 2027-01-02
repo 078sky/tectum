@@ -1,6 +1,6 @@
 ---
 name: tectum
-description: Navigate TypeScript, JavaScript, and Python codebases with a live architectural and dataflow map (`compact`, `area`, `flow`) and enforce deterministic layer, SSOT, dedup, and anti-weakening checks (`tectum check`). Use for unfamiliar areas, multi-file features, refactors, or setting up architectural guardrails.
+description: Navigate TypeScript, JavaScript, Python, and C/C++20/Objective-C++/Metal codebases with a live architectural and dataflow map (`compact`, `area`, `flow`) and enforce deterministic layer, SSOT, dedup, and anti-weakening checks (`tectum check`). Use for unfamiliar areas, multi-file features, refactors, or setting up architectural guardrails.
 ---
 
 # Tectum Skill
@@ -16,8 +16,8 @@ npx tectum compact             # inspect detected layers, entry doors, and fan-i
 npx tectum check --no-cache    # requires >= 1 source file under scan_roots
 ```
 
-- Optional `init` flags: `--lang <typescript|python|both> --src-root <path> --strict`. See `docs/CONTRACT.md` for all `.tectum/contract.json` options.
-- Python repositories require `python3` (`python` on Windows) in `PATH` or `TECTUM_PYTHON`.
+- Optional `init` flags: `--lang <typescript|python|cpp|both|a,b> --src-root <path> --strict`. See `docs/CONTRACT.md` for all `.tectum/contract.json` options.
+- Python repositories require `python3` (`python` on Windows) in `PATH` or `TECTUM_PYTHON`. C/C++/ObjC++/Metal repositories additionally require system `libclang` (macOS: `xcode-select --install`; Ubuntu/Debian: `libclang-dev`; Windows: LLVM; or `TECTUM_LIBCLANG`).
 - **Opt-in Git hooks:** After tuning `.tectum/contract.json`, run `npx tectum init --install-hooks` (or `git config core.hooksPath .githooks`). Requires `git init`, protects `main`/`master` (commit on a feature branch), and enforces clean staged scanned files in `pre-commit`. For **Husky / Lefthook** repos, do not overwrite `core.hooksPath`; invoke `npx tectum git-guard pre-commit` from your existing hook scripts instead.
 - **Agent `PreToolUse` hooks:**
   - **Claude Code / Antigravity:** Copy `hooks.PreToolUse` from `.agents/hooks.json` into `.claude/settings.json`.

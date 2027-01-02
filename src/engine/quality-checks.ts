@@ -5,27 +5,11 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { collectExtraCoupledPaths, DEFAULT_SCAN_ROOTS, isPlainObject, isStrictInt, knownLayerIds, safeRepoBase } from "../core/contract.ts";
-import {
-  detectDuplicateConstants,
-  detectDuplicateFunctionNames,
-  detectShingleClones,
-  detectStructuralTypeDuplicates,
-} from "../core/dedup.ts";
 import { isTestFilePath, matchGlob } from "../core/glob.ts";
 import { cmpStr } from "../core/graph.ts";
 import type { GraphIR, JsonObject } from "../core/ir.ts";
 import { checkBrokenCalls } from "./broken-calls.ts";
-
-export interface DedupExceptionMaps {
-  readonly typeDups: ReadonlyMap<string, number>;
-  readonly typeDupsUsed: Set<number>;
-  readonly funcClones: ReadonlyMap<string, number>;
-  readonly funcClonesUsed: Set<number>;
-  readonly dupConsts: ReadonlyMap<string, number>;
-  readonly dupConstsUsed: Set<number>;
-  readonly dupFnNames?: ReadonlyMap<string, number>;
-  readonly dupFnNamesUsed?: Set<number>;
-}
+import { checkLowCohesionModules, DEFAULT_MAX_COHESION_COMPONENTS, DEFAULT_MIN_COHESION_FAN_IN } from "./cohesion-checks.ts";
 
 export function checkDataBoundaries(
   graph: GraphIR,
@@ -41,6 +25,9 @@ export function checkDataBoundaries(
     return;
   }
   if (!isPlainObject(db)) return;
+  if ("forbid_stored_static_var_layers" in db) {
+    addV("contract_schema", "data_boundaries.forbid_stored_static_var_layers belongs under 'hygiene', not 'data_boundaries' (fail-closed) | FIX: Move 'forbid_stored_static_var_layers' into 'hygiene'.");
+  }
   const knownLayers = knownLayerIds(contract);
   const rawMl = "model_layers" in db ? db.model_layers : [];
   const rawUl = "forbid_untyped_dict_layers" in db ? db.forbid_untyped_dict_layers : [];
@@ -299,9 +286,9 @@ export function checkStructuralHygiene(
     return v;
   };
   for (const bk of [
-    "forbid_silent_except", "forbid_missing_context_manager", "forbid_private_imports",
+    "forbid_silent_except", "forbid_missing_context_manager", "forbid_unclosed_resources", "forbid_private_imports",
     "forbid_sys_path_mutation", "forbid_hardcoded_user_paths", "forbid_broken_calls",
-    "strict_entry_doors", "forbid_unscanned_source_dirs",
+    "forbid_low_cohesion_modules", "strict_entry_doors", "forbid_unscanned_source_dirs",
   ] as const) {
     if (bk in hh && typeof hh[bk] !== "boolean") {
       addV("hygiene", `hygiene.${bk} must be a boolean (fail-closed)`);
@@ -319,6 +306,8 @@ export function checkStructuralHygiene(
   const maxDirFiles = checkPosInt("max_dir_files");
   const maxParams = checkPosInt("max_function_params");
   const maxNest = checkPosInt("max_nesting_depth");
+  const minCohesionFanIn = checkPosInt("min_cohesion_fan_in");
+  const maxCohesionComps = checkPosInt("max_cohesion_components");
 
   const rawLfc = "layer_max_file_loc" in hh ? hh.layer_max_file_loc : {};
   const layerFileCaps = new Map<string, number>();
@@ -366,38 +355,28 @@ export function checkStructuralHygiene(
         }
       }
     }
-    if (hh.forbid_silent_except === true && !isTestFilePath(rel)) {
-      const cmt = info.language === "python" ? "#" : "//";
-      for (const ex of info.silentExcepts) {
-        addV("silent_except", `${rel}:${ex.line} silently swallows broad '${ex.handler}' with '${ex.body}' | FIX: Handle/log explicitly or annotate '${cmt} allow-swallow <reason>'.`);
+    if (!isTestFilePath(rel)) {
+      if (hh.forbid_silent_except === true) {
+        const cmt = info.language === "python" ? "#" : "//";
+        for (const ex of info.silentExcepts) addV("silent_except", `${rel}:${ex.line} silently swallows broad '${ex.handler}' with '${ex.body}' | FIX: Handle/log explicitly or annotate '${cmt} allow-swallow <reason>'.`);
       }
-    }
-    if (inlineLayers.has(fl) && !testOnly && !isTestFilePath(rel)) {
-      for (const im of info.inlineImports) {
-        addV("inline_import", `${rel}:${im.line} (${fl}) function '${im.function}' performs inline import '${im.module}' | FIX: Move import to module top-level.`);
+      if (inlineLayers.has(fl) && !testOnly) {
+        for (const im of info.inlineImports) addV("inline_import", `${rel}:${im.line} (${fl}) function '${im.function}' performs inline import '${im.module}' | FIX: Move import to module top-level.`);
       }
-    }
-    if (hh.forbid_missing_context_manager === true && !isTestFilePath(rel)) {
-      for (const cm of info.missingCtxManagers) {
-        addV("missing_context_manager", `${rel}:${cm.line} class '${cm.className}' acquires resources [${cm.resources.join(", ")}] without cleanup method | FIX: Implement close()/dispose() or context manager.`);
+      if (hh.forbid_missing_context_manager === true) {
+        for (const cm of info.missingCtxManagers) addV("missing_context_manager", `${rel}:${cm.line} class '${cm.className}' acquires resources [${cm.resources.join(", ")}] without cleanup method | FIX: Implement close()/dispose() or context manager.`);
       }
-      for (const ur of info.unclosedResources) {
-        addV("unclosed_resource", `${rel}:${ur.line} function '${ur.function}' opens '${ur.resource}' without cleanup | FIX: Close/dispose '${ur.resource}' deterministically.`);
+      if (hh.forbid_missing_context_manager === true || hh.forbid_unclosed_resources === true) {
+        for (const ur of info.unclosedResources) addV("unclosed_resource", `${rel}:${ur.line} function '${ur.function}' opens '${ur.resource}' without cleanup | FIX: Close/dispose '${ur.resource}' deterministically.`);
       }
-    }
-    if (hh.forbid_private_imports === true && !isTestFilePath(rel)) {
-      for (const pi of info.privateImports) {
-        addV("private_import", `${rel}:${pi.line} imports private symbol '${pi.name}' from '${pi.module}' | FIX: Promote shared logic to a public API.`);
+      if (hh.forbid_private_imports === true) {
+        for (const pi of info.privateImports) addV("private_import", `${rel}:${pi.line} imports private symbol '${pi.name}' from '${pi.module}' | FIX: Promote shared logic to a public API.`);
       }
-    }
-    if (hh.forbid_sys_path_mutation === true && !isTestFilePath(rel)) {
-      for (const sp of info.sysPathMutations) {
-        addV("sys_path_mutation", `${rel}:${sp.line} mutates sys.path via '${sp.op}' | FIX: Configure package roots cleanly instead of mutating sys.path.`);
+      if (hh.forbid_sys_path_mutation === true) {
+        for (const sp of info.sysPathMutations) addV("sys_path_mutation", `${rel}:${sp.line} mutates sys.path via '${sp.op}' | FIX: Configure package roots cleanly instead of mutating sys.path.`);
       }
-    }
-    if (hh.forbid_hardcoded_user_paths === true && !isTestFilePath(rel)) {
-      for (const up of info.hardcodedUserPaths) {
-        addV("hardcoded_user_path", `${rel}:${up.line} hardcodes personal/ephemeral path '${up.sample}' | FIX: Resolve path via CLI arg, env var, or repo-relative path.`);
+      if (hh.forbid_hardcoded_user_paths === true) {
+        for (const up of info.hardcodedUserPaths) addV("hardcoded_user_path", `${rel}:${up.line} hardcodes personal/ephemeral path '${up.sample}' | FIX: Resolve path via CLI arg, env var, or repo-relative path.`);
       }
     }
   }
@@ -410,119 +389,10 @@ export function checkStructuralHygiene(
     scanExtraCoupledUserPaths(graph, contract, addV);
   }
   if (hh.forbid_broken_calls === true) {
-    const scanRoots = Array.isArray(contract.scan_roots)
-      ? contract.scan_roots.filter((r): r is string => typeof r === "string" && r.trim().length > 0)
-      : [...DEFAULT_SCAN_ROOTS];
+    const scanRoots = Array.isArray(contract.scan_roots) ? contract.scan_roots.filter((r): r is string => typeof r === "string" && r.trim().length > 0) : [...DEFAULT_SCAN_ROOTS];
     checkBrokenCalls(graph, addV, scanRoots);
   }
-}
-
-export function checkDedupRules(
-  graph: GraphIR,
-  contract: JsonObject,
-  layerRank: Readonly<Record<string, number>>,
-  ex: DedupExceptionMaps,
-  addV: (rule: string, detail: string) => void,
-  isTestOnlyFile?: (rel: string) => boolean,
-): void {
-  const dd = contract.dedup;
-  if ("dedup" in contract && !isPlainObject(dd)) {
-    addV("dedup", "contract.dedup must be a JSON object (fail-closed)");
-    return;
-  }
-  if (!isPlainObject(dd)) return;
-  for (const rk of ["min_type_similarity", "min_type_compat", "min_clone_jaccard"] as const) {
-    if (rk in dd) {
-      const rv = dd[rk];
-      if (typeof rv !== "number" || !Number.isFinite(rv) || rv <= 0 || rv > 1) {
-        addV("dedup", `dedup.${rk} must be a number in (0, 1] (fail-closed)`);
-        return;
-      }
-    }
-  }
-  for (const ik of ["min_type_fields", "min_clone_loc", "min_clone_shingles"] as const) {
-    if (ik in dd && (!isStrictInt(dd[ik]) || dd[ik] <= 0)) {
-      addV("dedup", `dedup.${ik} must be a positive int (fail-closed)`);
-      return;
-    }
-  }
-  for (const bk of ["forbid_type_duplicates", "forbid_function_clones", "forbid_duplicate_constants", "forbid_duplicate_function_names"] as const) {
-    if (bk in dd && typeof dd[bk] !== "boolean") {
-      addV("dedup", `dedup.${bk} must be a boolean (fail-closed)`);
-    }
-  }
-  for (const lk of ["allow_constant_names", "allow_function_names"] as const) {
-    if (lk in dd && (!Array.isArray(dd[lk]) || (dd[lk] as unknown[]).some((x) => typeof x !== "string"))) {
-      addV("dedup", `dedup.${lk} must be a list of strings (fail-closed)`);
-    }
-  }
-  if (dd.forbid_type_duplicates === true) {
-    const dups = detectStructuralTypeDuplicates(graph.files, {
-      minFields: Number(dd.min_type_fields ?? 3),
-      minSimilarity: Number(dd.min_type_similarity ?? 0.7),
-      minTypeCompat: Number(dd.min_type_compat ?? 0.75),
-      layerRank,
-    });
-    for (const d of dups) {
-      const key = [`${d.fileA}:${d.typeA}`, `${d.fileB}:${d.typeB}`].sort(cmpStr).join("\0");
-      const exIdx = ex.typeDups.get(key);
-      if (exIdx !== undefined) { ex.typeDupsUsed.add(exIdx); continue; }
-      const capHint = d.capsA.length > 0 ? ` (@capability: ${d.capsA.join(", ")})` : "";
-      if (d.matchKind === "methods") {
-        addV("type_duplicate", `${d.fileB}:${d.lineB} '${d.typeB}' shares ${Math.round(d.similarity * 100)}% of lifecycle methods with ${d.fileA}:${d.lineA} '${d.typeA}' (shared: ${d.sharedFields.slice(0, 6).join(", ")}) | FIX: Unify with '${d.typeA}' in ${d.fileA}${capHint}.`);
-      } else {
-        addV("type_duplicate", `${d.fileB}:${d.lineB} '${d.typeB}' is ${Math.round(d.similarity * 100)}% structurally identical to ${d.fileA}:${d.lineA} '${d.typeA}' (shared fields: ${d.sharedFields.slice(0, 6).join(", ")}) | FIX: Reuse or extend '${d.typeA}' in ${d.fileA}${capHint}.`);
-      }
-    }
-  }
-  if (dd.forbid_function_clones === true) {
-    const clones = detectShingleClones(graph.files, {
-      minLoc: Number(dd.min_clone_loc ?? 15),
-      minShingles: Number(dd.min_clone_shingles ?? 25),
-      minJaccard: Number(dd.min_clone_jaccard ?? 0.45),
-    });
-    for (const c of clones) {
-      const key = [`${c.fileA}:${c.nameA}`, `${c.fileB}:${c.nameB}`].sort(cmpStr).join("\0");
-      const exIdx = ex.funcClones.get(key);
-      if (exIdx !== undefined) { ex.funcClonesUsed.add(exIdx); continue; }
-      addV("function_clone", `${c.fileB}:${c.lineB} '${c.nameB}' (${c.locB}L) is a ${Math.round(c.jaccard * 100)}% structural clone of ${c.fileA}:${c.lineA} '${c.nameA}' (${c.locA}L) | FIX: Extract a shared helper instead of duplicating logic.`);
-    }
-  }
-  if (dd.forbid_duplicate_constants === true) {
-    const rawAllow = "allow_constant_names" in dd ? dd.allow_constant_names : [];
-    if (Array.isArray(rawAllow) && rawAllow.every((x) => typeof x === "string")) {
-      const cdups = detectDuplicateConstants(graph.files, { layerRank, allowNames: new Set(rawAllow as string[]) });
-      const shortVal = (v: string): string => {
-        const c = v.replace(/\s+/g, " ").trim();
-        return c.length > 60 ? `${c.slice(0, 57)}...` : c;
-      };
-      for (const cd of cdups) {
-        const exIdx = ex.dupConsts.get(`${cd.name}\0${cd.dupFile}`);
-        if (exIdx !== undefined) { ex.dupConstsUsed.add(exIdx); continue; }
-        if (cd.valueDrift) {
-          addV("duplicate_constant", `${cd.dupFile}:${cd.dupLine} constant '${cd.name}'=${shortVal(cd.dupValue)} drifts from canonical ${cd.canonFile}:${cd.canonLine} (${shortVal(cd.canonValue)}) | FIX: Import '${cd.name}' from ${cd.canonFile}.`);
-        } else {
-          addV("duplicate_constant", `${cd.dupFile}:${cd.dupLine} constant '${cd.name}' duplicates ${cd.canonFile}:${cd.canonLine} '${cd.canonName}' | FIX: Import '${cd.canonName}' from ${cd.canonFile}.`);
-        }
-      }
-    }
-  }
-  if (dd.forbid_duplicate_function_names === true) {
-    const rawAllowFns = "allow_function_names" in dd ? dd.allow_function_names : [];
-    if (Array.isArray(rawAllowFns) && rawAllowFns.every((x) => typeof x === "string")) {
-      const fdups = detectDuplicateFunctionNames(graph.files, {
-        layerRank,
-        allowNames: new Set(rawAllowFns as string[]),
-        ...(isTestOnlyFile ? { isTestOnlyFile } : {}),
-      });
-      for (const fd of fdups) {
-        const exIdx = ex.dupFnNames?.get(`${fd.name}\0${fd.dupFile}`);
-        if (exIdx !== undefined) { ex.dupFnNamesUsed?.add(exIdx); continue; }
-        addV(
-          "duplicate_function_name",
-          `${fd.dupFile}:${fd.dupLine} public function '${fd.name}' duplicates canonical ${fd.canonFile}:${fd.canonLine} | FIX: Reuse '${fd.name}' from ${fd.canonFile} or rename if genuinely distinct.`,
-        );
-      }
-    }
+  if (hh.forbid_low_cohesion_modules === true) {
+    checkLowCohesionModules(graph, minCohesionFanIn ?? DEFAULT_MIN_COHESION_FAN_IN, maxCohesionComps ?? DEFAULT_MAX_COHESION_COMPONENTS, addV, isTestOnlyFile);
   }
 }

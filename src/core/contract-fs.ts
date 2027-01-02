@@ -8,9 +8,33 @@ import type { JsonObject } from "./ir.ts";
 
 export const DEFAULT_SCAN_ROOTS: readonly string[] = ["src"];
 export const DEFAULT_SCAN_EXTENSIONS: readonly string[] = [".ts", ".tsx", ".py"];
+export const CPP_DEFAULT_SCAN_EXTENSIONS: readonly string[] = [
+  ".c", ".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx", ".h", ".inl", ".ipp", ".ixx", ".cppm", ".ccm", ".mm", ".m", ".metal", ".metalh",
+];
+export const CANON_LANG_ALIASES: Readonly<Record<string, string>> = {
+  ts: "typescript", tsx: "typescript", js: "typescript", jsx: "typescript", javascript: "typescript", typescript: "typescript",
+  py: "python", python: "python",
+  cpp: "cpp", "c++": "cpp", cxx: "cpp", cc: "cpp", c: "cpp", objcpp: "cpp", "objc++": "cpp", "objective-c++": "cpp", mm: "cpp", metal: "cpp", msl: "cpp",
+};
 export const DEFAULT_SCAN_EXCLUDES: readonly string[] = [
   "**/.build/**", "**/DerivedData/**", "**/.venv/**", "**/__pycache__/**", "**/node_modules/**", "**/dist/**", "**/.claude/**",
 ];
+
+/** Resolve effective scan extensions when `scan_extensions` is omitted, inferring defaults from `languages` if set. */
+export function defaultScanExtensionsForContract(contract: JsonObject): readonly string[] {
+  const rawLangs = contract.languages;
+  if (!Array.isArray(rawLangs) || rawLangs.length === 0) return DEFAULT_SCAN_EXTENSIONS;
+  const exts = new Set<string>();
+  for (const item of rawLangs) {
+    if (typeof item !== "string") continue;
+    const low = item.trim().toLowerCase();
+    const canon = Object.hasOwn(CANON_LANG_ALIASES, low) ? (CANON_LANG_ALIASES[low] ?? low) : low;
+    if (canon === "typescript") { exts.add(".ts"); exts.add(".tsx"); }
+    else if (canon === "python") exts.add(".py");
+    else if (canon === "cpp") for (const e of CPP_DEFAULT_SCAN_EXTENSIONS) exts.add(e);
+  }
+  return exts.size > 0 ? [...exts] : DEFAULT_SCAN_EXTENSIONS;
+}
 
 export interface ExternalSymlinkHit {
   readonly fromRel: string;
@@ -483,7 +507,7 @@ export function collectSourceFiles(
   opts: { readonly respectGitIgnore?: boolean; readonly trackedFiles?: ReadonlySet<string> } = {},
 ): string[] {
   const rawRoots = contract.scan_roots ?? DEFAULT_SCAN_ROOTS;
-  const rawExts = contract.scan_extensions ?? DEFAULT_SCAN_EXTENSIONS;
+  const rawExts = contract.scan_extensions ?? defaultScanExtensionsForContract(contract);
   const rawExcludes = contract.scan_excludes ?? DEFAULT_SCAN_EXCLUDES;
   if (!Array.isArray(rawRoots) || !Array.isArray(rawExts) || !Array.isArray(rawExcludes)) return [];
   const roots = getContractRoots(contract, true);
@@ -594,7 +618,7 @@ export function normalizeContractRootPath(raw: string): string {
 export function findUnscannedSourceDirs(repoRoot: string, contract: JsonObject): string[] {
   const rawRoots = getContractRoots(contract, true).map(normalizeContractRootPath);
   if (rawRoots.length === 0 || rawRoots.includes(".")) return [];
-  const rawExts = contract.scan_extensions ?? DEFAULT_SCAN_EXTENSIONS;
+  const rawExts = contract.scan_extensions ?? defaultScanExtensionsForContract(contract);
   const rawExcludes = contract.scan_excludes ?? DEFAULT_SCAN_EXCLUDES;
   if (!Array.isArray(rawExts) || !Array.isArray(rawExcludes)) return [];
   const exts = new Set(rawExts.filter((e): e is string => typeof e === "string" && e.trim().length > 0));
@@ -619,13 +643,8 @@ export function findUnscannedSourceDirs(repoRoot: string, contract: JsonObject):
       // allow-swallow nonexistent root grants zero coverage
     }
   }
-  const isCoveredByRoot = (relDir: string): boolean => {
-    if (coveredDirs.has(relDir)) return true;
-    for (const cd of coveredDirs) {
-      if (relDir.startsWith(`${cd}/`)) return true;
-    }
-    return false;
-  };
+  const isCoveredByRoot = (relDir: string): boolean =>
+    coveredDirs.has(relDir) || [...coveredDirs].some((cd) => relDir.startsWith(`${cd}/`));
   const ancestorPrefixes = new Set<string>([""]);
   for (const r of existingRoots) {
     const parts = r.split("/");
@@ -642,24 +661,12 @@ export function findUnscannedSourceDirs(repoRoot: string, contract: JsonObject):
     if (prefix && (excludes.some((ex) => isRecursiveDirExclude(ex, prefix)) || isGitIgnored(prefix, true))) continue;
     const absDir = prefix ? path.join(rootAbs, prefix) : rootAbs;
     let ents: fs.Dirent[];
-    try {
-      ents = fs.readdirSync(absDir, { withFileTypes: true });
-    } catch {
-      // allow-swallow unreadable directory skipped
-      continue;
-    }
+    try { ents = fs.readdirSync(absDir, { withFileTypes: true }); } catch { /* allow-swallow unreadable directory skipped */ continue; }
     for (const ent of ents) {
       if (ent.isSymbolicLink() || ent.name.startsWith(".")) continue;
       const childRel = prefix ? `${prefix}/${ent.name}` : ent.name;
       if (ent.isFile()) {
-        if (
-          prefix &&
-          !found.has(prefix) &&
-          exts.has(path.extname(ent.name)) &&
-          !coveredFiles.has(childRel) &&
-          !excludes.some((ex) => matchGlob(childRel, ex)) &&
-          !isGitIgnored(childRel, false)
-        ) {
+        if (prefix && !found.has(prefix) && exts.has(path.extname(ent.name)) && !coveredFiles.has(childRel) && !excludes.some((ex) => matchGlob(childRel, ex)) && !isGitIgnored(childRel, false)) {
           found.add(prefix);
         }
         continue;

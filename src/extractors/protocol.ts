@@ -6,6 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { isPlainObject } from "../core/contract.ts";
+import { cmpStr } from "../core/graph.ts";
 import type {
   CallEdge,
   DependencyEdge,
@@ -14,6 +15,27 @@ import type {
   JsonObject,
   StateNode,
 } from "../core/ir.ts";
+
+export interface RawStateRef {
+  readonly name: string;
+  readonly fn: string;
+  readonly line: number;
+  readonly mode: "read" | "write";
+  readonly usr?: string;
+}
+
+export function computeBridgeDirHash(scriptPath: string): string {
+  if (!fs.existsSync(scriptPath)) return "missing";
+  const dir = path.dirname(scriptPath);
+  const hash = crypto.createHash("sha256");
+  const pyFiles = fs.readdirSync(dir).filter((f) => f.endsWith(".py")).sort(cmpStr);
+  for (const f of pyFiles) {
+    hash.update(f);
+    hash.update("\0");
+    hash.update(fs.readFileSync(path.join(dir, f)));
+  }
+  return hash.digest("hex").slice(0, 12);
+}
 
 export interface BatchExtractionResult {
   readonly files: Record<string, FileInfo>;
@@ -24,6 +46,8 @@ export interface BatchExtractionResult {
   readonly doors: DoorNode[];
   readonly callEdges: CallEdge[];
   readonly states: StateNode[];
+  /** Optional repo-local files outside `scan_roots` (e.g. included C/C++ headers) whose content affects extraction output. */
+  readonly externalDeps?: readonly string[];
 }
 
 export interface LanguageExtractor {

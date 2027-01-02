@@ -11,3 +11,4 @@
    - `q3_resolution_kind`: `MECHANICAL_UPGRADE` **only** for a structural graph/contract/compiler class with low FP risk. Single-API/runtime bugs are `NON_MECHANICAL_RUNTIME` (fix + unit test — **never** bloat Tectum with brittle per-bug regexes).
    - `q4_mechanical_delta`: RED -> GREEN proof + simplification budget check.
    - `q5_verified_on_next_run`: append a closing row once verified on the next real change (never edit/delete historical lines).
+6. **Official compiler / standard AST only (never hand-roll language parsers):** Language extractors must delegate parsing, preprocessing, and semantic/type resolution to the language's official compiler or standard AST library (failing closed if the toolchain is missing). Never patch around missing compiler/AST semantics with homemade token parsers, regexes, or project-specific heuristics.

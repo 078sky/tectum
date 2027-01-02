@@ -6,13 +6,15 @@ import { isForbiddenIdentifier, isPlainObject, knownLayerIds } from "../core/con
 import { globHasTraversal, isTestFilePath, matchGlob, normalizeBoundaryRoot } from "../core/glob.ts";
 import { cmpStr } from "../core/graph.ts";
 import type { DependencyEdge, FileInfo, GraphIR, JsonObject } from "../core/ir.ts";
+import { buildCppHeaderImplMap } from "./analysis/cpp-reachability.ts";
 import { reportScopedFileMatch, validateScopedRuleExceptions } from "./gate-checks.ts";
 
 const TS_BARREL_RE = /(?:^|\/)index\.(?:[cm]?ts|tsx|[cm]?js|jsx)$/;
 
 export function normalizeBaseTypeName(base: string): string {
   const noGen = base.replace(/[<[].*$/, "").trim();
-  return noGen.slice(noGen.lastIndexOf(".") + 1);
+  const cut = Math.max(noGen.lastIndexOf(".") + 1, noGen.includes("::") ? noGen.lastIndexOf("::") + 2 : 0);
+  return noGen.slice(cut);
 }
 
 export function isBarrelFile(rel: string): boolean {
@@ -309,6 +311,7 @@ export function checkOrphanModules(
   const entryDoors = getEntryDoorGlobs(contract);
   const doorFiles = new Set<string>(graph.doors.map((d) => d.file));
   const allFiles = Object.keys(graph.files).sort(cmpStr);
+  const cppHeaderImpls = buildCppHeaderImplMap(graph, edges, isTestOnly);
 
   const prodAdj = new Map<string, string[]>();
   const reachable = new Set<string>();
@@ -352,6 +355,7 @@ export function checkOrphanModules(
         dir = parent;
       }
     }
+    for (const imp of cppHeaderImpls.get(cur) ?? []) enqueue(imp);
     const nexts = prodAdj.get(cur);
     if (nexts) for (const nxt of nexts) enqueue(nxt);
   }

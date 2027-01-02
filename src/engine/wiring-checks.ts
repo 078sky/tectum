@@ -224,7 +224,8 @@ export function checkUnusedExports(
       if (testRefs.length > 0) hints.push(`referenced only by tests: ${testRefs.slice(0, 3).join(", ")}`);
       if (barrelRefs.length > 0) hints.push(`re-exported only in barrel(s): ${barrelRefs.slice(0, 3).join(", ")}`);
       const extraNote = hints.length > 0 ? ` (${hints.join("; ")})` : "";
-      const privHint = info.language === "python" ? `'_${fn.name}'` : "non-exported";
+      const isCppLang = info.language === "cpp" || info.language === "objcpp" || info.language === "metal";
+      const privHint = info.language === "python" ? `'_${fn.name}'` : isCppLang ? "'static' or anonymous namespace" : "non-exported";
       addV(
         "unused_export",
         `${rel}:${fn.line} (${info.layer}) public function '${fn.name}' has 0 production callers/references${extraNote} | FIX: Wire '${fn.name}' into production code, make it private (${privHint}), or delete the dead export.`,
@@ -267,21 +268,35 @@ export function checkUnusedMethods(
     s.add(ce.fromFile);
   }
 
+  const globalCppClassByName = new Map<string, TypeFact>();
+  for (const rel of allFiles) {
+    if (isTestOnly(rel)) continue;
+    const info = ownGet(graph.files, rel)!;
+    if (info.language !== "cpp" && info.language !== "objcpp" && info.language !== "metal") continue;
+    for (const t of info.types) {
+      if ((t.kind === "class" || t.kind === "struct" || t.kind === "interface") && !t.local && !globalCppClassByName.has(t.name)) {
+        globalCppClassByName.set(t.name, t);
+      }
+    }
+  }
+
   for (const rel of allFiles) {
     if (isTestOnly(rel) || isSkippedExportFile(rel) || isPublicApiAllowed(rel)) continue;
     if (entryDoors.some((g) => matchGlob(rel, g))) continue;
     const info = ownGet(graph.files, rel)!;
     if (!info.layer || !checkedLayers.has(info.layer)) continue;
 
+    const isCppLang = info.language === "cpp" || info.language === "objcpp" || info.language === "metal";
     const classByName = new Map<string, TypeFact>();
-    for (const t of info.types) if (t.kind === "class" && !t.local) classByName.set(t.name, t);
+    for (const t of info.types) if ((t.kind === "class" || t.kind === "struct" || t.kind === "interface") && !t.local) classByName.set(t.name, t);
 
     for (const fn of info.functions) {
       if (fn.topLevel || !fn.owner || !fn.ownerPublic || fn.access !== "public") continue;
       if (fn.hasCustomDecorator || fn.isAccessor) continue;
+      if (fn.kind === "constructor" || fn.kind === "destructor" || fn.name.startsWith("~") || fn.name.startsWith("operator")) continue;
       if ((fn.name.startsWith("__") && fn.name.endsWith("__")) || fn.name.startsWith("[")) continue;
       if (LIFECYCLE_METHOD_NAMES.has(fn.name) || fn.name.startsWith("visit_")) continue;
-      const cls = classByName.get(fn.owner);
+      const cls = classByName.get(fn.owner) ?? (isCppLang ? globalCppClassByName.get(fn.owner) : undefined);
       if (!cls) continue;
       if (cls.bases.some((b) => { const nb = normalizeBaseTypeName(b); return nb.length > 0 && !TRIVIAL_METHOD_BASES.has(nb); })) continue;
       const sym = `${fn.owner}.${fn.name}`;
@@ -294,7 +309,7 @@ export function checkUnusedMethods(
         ...(testCallsByMethod.get(`${rel}\0${fn.name}`) ?? []),
       ])].sort(cmpStr);
       const testHint = uniqTests.length > 0 ? ` (referenced only by tests: ${uniqTests.slice(0, 3).join(", ")})` : "";
-      const privHint = info.language === "python" ? `'_${fn.name}'` : `'private ${fn.name}'`;
+      const privHint = info.language === "python" ? `'_${fn.name}'` : isCppLang ? "'private:'" : `'private ${fn.name}'`;
       addV(
         "unused_method",
         `${rel}:${fn.line} (${info.layer}) public method '${sym}' has 0 production callers/references${testHint} | FIX: Wire '${sym}' into production code, make it private (${privHint}), or delete the dead method.`,

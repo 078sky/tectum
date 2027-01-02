@@ -20,7 +20,7 @@ function ownGet<T>(rec: Readonly<Record<string, T>>, key: string): T | undefined
   return Object.hasOwn(rec, key) ? rec[key] : undefined;
 }
 
-function siblingGroup(relPath: string, prefixGlob: string): readonly [string, string] | null {
+export function siblingGroup(relPath: string, prefixGlob: string): readonly [string, string] | null {
   const base = `${prefixGlob.slice(0, -2).replace(/\/+$/, "")}/`;
   if (!relPath.startsWith(base)) return null;
   const rest = relPath.slice(base.length);

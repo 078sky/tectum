@@ -2,7 +2,6 @@
 /** Python LanguageExtractor powered by a single-spawn stdlib `ast` bridge (`python3`, 0 third-party deps). */
 
 import { spawnSync } from "node:child_process";
-import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,7 +10,7 @@ import { classifyLayer, isPlainObject, realpathClosest, safeRepoBase, strippedLa
 import { isTestFilePath } from "../../../core/glob.ts";
 import { cmpStr } from "../../../core/graph.ts";
 import { emptyFileInfo, type DependencyEdge, type DoorNode, type FileInfo, type JsonObject, type StateNode } from "../../../core/ir.ts";
-import { emptyBatchResult, hashFileBytesSha256, loadShardedFileCache, saveShardedFileCache, shardForRel, type BatchExtractionResult, type LanguageExtractor } from "../../protocol.ts";
+import { computeBridgeDirHash, emptyBatchResult, hashFileBytesSha256, loadShardedFileCache, saveShardedFileCache, shardForRel, type BatchExtractionResult, type LanguageExtractor } from "../../protocol.ts";
 import { buildPythonDataflow, resolveImportBase, type PyRawCall, type PyRawStateRef } from "./dataflow.ts";
 
 type PyBridgeFileInfo = FileInfo & {
@@ -30,41 +29,53 @@ const BRIDGE_SCRIPT =
   BRIDGE_CANDIDATES.find((p) => fs.existsSync(p)) ??
   BRIDGE_CANDIDATES[0]!;
 
-function computeBridgeHash(scriptPath: string): string {
-  if (!fs.existsSync(scriptPath)) return "missing";
-  const dir = path.dirname(scriptPath);
-  const hash = crypto.createHash("sha256");
-  const pyFiles = fs.readdirSync(dir).filter((f) => f.endsWith(".py")).sort(cmpStr);
-  for (const f of pyFiles) {
-    hash.update(f);
-    hash.update("\0");
-    hash.update(fs.readFileSync(path.join(dir, f)));
-  }
-  return hash.digest("hex").slice(0, 12);
+const BRIDGE_HASH = computeBridgeDirHash(BRIDGE_SCRIPT);
+const PY_RUNTIME_CACHE = new Map<string, { readonly bin: string; readonly version: string }>();
+
+function probePythonVersion(bin: string): readonly [number, number] | null {
+  const cp = spawnSync(bin, ["-c", "import sys;print(f'{sys.version_info[0]}.{sys.version_info[1]}')"], {
+    encoding: "utf-8", timeout: 3000, env: { ...process.env, PYTHONUTF8: "1", PYTHONDONTWRITEBYTECODE: "1" },
+  });
+  const m = !cp.error && cp.status === 0 ? /^(\d+)\.(\d+)/.exec((cp.stdout ?? "").trim()) : null;
+  return m ? [Number(m[1]), Number(m[2])] : null;
 }
 
-const BRIDGE_HASH = computeBridgeHash(BRIDGE_SCRIPT);
+function resolvePythonRuntime(): { readonly bin: string; readonly version: string } {
+  const explicit = process.env.TECTUM_PYTHON ?? "";
+  const cacheKey = `${explicit}\0${process.env.PATH ?? ""}`;
+  const cached = PY_RUNTIME_CACHE.get(cacheKey);
+  if (cached) return cached;
+  let chosenBin = explicit || "python3";
+  let chosenVer = probePythonVersion(chosenBin);
+  if (!explicit && !chosenVer && process.platform === "win32") {
+    chosenBin = "python";
+    chosenVer = probePythonVersion(chosenBin);
+  }
+  if (!explicit && chosenVer && (chosenVer[0] < 3 || (chosenVer[0] === 3 && chosenVer[1] < 10))) {
+    for (const alt of ["python3.13", "python3.12", "python3.11", "python3.10"]) {
+      const ver = probePythonVersion(alt);
+      if (ver && (ver[0] > 3 || (ver[0] === 3 && ver[1] >= 10))) { chosenBin = alt; chosenVer = ver; break; }
+    }
+  }
+  const info = { bin: chosenBin, version: chosenVer ? `${chosenVer[0]}.${chosenVer[1]}` : "unknown" };
+  PY_RUNTIME_CACHE.set(cacheKey, info);
+  return info;
+}
 
 function runPythonBridge(payload: unknown): unknown {
-  if (!fs.existsSync(BRIDGE_SCRIPT)) {
-    throw new Error(`Python AST bridge script missing at ${BRIDGE_SCRIPT}`);
-  }
+  if (!fs.existsSync(BRIDGE_SCRIPT)) throw new Error(`Python AST bridge script missing at ${BRIDGE_SCRIPT}`);
   const env: NodeJS.ProcessEnv = { ...process.env, PYTHONUTF8: "1", PYTHONDONTWRITEBYTECODE: "1" };
   const input = JSON.stringify(payload);
   const runWith = (bin: string) =>
     spawnSync(bin, ["-B", BRIDGE_SCRIPT], { input, encoding: "utf-8", maxBuffer: 256 * 1024 * 1024, env });
-  let pyBin = process.env.TECTUM_PYTHON || "python3";
+  let pyBin = resolvePythonRuntime().bin;
   let cp = runWith(pyBin);
   if (!process.env.TECTUM_PYTHON && process.platform === "win32" && ((cp.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT" || cp.status === 9009)) {
     pyBin = "python";
     cp = runWith(pyBin);
   }
-  if (cp.error) {
-    throw new Error(`Python AST bridge spawn error (${pyBin}): ${cp.error.message}`);
-  }
-  if (cp.status !== 0) {
-    throw new Error(`Python AST bridge failed (rc=${cp.status}): ${cp.stderr || cp.stdout}`);
-  }
+  if (cp.error) throw new Error(`Python AST bridge spawn error (${pyBin}): ${cp.error.message}`);
+  if (cp.status !== 0) throw new Error(`Python AST bridge failed (rc=${cp.status}): ${cp.stderr || cp.stdout}`);
   return JSON.parse(cp.stdout) as unknown;
 }
 
@@ -98,11 +109,16 @@ interface CachedPyEntry {
   readonly data: PyBridgeFileInfo;
 }
 
+function pyCacheBridgeKey(): string {
+  return `${BRIDGE_HASH}:py${resolvePythonRuntime().version}`;
+}
+
 function loadPyAstCache(repoRoot: string): Map<string, CachedPyEntry> {
+  const bKey = pyCacheBridgeKey();
   return loadShardedFileCache<CachedPyEntry>(
     repoRoot,
     PY_AST_CACHE_DIR,
-    (p) => p.bridgeHash === BRIDGE_HASH,
+    (p) => p.bridgeHash === bKey,
     (v) => typeof v.hash === "string" && isPlainObject(v.data),
   );
 }
@@ -112,7 +128,7 @@ function savePyAstCacheShards(
   entries: ReadonlyMap<string, CachedPyEntry>,
   dirtyShards: ReadonlySet<number>,
 ): void {
-  saveShardedFileCache(repoRoot, PY_AST_CACHE_DIR, { bridgeHash: BRIDGE_HASH }, entries, dirtyShards);
+  saveShardedFileCache(repoRoot, PY_AST_CACHE_DIR, { bridgeHash: pyCacheBridgeKey() }, entries, dirtyShards);
 }
 
 function resolvePyMod(
@@ -289,7 +305,8 @@ function loadOrParsePyFiles(
     toParse.push(rel);
   }
   const dirtyShards = new Set<number>();
-  const parseWithStripped = keepStripped && !useFileCache;
+  const targetLayers = keepStripped ? strippedLayersForContract(contract) : null;
+  const parseWithStripped = keepStripped && !useFileCache && targetLayers === null;
   for (let i = 0; i < toParse.length; i += PY_BATCH_CHUNK) {
     const res = runPythonBridge({
       mode: "batch",
@@ -312,8 +329,7 @@ function loadOrParsePyFiles(
     }
     if (dirtyShards.size > 0) savePyAstCacheShards(resolvedRoot, nextCache, dirtyShards);
   }
-  if (keepStripped && useFileCache) {
-    const targetLayers = strippedLayersForContract(contract);
+  if (keepStripped && !parseWithStripped) {
     const needStrip = safeRelFiles.filter((rel) => {
       const fi = rawFiles[rel];
       if (!fi || fi.parseError) return false;
@@ -335,7 +351,9 @@ export function createPythonExtractor(): LanguageExtractor {
   return {
     name: "python",
     extensions: [".py"] as const,
-    parserLabel: `python3 stdlib ast ${BRIDGE_HASH}`,
+    get parserLabel(): string {
+      return `python3 stdlib ast ${BRIDGE_HASH} py${resolvePythonRuntime().version}`;
+    },
 
     stripCommentsAndStrings(src: string): string {
       const res = runPythonBridge({ mode: "strip", src }) as { stripped: string };

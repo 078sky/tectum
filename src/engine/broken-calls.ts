@@ -497,8 +497,14 @@ export function resolveFileCallSites(graph: GraphIR, rel: string, scanRoots: rea
       : null;
     const activeSigs: ReadonlyMap<string, ResolvedFnSig> = scoped ? scoped.sigs : cs.inFn ? fullSigs : topSigs;
     const activeModFiles: ReadonlyMap<string, string> = scoped ? scoped.modFiles : cs.inFn ? fullModFiles : topModFiles;
+    const directFile = cs.module && !activeModFiles.has(cs.module) && Object.hasOwn(graph.files, cs.module) ? cs.module : undefined;
+    const directSig = directFile ? ownGet(ownGet(graph.files, directFile)!.fnSigs, cs.name) : undefined;
     const sig = cs.module
-      ? (activeModFiles.get(cs.module) ? (resolveReexportedFnSig(graph, activeModFiles.get(cs.module)!, cs.name, scanRoots) ?? undefined) : undefined)
+      ? (activeModFiles.get(cs.module)
+          ? (resolveReexportedFnSig(graph, activeModFiles.get(cs.module)!, cs.name, scanRoots) ?? undefined)
+          : directSig
+            ? { ...directSig, file: directFile!, name: cs.name }
+            : undefined)
       : activeSigs.get(cs.name);
     if (sig) resolvedCalls.push({ callSite: cs, sig });
   }

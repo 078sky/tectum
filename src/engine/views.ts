@@ -9,9 +9,11 @@ import {
   collectSubtypesMap,
   fileMatchesPart,
   filterSubtypesForType,
+  isExactSymPath,
   isProdLoopIoEdge,
   isTestFile,
   normQuery,
+  normSymPath,
   ownGet,
   parseTargetQuery,
   renderCompactDomainModels,
@@ -29,8 +31,7 @@ const FLOW_SUBTYPES_BUDGET = 600;
 const FLOW_IMPORTERS_BUDGET = 700;
 
 function isExactSymName(qualified: string, symQ: string): boolean {
-  const n = normQuery(qualified);
-  return n === symQ || n.endsWith(`.${symQ}`);
+  return isExactSymPath(qualified, symQ);
 }
 
 function formatCallArgs(argTypes: readonly string[]): string {
@@ -175,7 +176,7 @@ function formatStateLine(s: StateNode): string {
 }
 
 const SOURCE_FILE_EXT_RE =
-  /\.(?:[cm]?[jt]sx?|pyi?|jsonc?|ya?ml|toml|md|html?|css|scss|sql|sh|rs|go|java|kt|swift|rb|php|cc|cpp|hpp)$/i;
+  /\.(?:[cm]?[jt]sx?|pyi?|jsonc?|ya?ml|toml|md|html?|css|scss|sql|sh|rs|go|java|kt|swift|rb|php|c|cc|cpp|cxx|h|hh|hpp|hxx|inl|ipp|ixx|cppm|ccm|mm|m|metal|metalh)$/i;
 
 function isLikelyFileQuery(graph: GraphIR, q: string, filePart: string, symPart: string): boolean {
   if (symPart || filePart || !q) return false;
@@ -195,22 +196,27 @@ function collectMatchingDefinitions(
   const seenFnKeys = new Set<string>();
   const isFileQuery = isLikelyFileQuery(graph, q, filePart, symPart);
   const effFilePart = filePart || (isFileQuery ? q : "");
-  const symQ = isFileQuery ? "" : (symPart || q);
+  const symQ = isFileQuery ? "" : normSymPath(symPart || q);
   const dottedSymQ = symQ.includes(".");
+  const lastDot = symQ.lastIndexOf(".");
+  const qOwner = lastDot > 0 ? symQ.slice(0, lastDot) : "";
+  const qField = lastDot > 0 ? symQ.slice(lastDot + 1) : "";
   for (const info of Object.values(graph.files)) {
     if (effFilePart && !fileMatchesPart(graph, info.path, effFilePart)) continue;
     const isTest = isTestFile(graph, info.path);
     for (const t of info.types) {
-      if (!symQ || normQuery(t.name).includes(symQ)) {
+      if (!symQ || normSymPath(t.name).includes(symQ)) {
         defs.push({ isTest, exact: !symQ || isExactSymName(t.name, symQ), kindOrder: 0, file: info.path, lineNum: t.line, line: `  - ${info.path}:${t.line} ${t.kind} ${t.name}` });
       }
     }
+    const seenFnLine = new Set<string>();
     for (const fn of info.functions) {
       if (isFileQuery && fn.access !== "public" && !fn.topLevel) continue;
       const full = fn.owner ? `${fn.owner}.${fn.name}` : fn.name;
       seenFnKeys.add(`${info.path}:${full}`);
-      if (!symQ || normQuery(fn.name).includes(symQ) || (dottedSymQ && normQuery(full).includes(symQ))) {
-        defs.push({ isTest, exact: !symQ || normQuery(fn.name) === symQ || normQuery(full) === symQ, kindOrder: 0, file: info.path, lineNum: fn.line, line: `  - ${info.path}:${fn.line} fn ${full}` });
+      if (!symQ || normQuery(fn.name).includes(symQ) || (dottedSymQ && normSymPath(full).includes(symQ))) {
+        seenFnLine.add(`${info.path}:${fn.line}:${normQuery(fn.name)}`);
+        defs.push({ isTest, exact: !symQ || normQuery(fn.name) === symQ || isExactSymName(full, symQ), kindOrder: 0, file: info.path, lineNum: fn.line, line: `  - ${info.path}:${fn.line} fn ${full}` });
       }
     }
     if (isFileQuery) continue;
@@ -221,21 +227,28 @@ function collectMatchingDefinitions(
       }
     }
     for (const d of info.publicDecls) {
-      if ((d.kind !== "var" && d.kind !== "const" && d.kind !== "reexport" && d.kind !== "method") || !normQuery(d.name).includes(symQ)) continue;
+      const isQualFn = d.kind === "function" && d.name.includes("::");
+      if ((d.kind !== "var" && d.kind !== "const" && d.kind !== "reexport" && d.kind !== "method" && !isQualFn) || !normSymPath(d.name).includes(symQ)) continue;
       const key = `${info.path}:${d.name}`;
       if (seenFileScope.has(key) || (d.kind === "method" && seenFnKeys.has(key))) continue;
+      if (isQualFn) {
+        const leaf = d.name.slice(d.name.lastIndexOf("::") + 2);
+        if (seenFnLine.has(`${info.path}:${d.line}:${normQuery(leaf)}`)) continue;
+        seenFnLine.add(`${info.path}:${d.line}:${normQuery(leaf)}`);
+      }
       seenFileScope.add(key);
-      defs.push({ isTest, exact: isExactSymName(d.name, symQ), kindOrder: d.kind === "method" ? 0 : 1, file: info.path, lineNum: d.line, line: `  - ${info.path}:${d.line} ${d.kind} ${d.name}` });
+      defs.push({ isTest, exact: isExactSymName(d.name, symQ), kindOrder: d.kind === "method" || isQualFn ? 0 : 1, file: info.path, lineNum: d.line, line: `  - ${info.path}:${d.line} ${isQualFn ? "fn" : d.kind} ${d.name}` });
     }
     for (const p of info.typeStoredProps) {
       if (p.inLocalType) continue;
       const full = p.ownerType ? `${p.ownerType}.${p.name}` : p.name;
-      // Match `Owner.prop` only on dotted queries (`#75`) so `flow Invoice` doesn't crowd out definitions with `Invoice.*` fields.
-      if (!normQuery(p.name).includes(symQ) && !(dottedSymQ && normQuery(full).includes(symQ))) continue;
+      // Match `Owner.field` / `ns::Owner::field` only when the trailing segment matches the field name, so C++ `ns::Type` queries don't flood fields.
+      const ownerFieldHit = p.ownerType !== null && Boolean(qOwner && qField) && normSymPath(p.ownerType).includes(qOwner) && normQuery(p.name).includes(qField);
+      if (!normQuery(p.name).includes(symQ) && !ownerFieldHit) continue;
       if (!p.ownerType && seenFileScope.has(`${info.path}:${p.name}`)) continue;
       defs.push({
         isTest,
-        exact: normQuery(p.name) === symQ || (dottedSymQ && normQuery(full) === symQ),
+        exact: normQuery(p.name) === symQ || (ownerFieldHit && isExactSymName(full, symQ)),
         kindOrder: 2,
         file: info.path,
         lineNum: p.line,
@@ -266,14 +279,14 @@ function collectMatchingDefinitions(
 function collectMatchingSubtypes(graph: GraphIR, q: string, filePart: string, symPart: string): string[] {
   const isFileQuery = isLikelyFileQuery(graph, q, filePart, symPart);
   const effFilePart = filePart || (isFileQuery ? q : "");
-  const symQ = isFileQuery ? "" : (symPart || q);
+  const symQ = isFileQuery ? "" : normSymPath(symPart || q);
   const subtypesMap = collectSubtypesMap(graph);
   const lines: string[] = [];
   const seen = new Set<string>();
   for (const info of Object.values(graph.files)) {
     if (effFilePart && !fileMatchesPart(graph, info.path, effFilePart)) continue;
     for (const t of info.types) {
-      if (symQ && !normQuery(t.name).includes(symQ)) continue;
+      if (symQ && !normSymPath(t.name).includes(symQ)) continue;
       const subs = filterSubtypesForType(graph, info, t, subtypesMap);
       for (const s of subs) {
         const key = `${s.file}:${s.line}:${s.name}->${t.name}`;
@@ -341,9 +354,12 @@ export function matchFlowData(
   target?: string,
 ): { readonly target: string | null; readonly doors: DoorNode[]; readonly states: StateNode[]; readonly callEdges: CallEdge[] } {
   const { q, filePart, symPart } = parseTargetQuery(target);
+  const qSym = normSymPath(q);
+  const symPartNorm = normSymPath(symPart);
   const matchesQ = (s: string): boolean => !q || normQuery(s).includes(q);
+  const matchesSym = (s: string): boolean => !qSym || normSymPath(s).includes(qSym);
   const matchesEnd = (file: string, fn: string): boolean =>
-    filePart && symPart ? fileMatchesPart(graph, file, filePart) && normQuery(fn).includes(symPart) : matchesQ(file) || matchesQ(fn);
+    filePart && symPart ? fileMatchesPart(graph, file, filePart) && normSymPath(fn).includes(symPartNorm) : matchesQ(file) || matchesSym(fn);
   const isFileQuery = isLikelyFileQuery(graph, q, filePart, symPart);
   return {
     target: target ?? null,
@@ -357,14 +373,97 @@ export function matchFlowData(
   };
 }
 
+function extractEnclosingOwnerQuery(
+  graph: GraphIR,
+  target: string | undefined,
+  q: string,
+  filePart: string,
+  symPart: string,
+): { readonly ownerRaw: string; readonly ownerQ: string } {
+  const normT = !filePart && !symPart && !isLikelyFileQuery(graph, q, filePart, symPart) ? (target ?? "").replaceAll("::", ".") : "";
+  const dotIdx = normT ? normT.lastIndexOf(".") : -1;
+  const ownerRaw = dotIdx > 0 ? normT.slice(0, dotIdx).trim() : "";
+  return { ownerRaw, ownerQ: ownerRaw ? normSymPath(ownerRaw) : "" };
+}
+
+function appendFlowTargetDetails(
+  lines: string[],
+  graph: GraphIR,
+  target: string | undefined,
+  q: string,
+  filePart: string,
+  symPart: string,
+  doorsLen: number,
+  statesLen: number,
+): void {
+  const targetSym = normSymPath(symPart || q);
+  const qSym = normSymPath(q);
+  const symPartNorm = normSymPath(symPart);
+  const matchesQ = (s: string): boolean => !q || normQuery(s).includes(q);
+  const matchesSym = (s: string): boolean => !qSym || normSymPath(s).includes(qSym);
+  const matchesEdgeEnd = (file: string, fn: string): boolean =>
+    filePart && symPart ? fileMatchesPart(graph, file, filePart) && normSymPath(fn).includes(symPartNorm) : matchesQ(file) || matchesSym(fn);
+  const incomingSorted = graph.callEdges
+    .filter((c) => matchesEdgeEnd(c.toFile, c.toFn) && !(c.fromFile === c.toFile && !matchesSym(c.toFn)))
+    .sort(
+      (a, b) =>
+        Number(isTestFile(graph, a.fromFile)) - Number(isTestFile(graph, b.fromFile)) ||
+        Number(!isExactSymName(a.toFn, targetSym)) - Number(!isExactSymName(b.toFn, targetSym)) ||
+        Number(a.fromFile === a.toFile) - Number(b.fromFile === b.toFile) ||
+        cmpStr(a.fromFile, b.fromFile) ||
+        a.line - b.line,
+    );
+  const incoming = spreadDistinctCallerFiles(incomingSorted, graph, targetSym);
+  const incomingFmt = formatIncomingCallerLines(incoming, graph);
+  appendBudgetedSection(lines, `## Incoming Callers (${incoming.length})`, incomingFmt.lines, 18, FLOW_INCOMING_BUDGET, "incoming callers", incomingFmt.weights);
+  const { lines: defLines, hasProdDef } = collectMatchingDefinitions(graph, q, filePart, symPart);
+  let directCount = 0;
+  if (doorsLen === 0) {
+    const directCalls = graph.callEdges
+      .filter((c) => matchesEdgeEnd(c.fromFile, c.fromFn) && (!hasProdDef || !isTestFile(graph, c.fromFile)))
+      .sort(
+        (a, b) =>
+          Number(isTestFile(graph, a.fromFile)) - Number(isTestFile(graph, b.fromFile)) ||
+          Number(!isExactSymName(a.fromFn, targetSym)) - Number(!isExactSymName(b.fromFn, targetSym)) ||
+          cmpStr(a.fromFile, b.fromFile) ||
+          a.line - b.line,
+      );
+    directCount = directCalls.length;
+    appendBudgetedSection(
+      lines,
+      "## Direct Call Chains",
+      directCalls.map((c) => {
+        const eff = c.effects.length > 0 ? ` [${c.effects.join(",")}]` : "";
+        const lp = c.inLoop ? " [LOOP]" : "";
+        return `  - ${c.fromFile}:${c.line} ${c.fromFn} -> ${c.toFile}:${c.toFn}${formatCallArgs(c.argTypes)}${formatReturnSuffix(c.returnType)}${eff}${lp}`;
+      }),
+      12,
+      FLOW_DIRECT_BUDGET,
+      "direct calls",
+    );
+  }
+  const { ownerRaw, ownerQ } = extractEnclosingOwnerQuery(graph, target, q, filePart, symPart);
+  const ownerIsType = Boolean(ownerQ) && Object.values(graph.files).some((fi) => fi.types.some((t) => isExactSymName(t.name, ownerQ)));
+  if (ownerQ && ownerIsType && doorsLen === 0 && statesLen === 0 && incoming.length === 0 && directCount === 0) {
+    const ownerIncoming = spreadDistinctCallerFiles(
+      graph.callEdges
+        .filter((c) => c.fromFile !== c.toFile && (isExactSymName(c.toFn, ownerQ) || normSymPath(c.toFn).startsWith(`${ownerQ}.`) || normSymPath(c.toFn).includes(`.${ownerQ}.`)))
+        .sort((a, b) => Number(isTestFile(graph, a.fromFile)) - Number(isTestFile(graph, b.fromFile)) || cmpStr(a.fromFile, b.fromFile) || a.line - b.line),
+      graph,
+      ownerQ,
+    );
+    const ownerFmt = formatIncomingCallerLines(ownerIncoming, graph);
+    appendBudgetedSection(lines, `## Enclosing Class Callers ('${ownerRaw}', ${ownerIncoming.length})`, ownerFmt.lines, 12, FLOW_INCOMING_BUDGET, "enclosing class callers", ownerFmt.weights);
+  }
+  lines.push(...defLines);
+  lines.push(...collectMatchingSubtypes(graph, q, filePart, symPart));
+  const effImpFilePart = filePart || (isLikelyFileQuery(graph, q, filePart, symPart) ? q : "");
+  const symImp = renderSymbolImportersLines(graph, q, effImpFilePart, symPart, { maxSymbols: 10, maxImporters: 10, charBudget: FLOW_IMPORTERS_BUDGET });
+  lines.push(...(symImp.length > 0 || !ownerIsType ? symImp : renderSymbolImportersLines(graph, ownerQ, "", "", { maxSymbols: 10, maxImporters: 10, charBudget: FLOW_IMPORTERS_BUDGET })));
+}
+
 export function renderFlow(graph: GraphIR, target?: string): string {
   const { q, filePart, symPart } = parseTargetQuery(target);
-  const targetSym = symPart || q;
-  const matchesQ = (s: string): boolean => !q || normQuery(s).includes(q);
-  const matchesEdgeEnd = (file: string, fn: string): boolean =>
-    filePart && symPart
-      ? fileMatchesPart(graph, file, filePart) && normQuery(fn).includes(symPart)
-      : matchesQ(file) || matchesQ(fn);
   const byFrom = buildCallIndex(graph.callEdges);
 
   const matched = matchFlowData(graph, target);
@@ -422,85 +521,8 @@ export function renderFlow(graph: GraphIR, target?: string): string {
   };
 
   if (!q) appendTypeHoles();
-
   if (q) {
-    const incomingSorted = graph.callEdges
-      .filter((c) => matchesEdgeEnd(c.toFile, c.toFn) && !(c.fromFile === c.toFile && !matchesQ(c.toFn)))
-      .sort(
-        (a, b) =>
-          Number(isTestFile(graph, a.fromFile)) - Number(isTestFile(graph, b.fromFile)) ||
-          Number(!isExactSymName(a.toFn, targetSym)) - Number(!isExactSymName(b.toFn, targetSym)) ||
-          Number(a.fromFile === a.toFile) - Number(b.fromFile === b.toFile) ||
-          cmpStr(a.fromFile, b.fromFile) ||
-          a.line - b.line,
-      );
-    const incoming = spreadDistinctCallerFiles(incomingSorted, graph, targetSym);
-    const incomingFmt = formatIncomingCallerLines(incoming, graph);
-    appendBudgetedSection(
-      lines,
-      `## Incoming Callers (${incoming.length})`,
-      incomingFmt.lines,
-      18,
-      FLOW_INCOMING_BUDGET,
-      "incoming callers",
-      incomingFmt.weights,
-    );
-    const { lines: defLines, hasProdDef } = collectMatchingDefinitions(graph, q, filePart, symPart);
-    let directCount = 0;
-    if (doors.length === 0) {
-      const directCalls = graph.callEdges
-        .filter((c) => matchesEdgeEnd(c.fromFile, c.fromFn) && (!hasProdDef || !isTestFile(graph, c.fromFile)))
-        .sort(
-          (a, b) =>
-            Number(isTestFile(graph, a.fromFile)) - Number(isTestFile(graph, b.fromFile)) ||
-            Number(!isExactSymName(a.fromFn, targetSym)) - Number(!isExactSymName(b.fromFn, targetSym)) ||
-            cmpStr(a.fromFile, b.fromFile) ||
-            a.line - b.line,
-        );
-      directCount = directCalls.length;
-      appendBudgetedSection(
-        lines,
-        "## Direct Call Chains",
-        directCalls.map((c) => {
-          const eff = c.effects.length > 0 ? ` [${c.effects.join(",")}]` : "";
-          const lp = c.inLoop ? " [LOOP]" : "";
-          return `  - ${c.fromFile}:${c.line} ${c.fromFn} -> ${c.toFile}:${c.toFn}${formatCallArgs(c.argTypes)}${formatReturnSuffix(c.returnType)}${eff}${lp}`;
-        }),
-        12,
-        FLOW_DIRECT_BUDGET,
-        "direct calls",
-      );
-    }
-    const dotIdx = !filePart && !symPart && !isLikelyFileQuery(graph, q, filePart, symPart) ? (target ?? "").lastIndexOf(".") : -1;
-    const ownerRaw = dotIdx > 0 ? (target ?? "").slice(0, dotIdx).trim() : "";
-    const ownerQ = ownerRaw ? normQuery(ownerRaw) : "";
-    if (ownerQ && doors.length === 0 && states.length === 0 && incoming.length === 0 && directCount === 0) {
-      const ownerIncoming = spreadDistinctCallerFiles(
-        graph.callEdges
-          .filter((c) => c.fromFile !== c.toFile && (normQuery(c.toFn) === ownerQ || normQuery(c.toFn).startsWith(`${ownerQ}.`)))
-          .sort((a, b) => Number(isTestFile(graph, a.fromFile)) - Number(isTestFile(graph, b.fromFile)) || cmpStr(a.fromFile, b.fromFile) || a.line - b.line),
-        graph,
-        ownerQ,
-      );
-      const ownerFmt = formatIncomingCallerLines(ownerIncoming, graph);
-      appendBudgetedSection(
-        lines,
-        `## Enclosing Class Callers ('${ownerRaw}', ${ownerIncoming.length})`,
-        ownerFmt.lines,
-        12,
-        FLOW_INCOMING_BUDGET,
-        "enclosing class callers",
-        ownerFmt.weights,
-      );
-    }
-    lines.push(...defLines);
-    lines.push(...collectMatchingSubtypes(graph, q, filePart, symPart));
-    const symImp = renderSymbolImportersLines(graph, q, filePart, symPart, { maxSymbols: 10, maxImporters: 10, charBudget: FLOW_IMPORTERS_BUDGET });
-    lines.push(
-      ...(symImp.length > 0 || !ownerQ
-        ? symImp
-        : renderSymbolImportersLines(graph, ownerQ, "", "", { maxSymbols: 10, maxImporters: 10, charBudget: FLOW_IMPORTERS_BUDGET })),
-    );
+    appendFlowTargetDetails(lines, graph, target, q, filePart, symPart, doors.length, states.length);
     appendTypeHoles();
   }
 
@@ -516,7 +538,7 @@ export function renderCatalogSummary(graph: GraphIR): string {
     lines.push("", `## ${info.path} [${info.layer ?? "UNASSIGNED"}]`);
     for (const t of info.types) lines.push(`  ${t.kind} ${t.name}${t.doc ? ` — ${t.doc}` : ""}`);
     for (const fn of info.functions.filter((f) => f.topLevel && f.access === "public")) {
-      const sigPart = fn.sig.startsWith("(") || fn.sig.startsWith("<") ? `${fn.name}${fn.sig}` : fn.sig;
+      const sigPart = fn.sig.startsWith("(") || fn.sig.startsWith("<") || fn.sig.startsWith("[") ? `${fn.name}${fn.sig}` : fn.sig;
       lines.push(`  fn ${sigPart}${fn.doc ? ` — ${fn.doc}` : ""}`);
     }
   }
